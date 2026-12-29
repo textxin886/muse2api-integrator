@@ -96,7 +96,7 @@ const App = {
     <aside class="wb-side" :class="{open: sideOpen}">
       <div class="wb-brand"><div class="wb-logo"><img class="wb-logo-img" src="assets/icons/logo.png" alt=""></div>
         <div><div class="wb-title">Muse 工作台</div>
-        <div class="wb-sub">muse2api 自有封装</div></div>
+        </div>
       </div>
       <nav>
         <a v-for="[k,icon,label] in nav" :key="k" href="javascript:void 0"

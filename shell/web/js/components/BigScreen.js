@@ -266,7 +266,7 @@ export default {
   <div class="bs"><div ref="three" class="bs-three"></div>
     <div class="bs-head">
       <div>
-        <div class="bs-title">MUSE2API 数据大屏</div>
+        <div class="bs-title">Muse 数据大屏</div>
         <div class="bs-sub">账号池 · 额度 · 任务 · 媒体 · 清理任务总览</div>
       </div>
       <div class="bs-clock">

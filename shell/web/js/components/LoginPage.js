@@ -34,7 +34,6 @@ export default {
         <img src="assets/icons/logo.png" alt="" class="login-logo">
         <div>
           <div class="login-title">Muse 工作台</div>
-          <div class="muted">muse2api 自有封装</div>
         </div>
       </div>
       <h3>{{ needSetup ? '首次使用：设置通用管理密码' : '登录工作台' }}</h3>

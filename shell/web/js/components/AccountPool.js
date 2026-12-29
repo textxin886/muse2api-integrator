@@ -136,7 +136,7 @@ export default {
           { type: "application/json" });
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
-        a.download = "muse2api-accounts.json"; a.click();
+        a.download = "muse-accounts.json"; a.click();
         URL.revokeObjectURL(a.href);
         ElementPlus.ElMessage.success(
           `已导出 ${(data.accounts || []).length} 个账号，文件含 cookie 请妥善保管`);

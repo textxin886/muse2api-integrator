@@ -131,7 +131,7 @@ export default {
     </aside>
     <div class="ad-main" ref="main">
       <div class="ad-head">
-        <h2>muse2api-integrator API</h2>
+        <h2>Muse 工作台 API</h2>
         <p>服务地址 <code>{{ base }}</code> · OpenAI / Anthropic / Codex 三格式兼容 · 密钥用管理密钥，上线请更换</p>
         <div class="ad-auth">
           <b>Authorize</b>
