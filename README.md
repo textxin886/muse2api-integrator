@@ -1,8 +1,35 @@
 # muse2api-integrator
 
+[![GitHub stars](https://img.shields.io/github/stars/textxin886/muse2api-integrator?style=social)](https://github.com/textxin886/muse2api-integrator/stargazers)
+[![Release](https://img.shields.io/github/v/release/textxin886/muse2api-integrator)](https://github.com/textxin886/muse2api-integrator/releases/latest)
+[![Build](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml/badge.svg)](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml)
+
 muse2api 整合包：在上游 [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api)
 （账号池转 OpenAI 兼容 API 内核）之上聚合自有功能的工作台与启动器，
 仿秋叶整合包思路——上游只读跟更新，自有功能全部长在外层，更新不冲突。
+
+> ⭐ **觉得有用欢迎点个 Star！** 你的星标是持续更新的最大动力，
+> 也方便以后在自己的 Star 列表里找到本项目。
+
+<!-- 截图占位：工作台大屏 / 账号池 / 节点画布截图放 docs/screenshots/ 后取消注释
+![工作台大屏](docs/screenshots/dashboard.png)
+![账号池](docs/screenshots/accounts.png)
+![节点画布](docs/screenshots/canvas.png)
+-->
+📸 界面截图即将补充（工作台大屏 / 账号池 / 节点画布）。
+
+## 下载
+
+到 [Releases](https://github.com/textxin886/muse2api-integrator/releases/latest) 下载最新版：
+
+| 文件 | 说明 |
+|---|---|
+| `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器 |
+| `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
+| `Muse-account-login-windows.zip` | Windows 账号登录器 exe，填自己的服务地址与密钥上号 |
+
+绿色包所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，
+删文件夹即卸载干净。首次运行自动下载上游内核并生成管理密钥。
 
 ## 功能
 
@@ -49,7 +76,8 @@ upstream 的 HTTP 接口聚合；上游接口变化只改 adapter 一层。
 
 ### 绿色包（推荐，Windows / Linux）
 
-从 GitHub Actions artifact / Release 下载对应平台绿色包，解压后运行
+从 [Releases](https://github.com/textxin886/muse2api-integrator/releases/latest)
+下载对应平台绿色包（见上方「下载」表），解压后运行
 启动器即可。所有环境依赖都在包目录内（包内 Python、缓存、配置、
 日志），不占 C 盘、不写系统环境变量，删文件夹即卸载干净。
 首次运行自动下载上游内核并生成管理密钥，浏览器打开
@@ -104,7 +132,8 @@ http://127.0.0.1:18610）、API Key、账号标签，登录后自动同步；
 
 开发看 [开发说明.md](开发说明.md)，扩展看 [扩展说明.md](扩展说明.md)。
 打包：`.github/workflows/build.yml` 双平台（Windows / Linux）
-构建绿色包，手动触发或打 `v*` tag。
+构建绿色包 + 账号登录器 exe，手动触发只出 artifact；
+打 `v*` tag 自动创建 GitHub Release 并上传全部产物。
 
 ## 免责声明
 

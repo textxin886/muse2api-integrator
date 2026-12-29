@@ -1,10 +1,14 @@
 name: build-green-package
-# 秋叶式绿色包双平台构建：Win exe + Linux 版，产物为 artifact
+# 秋叶式绿色包双平台构建：Win exe + Linux 版
+# 打 v* tag 时自动创建 GitHub Release，上传绿色包 + 账号登录器
 # 仓库不带内核本体/data/.env/密钥/代理，内核首次运行由启动器下载
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,13 +26,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install zig (windows native launcher)
+      - name: Install zig (windows native launcher + account login)
         if: matrix.platform == 'windows'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
       - name: Build green package
         run: python packaging/build_green.py --platform ${{ matrix.platform }}
+      - name: Build account login exe (windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          mkdir -p dist/account-login
+          zig c++ -target x86_64-windows-gnu -O2 -std=c++17 \
+            -o "dist/account-login/Muse账号登录器.exe" \
+            launcher/account-login/main.cpp \
+            -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 \
+            -Wl,--subsystem,windows -static
+          # config 示例：服务地址本地默认，api_key/proxy 为空，不含任何凭据
+          cp launcher/account-login/config.example.json dist/account-login/config.json
+          python -c "import json; c=json.load(open('dist/account-login/config.json')); assert not c.get('api_key') and not c.get('proxy'), 'config must not contain credentials'"
+          cd dist/account-login && python -m zipfile -c ../Muse-account-login-windows.zip "Muse账号登录器.exe" config.json
+          ls -la ..
       - name: Verify no secrets / kernel body
         shell: bash
         run: |
@@ -45,3 +64,46 @@ jobs:
             dist/muse2api-green-${{ matrix.platform }}.zip
             dist/muse2api-green-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+
+      - name: Upload account login artifact
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-account-login-windows
+          path: dist/Muse-account-login-windows.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: List release assets
+        run: ls -la release-assets
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## 下载
+
+            | 文件 | 说明 |
+            |---|---|
+            | `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器 |
+            | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
+            | `Muse-account-login-windows.zip` | Windows 账号登录器 exe（config 为空示例，填自己的服务地址与密钥） |
+
+            首次运行自动下载上游内核并生成管理密钥，浏览器打开 http://127.0.0.1:18610 进入工作台。
+            所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，删文件夹即卸载干净。
+
+            ⭐ 觉得有用欢迎点个 Star 支持一下！
+          files: |
+            release-assets/muse2api-green-windows.zip
+            release-assets/muse2api-green-linux.tar.gz
+            release-assets/Muse-account-login-windows.zip
