@@ -2,8 +2,8 @@
 
 通道策略（主人定）：只按协议直连设计，无头浏览器暂时不考虑、
 连回退都不先做，现有无头通道不投入新工作。
-- 唯一通道 channel="protocol"，预留给协议内核（protocol-spike 验收中）；
-  协议内核未接入时明确返回未接入错误，不回退无头。
+- 唯一通道 channel="protocol"，协议内核已验收接入（protocol_kernel）；
+  依赖缺失时明确返回未接入错误，不回退无头。
 - 单号聊天/群成员按 account_id 走协议真会话（每号独立 session）。
 """
 from __future__ import annotations
@@ -20,9 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 GROUPS_FILE = ROOT / "data" / "groups.json"
 CONSOLE_FILE = ROOT / "data" / "console.json"
 
-# 协议内核接入点：验收通过后在此注册实现
-# async def protocol_chat(account: dict, messages: list[dict]) -> str
-PROTOCOL_CHAT = None
+# 协议内核：2026-12-29 真实账号验收通过后接入（protocol_kernel）
+try:
+    from api.protocol_kernel import protocol_chat as PROTOCOL_CHAT
+except Exception:  # 缺 noiseprotocol/websockets 时明确未接入，不回退无头
+    PROTOCOL_CHAT = None
 
 _MULT = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
 

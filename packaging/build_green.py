@@ -26,7 +26,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = Path(__file__).resolve().parent.parent
 DEPS = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "pydantic>=2.9",
         "requests>=2.32", "websocket-client>=1.8", "python-multipart>=0.0.9",
-        "httpx", "pip", "virtualenv"]  # pip/virtualenv: 绿色包内建 venv-cleanup 用
+        "httpx", "pip", "virtualenv", "noiseprotocol", "websockets"]  # pip/virtualenv: 绿色包内建 venv-cleanup 用
 PY_VER = "3.12.7"
 # python-build-standalone 固定版本（astral-sh），Linux x86_64
 PBS_URL = ("https://github.com/astral-sh/python-build-standalone/releases/download/"
