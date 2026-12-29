@@ -4,7 +4,6 @@ import AccountPool from "./components/AccountPool.js";
 import CleanupPanel from "./components/CleanupPanel.js";
 import QuickLinks from "./components/QuickLinks.js";
 import SkillList from "./components/SkillList.js";
-import ApiTest from "./components/ApiTest.js";
 import TasksPage from "./components/TasksPage.js";
 import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
@@ -21,7 +20,6 @@ const NAV = [
   ["docs", "docs", "接口文档"],
   ["cleanup", "cleanup", "清理任务"],
   ["skills", "skills", "技能"],
-  ["test", "test", "接口测试"],
   ["kernels", "kernels", "内核管理"],
   ["settings", "settings", "系统设置"],
 ];
@@ -33,7 +31,7 @@ const pageFromHash = () => {
 
 const App = {
   components: { BigScreen, AccountPool, CleanupPanel, QuickLinks, SkillList,
-    ApiTest, TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage },
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", sideOpen: false }),
   async mounted() {
@@ -87,7 +85,6 @@ const App = {
       <api-docs v-else-if="page==='docs'" />
       <cleanup-panel v-else-if="page==='cleanup'" />
       <skill-list v-else-if="page==='skills'" />
-      <api-test v-else-if="page==='test'" />
       <kernels-page v-else-if="page==='kernels'" />
       <settings-page v-else-if="page==='settings'" />
     </main>
