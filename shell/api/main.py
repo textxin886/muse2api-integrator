@@ -199,12 +199,16 @@ async def settings_reveal_key(body: dict):
 
 
 @app.post("/api/settings/reset-key")
-async def settings_reset_key(body: dict):
+async def settings_reset_key(body: dict, request: Request):
     """重置管理密钥：生成新密钥写 .env，重启后生效，旧密钥失效。
 
     忘了旧密钥时用；须输入 RESET 确认。注意：能打开工作台的人即可重置，
     公网部署请给工作台加访问控制。
     """
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = fwd or (request.client.host if request.client else "")
+    if client_ip not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "重置密钥只能在本机操作；远程部署请改服务器 .env 的 MUSE2API_KEY 后重启")
     if str((body or {}).get("confirm") or "") != "RESET":
         raise HTTPException(400, "请输入 RESET 确认重置")
     new_key = "m2a_" + secrets.token_urlsafe(32)
