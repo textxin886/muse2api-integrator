@@ -122,3 +122,14 @@ img{max-width:100%}
 .ry-op .el-button{padding:4px 6px}
 @media(max-width:768px){.ry-search .el-input,.ry-search .el-select{width:150px}
   .ry-pagination{justify-content:center}}
+
+/* 登录 / 首次设置管理密码 */
+.login-wrap{min-height:100vh;display:grid;place-items:center;padding:20px;
+  background:linear-gradient(135deg,#eef4ff,#f5f7fa 55%,#f3efff)}
+.login-card{width:min(420px,94vw);background:#fff;border:1px solid var(--wb-border);
+  border-radius:16px;padding:28px;box-shadow:0 10px 34px rgba(31,45,90,.10)}
+.login-brand{display:flex;gap:12px;align-items:center;margin-bottom:18px}
+.login-logo{width:44px;height:44px;border-radius:12px}
+.login-title{font-size:19px;font-weight:700}
+.login-card h3{margin:0 0 8px;font-size:16px}
+.login-row{margin:2px 0 14px}

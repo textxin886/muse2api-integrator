@@ -4,6 +4,7 @@ export { fmtDateTime, fmtDate, fmtClock } from "./utils/time.js";
 async function req(path, opt = {}) {
   const r = await fetch(path, {
     headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     ...opt,
   });
   const text = await r.text();
@@ -16,6 +17,11 @@ const post = (path, body = {}) =>
   req(path, { method: "POST", body: JSON.stringify(body) });
 
 export const api = {
+  authStatus: () => req("/api/auth/status"),
+  authSetup: (password, remember) => post("/api/auth/setup", { password, remember }),
+  authLogin: (password, remember) => post("/api/auth/login", { password, remember }),
+  authLogout: () => post("/api/auth/logout"),
+  authChange: (oldPw, newPw) => post("/api/auth/change", { old: oldPw, new: newPw }),
   health: () => req("/api/health"),
   accounts: () => req("/api/accounts"),
   testAccount: (id) => post(`/api/accounts/${id}/test`),
@@ -32,6 +38,8 @@ export const api = {
   cleanupList: () => req("/api/cleanup/list"),
   cleanupRun: () => post("/api/cleanup/run", { force: true }),
   addAccount: (body) => post("/api/accounts", body),
+  exportAccounts: (password) => post("/api/accounts/export", { password }),
+  importAccounts: (password, data) => post("/api/accounts/import", { password, data }),
   patchAccount: (id, body) => req(`/api/accounts/${id}`,
     { method: "PATCH", body: JSON.stringify(body) }),
   deleteAccount: (id) => req(`/api/accounts/${id}`, { method: "DELETE" }),
@@ -39,8 +47,6 @@ export const api = {
   keepalive: () => post("/api/accounts/keepalive"),
   proxyGet: () => req("/api/proxy"),
   proxyPut: (global) => req("/api/proxy",{method:"PUT",body:JSON.stringify({global})}),
-  proxyApply: (ids) => post("/api/proxy/apply", ids?{ids}:{}),
-  proxyClearAccounts: (ids) => post("/api/proxy/clear-accounts", ids?{ids}:{}),
   status: () => req("/api/status"),
   tasks: () => req("/api/tasks?limit=100"),
   deleteTask: (id) => req(`/api/tasks/${id}`, { method: "DELETE" }),
@@ -50,23 +56,23 @@ export const api = {
   settings: () => req("/api/settings"),
   kernels: () => req("/api/kernels"),
   updateCheck: (force=false) => req("/api/update/check"+(force?"?force=true":"")),
+  updateApply: () => post("/api/update/apply"),
+  updateRestart: () => post("/api/update/restart"),
   kernelCheck: (id) => post(`/api/kernels/${id}/check`),
   kernelDownload: (id) => post(`/api/kernels/${id}/download`),
   kernelUpdate: (id) => post(`/api/kernels/${id}/update`),
   kernelUpdateAll: () => post("/api/kernels/update-all"),
-  revealKey: (key) => post("/api/settings/reveal-key", { key }),
+  revealKey: (password) => post("/api/settings/reveal-key", { password }),
   resetKey: (confirm) => post("/api/settings/reset-key", { confirm }),
   saveSettings: (settings, queue) => req("/api/settings",
     { method: "PUT", body: JSON.stringify({ settings, queue }) }),
 };
 
 export async function downloadLogin() {
-  const { value } = await ElementPlus.ElMessageBox.prompt(
-    "zip 内含代理配置，请输入管理密钥下载", "下载账号登录器",
-    { inputType: "password", confirmButtonText: "下载" });
+  // 已登录工作台即可下载，不再单独输密钥
   const r = await fetch("/api/downloads/account-login",
-    { headers: { Authorization: `Bearer ${value}` } });
-  if (!r.ok) throw new Error("密钥不对或文件不存在");
+    { credentials: "same-origin" });
+  if (!r.ok) throw new Error("下载失败，请确认已登录且文件存在");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(await r.blob());
   a.download = "Muse账号登录器.zip"; a.click();

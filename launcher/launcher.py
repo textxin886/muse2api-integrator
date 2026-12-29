@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""秋叶式绿色包启动器（Win/Linux 同一份逻辑）。
+"""绿色包启动器（Win/Linux 同一份逻辑）。
 
 定版要求：所有环境依赖都在项目目录内，不占 C 盘/其他盘，不写系统环境变量。
 - HOME / XDG_* / TEMP / pip 缓存全部指向包内 data/home、tmp/

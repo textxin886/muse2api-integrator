@@ -1,4 +1,5 @@
 import { api, fmtTime, fmtLeft, fmtClock, fmtDate } from "../api.js";
+import { totalQuotaText, totalExtra, fmtTokens } from "../utils/quota.js";
 
 // 首页大屏总览：白色浅色风，只做总览，不堆功能模块。
 function countUp(el, to, dur = 1100) {
@@ -35,6 +36,10 @@ export default {
     extraList() {
       return this.accounts.map(a => a.quota?.extra_left).filter(Boolean);
     },
+    extraTotal() { const t = totalExtra(this.accounts);
+      return t == null ? "—" : fmtTokens(t); },
+    weeklyLeftAvg() { return this.avgWeekly == null ? null
+      : Math.max(0, 100 - this.avgWeekly); },
     video24h() {
       return this.accounts.reduce((s, a) => s + (a.video_24h_count || 0), 0);
     },
@@ -64,7 +69,7 @@ export default {
     this.renderer?.dispose?.();
   },
   methods: {
-    fmtTime, fmtLeft,
+    fmtTime, fmtLeft, totalQuotaText,
     resize() { this.charts.forEach(c => c.resize && c.resize()); },
     async load(silent) {
       try {
@@ -280,8 +285,9 @@ export default {
       </div>
       <div class="bs-kpi">
         <div class="bs-kpi-num"><span :data-count="avgWeekly ?? 0">0</span><small>%</small></div>
-        <div class="bs-kpi-label">周额度平均已用</div>
-        <div class="bs-kpi-foot">额外额度 {{ extraList.join(' / ') || '—' }}</div>
+        <div class="bs-kpi-label">周额度平均已用 · 剩余 {{ weeklyLeftAvg ?? '—' }}%</div>
+        <div class="bs-kpi-foot">总额度：额外额度合计 <b>{{ extraTotal }}</b>
+          <span v-if="extraList.length">（{{ extraList.join(' / ') }}）</span></div>
       </div>
       <div class="bs-kpi">
         <div class="bs-kpi-num" :data-count="tasks.length">0</div>
@@ -321,14 +327,14 @@ export default {
         <div ref="taskBar" class="bs-chart"></div>
       </section>
       <section class="bs-panel bs-wide">
-        <h3>各账号周额度已用</h3>
+        <h3>各账号周额度已用 · 额外额度合计 {{ extraTotal }}</h3>
         <div ref="bar" class="bs-chart"></div>
       </section>
       <section class="bs-panel">
         <h3>账号一览</h3>
         <div v-for="a in accounts" :key="a.id" class="bs-row">
           <span><span class="bs-dot" :class="a.ok?'ok':(a.ok===false?'bad':'warn')"></span>{{ a.label || a.id }}</span>
-          <span class="bs-dim">周已用 {{ a.quota?.weekly_used_pct ?? '—' }}% · 租约 {{ fmtLeft(a.vml_expires_at || a.expires_at) }}</span>
+          <span class="bs-dim">总额度 {{ totalQuotaText(a) }} · 租约 {{ fmtLeft(a.vml_expires_at || a.expires_at) }}</span>
         </div>
         <div v-if="!accounts.length" class="bs-dim">暂无账号，去账号池或用登录器上号</div>
       </section>

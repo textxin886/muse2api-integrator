@@ -72,6 +72,13 @@ class Muse2APIAdapter(AccountPool, Chat, Media, Health):
     async def patch_account(self, account_id: str, body: dict) -> dict:
         return await self._req("PATCH", f"/admin/accounts/{account_id}", body)
 
+    async def update_cookies(self, account_id: str, cookies: dict,
+                             expires: dict | None = None) -> dict:
+        body: dict = {"cookies": cookies}
+        if expires:
+            body["expires"] = expires
+        return await self._req("POST", f"/admin/accounts/{account_id}/cookies", body)
+
     async def delete_account(self, account_id: str) -> dict:
         return await self._req("DELETE", f"/admin/accounts/{account_id}")
 
@@ -140,10 +147,15 @@ class Muse2APIAdapter(AccountPool, Chat, Media, Health):
         return await self._req("POST", "/v1/images/generations", body)
 
     async def generate_video(self, prompt: str,
-                             first_frame: str | None = None) -> dict:
+                             first_frame: str | None = None,
+                             refs: list[str] | None = None) -> dict:
         body: dict = {"prompt": prompt}
-        if first_frame:
-            body["image"] = first_frame
+        imgs = ([first_frame] if first_frame else []) + list(refs or [])
+        imgs = list(dict.fromkeys([i for i in imgs if i]))
+        if imgs:
+            body["image"] = imgs[0]          # 第一张作首帧
+            if len(imgs) > 1:
+                body["images"] = imgs       # 多首帧/参考图全量透传
         return await self._req("POST", "/v1/videos", body)
 
     async def poll_task(self, task_id: str) -> dict:

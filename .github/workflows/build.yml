@@ -1,5 +1,5 @@
 name: build-green-package
-# 秋叶式绿色包双平台构建：Win exe + Linux 版
+# 绿色包双平台构建：Win exe + Linux 版
 # 打 v* tag 时自动创建 GitHub Release，只上传双平台绿色包（上号器 exe 在 Windows 绿色包根目录内）
 # 仓库不带内核本体/data/.env/密钥/代理，内核首次运行由启动器下载
 on:

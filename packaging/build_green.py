@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""组装秋叶式绿色包：dist/muse2api-green-<platform>/ + 压缩包。
+"""组装绿色包：dist/muse2api-green-<platform>/ + 压缩包。
 
 仓库不带内核本体/data/.env/密钥/代理：组装时只复制 shell、launcher、
 kernels 清单、skills、文档；upstream 内核首次运行由启动器下载。

@@ -3,12 +3,12 @@ import BigScreen from "./components/BigScreen.js";
 import AccountPool from "./components/AccountPool.js";
 import CleanupPanel from "./components/CleanupPanel.js";
 import QuickLinks from "./components/QuickLinks.js";
-import SkillList from "./components/SkillList.js";
 import TasksPage from "./components/TasksPage.js";
 import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
 import KernelsPage from "./components/KernelsPage.js";
+import LoginPage from "./components/LoginPage.js";
 
 const { createApp } = Vue;
 const NAV = [
@@ -19,28 +19,62 @@ const NAV = [
   ["media", "media", "媒体库"],
   ["docs", "docs", "接口文档"],
   ["cleanup", "cleanup", "清理任务"],
-  ["skills", "skills", "技能"],
   ["kernels", "kernels", "内核管理"],
   ["settings", "settings", "系统设置"],
 ];
 
 const pageFromHash = () => {
   const k = location.hash.replace(/^#\/?/, "");
+  if (k === "skills") return "kernels";  // 技能已合并进内核管理分类
   return NAV.some(n => n[0] === k) ? k : "home";
 };
 
 const App = {
-  components: { BigScreen, AccountPool, CleanupPanel, QuickLinks, SkillList,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage },
+  components: { BigScreen, AccountPool, CleanupPanel, QuickLinks,
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage, LoginPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
-    loading: true, err: "", sideOpen: false, update: null, updateDlg: false }),
+    loading: true, err: "", sideOpen: false, update: null, updateDlg: false,
+    authChecked: false, needSetup: false, authed: false, updating: false }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); });
-    await this.refresh();
-    api.updateCheck().then(u => { this.update = u; }).catch(() => {});
+    try {
+      const st = await api.authStatus();
+      this.needSetup = !st.has_password;
+      this.authed = !!st.authed;
+    } catch { this.needSetup = false; this.authed = false; }
+    this.authChecked = true;
+    if (this.authed) await this.enter();
   },
   methods: {
     fmtDateTime,
+    async enter() {
+      this.authed = true; this.needSetup = false;
+      await this.refresh();
+      api.updateCheck().then(u => { this.update = u; }).catch(() => {});
+    },
+    async applyUpdate() {
+      try {
+        await ElementPlus.ElMessageBox.confirm(
+          "一键更新本体？下载新版覆盖程序文件，data/.env/账号状态保留，更新前自动备份。",
+          "确认更新");
+      } catch { return; }
+      this.updating = true;
+      try {
+        const r = await api.updateApply();
+        await ElementPlus.ElMessageBox.confirm(
+          `已更新 v${r.from} → v${r.to}，备份在 ${r.backup}。现在重启生效？`,
+          "更新完成", { confirmButtonText: "重启生效", cancelButtonText: "稍后" });
+        await api.updateRestart();
+        ElementPlus.ElMessage.success("正在重启，几秒后自动刷新");
+        setTimeout(() => location.reload(), 5000);
+      } catch (e) {
+        if (e !== "cancel") ElementPlus.ElMessage.error(e.message || String(e));
+      } finally { this.updating = false; }
+    },
+    async logout() {
+      try { await api.authLogout(); } catch { /* 忽略 */ }
+      this.authed = false; this.accounts = []; this.health = null;
+    },
     go(k) {
       this.page = k; this.sideOpen = false;
       history.replaceState(null, "", "#" + k);
@@ -55,7 +89,9 @@ const App = {
     },
   },
   template: `
-  <div class="wb-layout">
+  <div v-if="!authChecked" class="login-wrap"><div class="muted">加载中…</div></div>
+  <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
+  <div v-else class="wb-layout">
     <div v-if="sideOpen" class="wb-mask" @click="sideOpen=false"></div>
     <aside class="wb-side" :class="{open: sideOpen}">
       <div class="wb-brand"><div class="wb-logo"><img class="wb-logo-img" src="assets/icons/logo.png" alt=""></div>
@@ -78,6 +114,7 @@ const App = {
           <el-button size="small" type="warning" @click="updateDlg=true">有新版 v{{ update.latest }}</el-button>
         </el-badge>
         <el-button size="small" :loading="loading" @click="refresh">全部刷新</el-button>
+        <el-button size="small" @click="logout">退出登录</el-button>
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
 
@@ -88,7 +125,6 @@ const App = {
       <media-library v-else-if="page==='media'" />
       <api-docs v-else-if="page==='docs'" />
       <cleanup-panel v-else-if="page==='cleanup'" />
-      <skill-list v-else-if="page==='skills'" />
       <kernels-page v-else-if="page==='kernels'" />
       <settings-page v-else-if="page==='settings'" />
     </main>
@@ -98,7 +134,8 @@ const App = {
       <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#f5f7fa;padding:12px;border-radius:8px">{{ update?.notes || "无更新说明" }}</pre>
       <template #footer>
         <el-button @click="updateDlg=false">稍后</el-button>
-        <el-button type="primary" @click="window.open(update.url,'_blank')">去 GitHub 下载</el-button>
+        <el-button @click="window.open(update.url,'_blank')">去 GitHub 下载</el-button>
+        <el-button type="primary" :loading="updating" @click="applyUpdate">一键更新</el-button>
       </template>
     </el-dialog>
   </div>`,

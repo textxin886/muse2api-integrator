@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from adapter import Muse2APIAdapter, UpstreamError
-from api import cleanup, kernels
+from api import auth, cleanup, kernels, self_update
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
 LEDGER = ROOT / "data" / "ledger.json"
@@ -30,6 +30,37 @@ SKILLS = ROOT / "skills"
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 app = FastAPI(title="muse2api-shell")
+app.middleware("http")(auth.guard)  # 工作台登录拦截；/v1 API 调用不受影响
+
+
+@app.get("/api/auth/status")
+async def auth_status(request: Request):
+    return await auth.status(request)
+
+
+@app.post("/api/auth/setup")
+async def auth_setup(body: dict, request: Request):
+    return await auth.setup(body, request)
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: dict, request: Request):
+    return await auth.login(body, request)
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    return await auth.logout(request)
+
+
+@app.post("/api/auth/reset-password")
+async def auth_reset_password(body: dict, request: Request):
+    return await auth.reset_password_local(body, request)
+
+
+@app.post("/api/auth/change")
+async def auth_change(body: dict, request: Request):
+    return await auth.change(body, request)
 
 
 @app.on_event("startup")
@@ -81,12 +112,31 @@ def _reply_text(resp: dict) -> str:
 
 @app.get("/api/health")
 async def health():
-    return {"shell": "ok", "upstream": await _wrap(adapter.healthz())}
+    # 短超时：upstream 慢时返回 degraded，不挂 600 秒像假死
+    try:
+        up = await asyncio.wait_for(adapter.healthz(), timeout=4)
+    except Exception as e:
+        up = {"status": "degraded", "error": str(e)[:120]}
+    return {"shell": "ok", "upstream": up}
 
 
 @app.get("/api/accounts")
 async def accounts():
-    return {"accounts": await _wrap(adapter.list_accounts())}
+    accts = await _wrap(adapter.list_accounts())
+    if isinstance(accts, dict):
+        accts = accts.get("accounts") or []
+    st = _proxy_state()
+    ov = set(st["overrides"])
+    for a in accts:
+        if a.get("id") in ov and a.get("proxy"):
+            a["proxy_source"] = "individual"
+        elif st["global"]:
+            a["proxy_source"] = "global"
+        elif a.get("proxy"):
+            a["proxy_source"] = "individual"
+        else:
+            a["proxy_source"] = "none"
+    return {"accounts": accts}
 
 
 @app.post("/api/accounts/{aid}/test")
@@ -100,24 +150,41 @@ async def account_quota(aid: str):
 
 
 # ---- 账号管理 / 任务 / 媒体 / 设置（服务端带密钥调 upstream，前端不带钥） ----
-
-@app.post("/api/accounts")
-async def account_add(body: dict):
-    g = _global_proxy()
-    if g and not body.get("proxy"):
-        body = {**body, "proxy": {"server": g}}
-    return await _wrap(adapter.add_account(body))
-
-
-# ---- 全局代理：账号池默认代理（非服务器全局），新账号默认绑，可批量应用/清空 ----
+# 代理模型：账号没设单独代理 = 走全局代理（自动跟随，无需「应用到全部」）；
+# 设了单独代理才记 override，清掉单独代理后自动回落全局。
 PROXY_FILE = ROOT / "data" / "proxy.json"
 
 
-def _global_proxy() -> str:
+def _proxy_state() -> dict:
     try:
-        return str(json.loads(PROXY_FILE.read_text(encoding="utf-8")).get("global") or "")
+        d = json.loads(PROXY_FILE.read_text(encoding="utf-8"))
+        return {"global": str(d.get("global") or ""),
+                "overrides": list(d.get("overrides") or [])}
     except Exception:
-        return ""
+        return {"global": "", "overrides": []}
+
+
+def _save_proxy_state(st: dict):
+    PROXY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROXY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, PROXY_FILE)
+
+
+def _global_proxy() -> str:
+    return _proxy_state()["global"]
+
+
+def _mark_override(aid: str, on: bool):
+    st = _proxy_state()
+    ov = set(st["overrides"])
+    (ov.add if on else ov.discard)(aid)
+    st["overrides"] = sorted(ov)
+    _save_proxy_state(st)
 
 
 def _mask_proxy(u: str) -> str:
@@ -128,10 +195,45 @@ def _mask_proxy(u: str) -> str:
         x = urlsplit(u)
         host = x.hostname or ""
         port = f":{x.port}" if x.port else ""
-        auth = f"{x.username}:***@" if x.username else ""
-        return f"{x.scheme}://{auth}{host}{port}"
+        cred = f"{x.username}:***@" if x.username else ""
+        return f"{x.scheme}://{cred}{host}{port}"
     except Exception:
         return "***"
+
+
+async def _sync_global_to_followers():
+    """全局代理变更后，同步到所有没设单独代理的账号（上游实际连接用）。"""
+    st = _proxy_state()
+    g, ov = st["global"], set(st["overrides"])
+    accts = await _wrap(adapter.list_accounts())
+    if isinstance(accts, dict):
+        accts = accts.get("accounts") or []
+    done = 0
+    for a in accts:
+        aid = a.get("id")
+        if not aid or aid in ov:
+            continue
+        try:
+            await adapter.patch_account(
+                aid, {"proxy": {"server": g} if g else None})
+            done += 1
+        except Exception:
+            pass
+    return done
+
+
+@app.post("/api/accounts")
+async def account_add(body: dict):
+    explicit = bool(body.get("proxy"))
+    g = _global_proxy()
+    if g and not explicit:
+        body = {**body, "proxy": {"server": g}}  # 跟随全局，不记单独代理
+    r = await _wrap(adapter.add_account(body))
+    if explicit:
+        for a in (r.get("accounts") or [r] if isinstance(r, dict) else []):
+            if isinstance(a, dict) and a.get("id"):
+                _mark_override(a["id"], True)
+    return r
 
 
 @app.get("/api/proxy")
@@ -143,62 +245,112 @@ async def proxy_get():
 @app.put("/api/proxy")
 async def proxy_put(body: dict):
     val = str((body or {}).get("global") or "").strip()
-    PROXY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PROXY_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"global": val}, ensure_ascii=False), encoding="utf-8")
+    st = _proxy_state()
+    st["global"] = val
+    _save_proxy_state(st)
+    synced = await _sync_global_to_followers()
+    return {"ok": True, "has_global": bool(val),
+            "global_masked": _mask_proxy(val), "synced": synced}
+
+
+def _raw_accounts() -> list:
+    f = ROOT / "data" / "accounts.json"
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, PROXY_FILE)
-    return {"ok": True, "has_global": bool(val), "global_masked": _mask_proxy(val)}
+        d = json.loads(f.read_text(encoding="utf-8"))
+        return d.get("accounts", d) if isinstance(d, dict) else d
+    except Exception:
+        return []
 
 
-@app.post("/api/proxy/apply")
-async def proxy_apply(body: dict | None = None):
-    """把全局代理批量应用到全部（或指定 ids）账号。"""
-    g = _global_proxy()
-    if not g:
-        raise HTTPException(400, "尚未设置全局代理")
-    ids = (body or {}).get("ids")
-    accts = await _wrap(adapter.list_accounts())
-    if isinstance(accts, dict):
-        accts = accts.get("accounts") or []
-    done, failed = 0, []
-    for a in accts:
-        aid = a.get("id")
-        if ids and aid not in ids:
+@app.post("/api/accounts/export")
+async def accounts_export(body: dict):
+    """导出账号 JSON（含 cookie/代理，敏感文件）：须验通用管理密码。"""
+    if not auth.verify(str((body or {}).get("password") or "")):
+        raise HTTPException(401, "管理密码不正确")
+    from fastapi.responses import JSONResponse
+    data = {"app": "muse2api-integrator", "version": 1,
+            "exported_at": int(time.time()),
+            "accounts": _raw_accounts()}
+    return JSONResponse(data, headers={
+        "Content-Disposition": 'attachment; filename="muse2api-accounts.json"'})
+
+
+@app.post("/api/accounts/import")
+async def accounts_import(body: dict):
+    """导入账号 JSON 合并去重：同标签或同 hatch_sess 更新现有，否则新增。"""
+    if not auth.verify(str((body or {}).get("password") or "")):
+        raise HTTPException(401, "管理密码不正确")
+    incoming = (body.get("data") or {}).get("accounts") or body.get("accounts") or []
+    if not isinstance(incoming, list) or not incoming:
+        raise HTTPException(400, "导入文件里没有账号")
+    existing = await _wrap(adapter.list_accounts())
+    if isinstance(existing, dict):
+        existing = existing.get("accounts") or []
+    by_label = {(a.get("label") or "").lower(): a for a in existing}
+    sess2id = {}
+    for a in _raw_accounts():
+        v = (a.get("cookies") or {}).get("hatch_sess")
+        if v and a.get("id"):
+            sess2id[v] = a["id"]
+    added = updated = skipped = 0
+    failed = []
+    seen = set()
+    for item in incoming:
+        if not isinstance(item, dict):
+            skipped += 1
             continue
-        try:
-            await adapter.patch_account(aid, {"proxy": {"server": g}})
-            done += 1
-        except Exception as e:
-            failed.append({"id": aid, "error": str(e)[:200]})
-    return {"ok": True, "applied": done, "failed": failed}
-
-
-@app.post("/api/proxy/clear-accounts")
-async def proxy_clear_accounts(body: dict | None = None):
-    """批量清空账号代理（全部或指定 ids），不动全局代理设置。"""
-    ids = (body or {}).get("ids")
-    accts = await _wrap(adapter.list_accounts())
-    if isinstance(accts, dict):
-        accts = accts.get("accounts") or []
-    done, failed = 0, []
-    for a in accts:
-        aid = a.get("id")
-        if ids and aid not in ids:
+        cookies = item.get("cookies") or {}
+        if not cookies and item.get("cookie_header"):
+            cookies = {}
+            for part in str(item["cookie_header"]).split(";"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    cookies[k.strip()] = v.strip()
+        label = str(item.get("label") or "").strip()
+        key = (label.lower(), cookies.get("hatch_sess", ""))
+        if not cookies or key in seen:
+            skipped += 1
             continue
+        seen.add(key)
+        target = by_label.get(label.lower()) if label else None
+        tid = (target or {}).get("id") or sess2id.get(cookies.get("hatch_sess", ""))
         try:
-            await adapter.patch_account(aid, {"proxy": None})
-            done += 1
+            if tid:
+                await adapter.update_cookies(tid, cookies, item.get("cookies_exp"))
+                patch = {}
+                if "enabled" in item:
+                    patch["enabled"] = bool(item["enabled"])
+                if item.get("proxy"):
+                    patch["proxy"] = item["proxy"]
+                if patch:
+                    await adapter.patch_account(tid, patch)
+                updated += 1
+            else:
+                nb = {"label": label, "cookies": cookies}
+                if item.get("cookies_exp"):
+                    nb["expires"] = item["cookies_exp"]
+                if item.get("proxy"):
+                    nb["proxy"] = item["proxy"]
+                await account_add(nb)
+                added += 1
         except Exception as e:
-            failed.append({"id": aid, "error": str(e)[:200]})
-    return {"ok": True, "cleared": done, "failed": failed}
+            failed.append({"label": label, "error": str(e)[:200]})
+    return {"ok": True, "added": added, "updated": updated,
+            "skipped": skipped, "failed": failed}
 
 
 @app.patch("/api/accounts/{aid}")
 async def account_patch(aid: str, body: dict):
+    if "proxy" in body:
+        server = (body.get("proxy") or {}).get("server") \
+            if isinstance(body.get("proxy"), dict) else None
+        if server:
+            _mark_override(aid, True)
+        else:
+            # 清单独代理 -> 回落全局代理（没有全局则直连）
+            _mark_override(aid, False)
+            g = _global_proxy()
+            body = {**body, "proxy": {"server": g} if g else None}
     return await _wrap(adapter.patch_account(aid, body))
 
 
@@ -282,11 +434,11 @@ async def settings_get():
 
 @app.post("/api/settings/reveal-key")
 async def settings_reveal_key(body: dict):
-    """查看管理密钥：必须输入当前密钥验证通过才回显。"""
+    """查看管理密钥：输入通用管理密码验证通过才回显。"""
     real = os.environ.get("UPSTREAM_API_KEY", "") or _read_env().get("MUSE2API_KEY", "")
-    given = str((body or {}).get("key") or "")
-    if not real or not hmac.compare_digest(given, real):
-        raise HTTPException(401, "当前密钥不正确")
+    given = str((body or {}).get("password") or (body or {}).get("key") or "")
+    if not auth.verify(given):
+        raise HTTPException(401, "管理密码不正确")
     return {"ok": True, "key": real}
 
 
@@ -426,6 +578,7 @@ class CanvasImage(BaseModel):
 class CanvasVideo(BaseModel):
     prompt: str
     first_frame: str | None = None
+    refs: list[str] = []  # 多首帧/参考图：第一张作首帧，其余作参考
 
 
 @app.post("/api/canvas/image")
@@ -435,7 +588,7 @@ async def canvas_image(body: CanvasImage):
 
 @app.post("/api/canvas/video")
 async def canvas_video(body: CanvasVideo):
-    return await _wrap(adapter.generate_video(body.prompt, body.first_frame))
+    return await _wrap(adapter.generate_video(body.prompt, body.first_frame, body.refs or None))
 
 
 @app.get("/api/canvas/task/{task_id}")
@@ -445,9 +598,17 @@ async def canvas_task(task_id: str):
 
 @app.get("/api/canvas/workflow")
 async def get_workflow():
+    """多工作区：{workspaces:[{id,name,nodes,edges,pan,zoom}], active}，兼容旧单画布。"""
     if CANVAS.is_file():
-        return json.loads(CANVAS.read_text(encoding="utf-8"))
-    return {"nodes": [], "edges": []}
+        d = json.loads(CANVAS.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("workspaces"):
+            return d
+        if isinstance(d, dict) and (d.get("nodes") is not None):
+            return {"workspaces": [{"id": "ws1", "name": "工作区 1",
+                                    "nodes": d.get("nodes") or [],
+                                    "edges": d.get("edges") or []}],
+                    "active": "ws1"}
+    return {"workspaces": [], "active": ""}
 
 
 @app.put("/api/canvas/workflow")
@@ -505,6 +666,20 @@ async def update_check(force: bool = False):
     _update_cache.update(ts=now, data=data)
     return data
 
+@app.post("/api/update/apply")
+async def update_apply():
+    """一键更新本体：下载新版覆盖程序文件，保留 data/.env/账号，更新前备份。"""
+    return await self_update.apply_update()
+
+
+@app.post("/api/update/restart")
+async def update_restart():
+    """重启 shell 使更新生效（upstream/账号连接不动）。"""
+    import threading
+    threading.Timer(0.5, self_update.restart_shell).start()
+    return {"ok": True, "note": "正在重启，几秒后刷新页面"}
+
+
 # ---- 内核管理：kernels/ 清单驱动，下载/检测/更新由用户在面板触发 ----
 
 @app.get("/api/kernels")
@@ -559,8 +734,8 @@ async def download_account_login(request: Request):
     key = os.environ.get("UPSTREAM_API_KEY", "") or _read_env().get("MUSE2API_KEY", "")
     given = request.headers.get("authorization", "").removeprefix("Bearer ").strip() \
         or request.headers.get("x-api-key", "")
-    if not key or given != key:
-        raise HTTPException(401, "需要管理密钥才能下载登录器")
+    if not auth.is_authed(request) and (not key or given != key):
+        raise HTTPException(401, "请先登录工作台再下载登录器")
     f = DOWNLOADS / "Muse账号登录器.zip"
     if not f.is_file():
         raise HTTPException(404, "登录器文件不在服务器上")
@@ -582,16 +757,34 @@ async def _proxy(request: Request, path: str):
                if k.lower() not in _HOP}
     client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(600.0, connect=10.0))
     body_bytes = await request.body()
-    if request.method == "POST" and path == "admin/accounts":
-        g = _global_proxy()
-        if g:
-            try:
-                j = json.loads(body_bytes or b"{}")
-                if isinstance(j, dict) and not j.get("proxy"):
-                    j["proxy"] = {"server": g}
+    g = _global_proxy()
+    if request.method == "POST" and path == "admin/accounts" and g:
+        try:
+            j = json.loads(body_bytes or b"{}")
+            if isinstance(j, dict) and not j.get("proxy"):
+                j["proxy"] = {"server": g}  # 跟随全局，不记单独代理
+                body_bytes = json.dumps(j).encode()
+        except Exception:
+            pass
+    if request.method == "PATCH" and path.startswith("admin/accounts/"):
+        # 登录器同步后绑代理走这里：与全局相同视为跟随全局，不同才记单独代理；
+        # 清代理则回落全局。
+        aid = path.rsplit("/", 1)[-1]
+        try:
+            j = json.loads(body_bytes or b"{}")
+            if isinstance(j, dict) and "proxy" in j:
+                server = (j.get("proxy") or {}).get("server") \
+                    if isinstance(j.get("proxy"), dict) else None
+                if server and server != g:
+                    _mark_override(aid, True)
+                elif not server:
+                    _mark_override(aid, False)
+                    j["proxy"] = {"server": g} if g else None
                     body_bytes = json.dumps(j).encode()
-            except Exception:
-                pass
+                else:
+                    _mark_override(aid, False)
+        except Exception:
+            pass
     req = client.build_request(
         request.method, url, headers=headers,
         params=request.query_params,

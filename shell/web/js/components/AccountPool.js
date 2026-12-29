@@ -1,5 +1,6 @@
 import { RySearch, RyToolbar, RyTable, RyPagination } from "./common/index.js";
 import { api, downloadLogin, fmtTime, fmtLeft } from "../api.js";
+import { totalQuotaText, totalExtra, fmtTokens } from "../utils/quota.js";
 
 export default {
   name: "AccountPool",
@@ -20,8 +21,9 @@ export default {
         if (this.query.status === "ok" && !a.ok) return false;
         if (this.query.status === "bad" && a.ok !== false) return false;
         if (this.query.status === "unknown" && a.ok != null) return false;
-        if (this.query.proxy === "yes" && !a.proxy) return false;
-        if (this.query.proxy === "no" && a.proxy) return false;
+        if (this.query.proxy === "individual" && a.proxy_source !== "individual") return false;
+        if (this.query.proxy === "global" && a.proxy_source !== "global") return false;
+        if (this.query.proxy === "none" && a.proxy_source !== "none") return false;
         return true;
       });
     },
@@ -32,7 +34,7 @@ export default {
   },
   mounted() { this.loadGlobal(); },
   methods: {
-    fmtTime, fmtLeft,
+    fmtTime, fmtLeft, totalQuotaText,
     async loadGlobal() {
       try { this.globalProxy = await api.proxyGet(); } catch { /* 旧后端无接口时静默 */ }
     },
@@ -93,58 +95,71 @@ export default {
     async clearProxy(a) {
       try {
         await ElementPlus.ElMessageBox.confirm(
-          `清空账号 ${a.label || a.id} 的代理？清空后直连`, "确认清空代理");
+          `清空账号 ${a.label || a.id} 的单独代理？清空后自动走全局代理（没设全局则直连）`, "确认清空代理");
       } catch { return; }
       await api.patchAccount(a.id, { proxy: null });
-      ElementPlus.ElMessage.success("代理已清空"); this.$emit("refresh");
+      ElementPlus.ElMessage.success("单独代理已清空，已回落全局代理"); this.$emit("refresh");
     },
     async saveGlobal() {
       try {
         this.globalProxy = await api.proxyPut(this.globalForm.server.trim());
         ElementPlus.ElMessage.success(this.globalForm.server.trim()
-          ? "全局代理已保存，新账号默认绑" : "全局代理已清空");
+          ? "全局代理已保存，没设单独代理的账号自动跟随" : "全局代理已清空");
         this.globalShow = false;
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
     async clearGlobal() {
       try {
         await ElementPlus.ElMessageBox.confirm(
-          "清空全局代理？已绑账号不受影响，新账号不再默认绑", "确认清空");
+          "清空全局代理？没设单独代理的账号将改为直连，单独代理账号不受影响", "确认清空");
       } catch { return; }
       this.globalProxy = await api.proxyPut("");
       ElementPlus.ElMessage.success("全局代理已清空");
-    },
-    async applyGlobal(ids) {
-      const n = ids ? ids.length : (this.accounts || []).length;
-      try {
-        await ElementPlus.ElMessageBox.confirm(
-          `把全局代理应用到 ${n} 个账号？覆盖各自现有代理`, "确认批量应用");
-      } catch { return; }
-      try {
-        const r = await api.proxyApply(ids);
-        ElementPlus.ElMessage.success(`已应用 ${r.applied} 个` +
-          (r.failed?.length ? `，失败 ${r.failed.length}` : ""));
-        this.$emit("refresh");
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
-    },
-    async clearAllProxy(ids) {
-      const n = ids ? ids.length : (this.accounts || []).length;
-      try {
-        await ElementPlus.ElMessageBox.confirm(
-          `清空 ${n} 个账号的代理？清空后直连`, "确认批量清空代理");
-      } catch { return; }
-      try {
-        const r = await api.proxyClearAccounts(ids);
-        ElementPlus.ElMessage.success(`已清空 ${r.cleared} 个` +
-          (r.failed?.length ? `，失败 ${r.failed.length}` : ""));
-        this.$emit("refresh");
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
     async keepalive() {
       try { await api.keepalive(); ElementPlus.ElMessage.success("保活完成"); this.$emit("refresh"); }
       catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
     quotaPct(a) { return a.quota?.weekly_used_pct ?? null; },
+    poolExtra() { const t = totalExtra(this.accounts); return t == null ? "" : fmtTokens(t); },
+    async askPw(title) {
+      const { value } = await ElementPlus.ElMessageBox.prompt(
+        "请输入通用管理密码", title,
+        { inputType: "password", confirmButtonText: "确认" });
+      return value;
+    },
+    async exportAccounts() {
+      try {
+        const pw = await this.askPw("导出账号");
+        const data = await api.exportAccounts(pw);
+        const blob = new Blob([JSON.stringify(data, null, 2)],
+          { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "muse2api-accounts.json"; a.click();
+        URL.revokeObjectURL(a.href);
+        ElementPlus.ElMessage.success(
+          `已导出 ${(data.accounts || []).length} 个账号，文件含 cookie 请妥善保管`);
+      } catch (e) {
+        if (e !== "cancel") ElementPlus.ElMessage.error(e.message || "导出失败");
+      }
+    },
+    async importAccounts(ev) {
+      const f = ev.target.files[0];
+      ev.target.value = "";
+      if (!f) return;
+      try {
+        const data = JSON.parse(await f.text());
+        const pw = await this.askPw("导入账号");
+        const r = await api.importAccounts(pw, data);
+        ElementPlus.ElMessage.success(
+          `导入完成：新增 ${r.added} · 更新 ${r.updated} · 跳过 ${r.skipped}` +
+          (r.failed?.length ? ` · 失败 ${r.failed.length}` : ""));
+        this.$emit("refresh");
+      } catch (e) {
+        if (e !== "cancel") ElementPlus.ElMessage.error(e.message || "导入失败，文件格式不对？");
+      }
+    },
     async dl() {
       try { await downloadLogin(); }
       catch (e) { if (e !== "cancel") ElementPlus.ElMessage.error(e.message || "下载失败"); }
@@ -162,7 +177,9 @@ export default {
           <el-option label="未检测" value="unknown" /></el-select></span>
       <span class="ry-item"><label>代理</label>
         <el-select v-model="query.proxy" placeholder="全部" clearable>
-          <el-option label="已绑代理" value="yes" /><el-option label="无代理" value="no" />
+          <el-option label="单独代理" value="individual" />
+          <el-option label="全局代理" value="global" />
+          <el-option label="无代理" value="none" />
         </el-select></span>
       <el-button type="primary" @click="search">搜索</el-button>
       <el-button @click="resetQuery">重置</el-button>
@@ -172,19 +189,19 @@ export default {
       <ry-toolbar>
         <el-button type="primary" @click="addShow=true">新增账号</el-button>
         <el-button @click="dl">下载登录器 exe</el-button>
+        <el-button @click="exportAccounts">导出账号</el-button>
+        <el-button @click="$refs.importFile.click()">导入账号</el-button>
+        <input ref="importFile" type="file" accept=".json,application/json"
+          style="display:none" @change="importAccounts">
         <el-button @click="keepalive">一键保活</el-button>
         <el-button type="danger" plain :disabled="!sel.length" @click="batchDel">
           批量删除</el-button>
         <template #right>
+          <el-tag v-if="poolExtra()" type="warning" size="small">额外额度合计 {{ poolExtra() }}</el-tag>
           <el-tag v-if="globalProxy.has_global" type="success" size="small">
             全局代理 {{ globalProxy.global_masked }}</el-tag>
           <el-tag v-else type="info" size="small">未设全局代理</el-tag>
           <el-button size="small" @click="globalForm.server='';globalShow=true">全局代理</el-button>
-          <el-button size="small" :disabled="!globalProxy.has_global"
-            @click="applyGlobal(sel.length?sel.map(x=>x.id):null)">
-            {{ sel.length ? '应用到选中' : '应用到全部' }}</el-button>
-          <el-button size="small" @click="clearAllProxy(sel.length?sel.map(x=>x.id):null)">
-            {{ sel.length ? '清空选中代理' : '清空全部代理' }}</el-button>
           <el-button size="small" :loading="loading" @click="$emit('refresh');loadGlobal()">刷新</el-button>
         </template>
       </ry-toolbar>
@@ -211,23 +228,22 @@ export default {
         </el-table-column>
         <el-table-column label="代理" min-width="130" align="center">
           <template #default="{row}">
-            <el-tag v-if="row.proxy" type="success" size="small">已绑代理</el-tag>
+            <el-tag v-if="row.proxy_source==='individual'" type="success" size="small">单独代理</el-tag>
+            <el-tag v-else-if="row.proxy_source==='global'" type="primary" size="small">全局代理</el-tag>
             <el-tag v-else type="info" size="small">无代理</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="周额度" min-width="170">
+        <el-table-column label="总额度（周 + 额外）" min-width="210">
           <template #default="{row}">
+            <div><b>{{ totalQuotaText(row) }}</b></div>
             <template v-if="quotaPct(row)!==null">
               <el-progress :percentage="Math.min(100,quotaPct(row))"
                 :status="quotaPct(row)>85?'exception':(quotaPct(row)>60?'warning':'success')" />
-              <div class="muted">已用 {{ quotaPct(row) }}% · {{ row.quota.weekly_reset||'' }} 重置</div>
+              <div class="muted">周已用 {{ quotaPct(row) }}% · {{ row.quota.weekly_reset||'' }} 重置
+                <span v-if="row.quota.extra_expires">· 额外{{ row.quota.extra_expires==='never'?'永不过期':row.quota.extra_expires+'到期' }}</span></div>
             </template>
-            <span v-else class="muted">未读到，点刷额度</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="额外额度" min-width="120">
-          <template #default="{row}">{{ row.quota?.extra_left || '—' }}
             <div class="muted" v-if="row.quota?.checked_at">读于 {{ fmtTime(row.quota.checked_at) }}</div>
+            <span v-else-if="quotaPct(row)===null" class="muted">点刷额度读取</span>
           </template>
         </el-table-column>
         <el-table-column label="会话" min-width="140">
@@ -250,7 +266,7 @@ export default {
             <el-button size="small" text type="primary" :loading="busy[row.id]==='test'" @click="act('test',row)">验活</el-button>
             <el-button size="small" text type="primary" :loading="busy[row.id]==='quota'" @click="act('quota',row)">刷额度</el-button>
             <el-button size="small" text type="primary" @click="openProxy(row)">代理</el-button>
-            <el-button size="small" text type="warning" :disabled="!row.proxy" @click="clearProxy(row)">清代理</el-button>
+            <el-button v-if="row.proxy_source==='individual'" size="small" text type="warning" @click="clearProxy(row)">清代理</el-button>
             <el-button size="small" text type="danger" @click="del(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -273,7 +289,7 @@ export default {
         </el-form-item>
         <el-form-item label="代理">
           <el-input v-model="form.proxy"
-            :placeholder="globalProxy.has_global ? '可空，空则自动绑全局代理' : 'socks5h://user:pass@host:port（可空）'" />
+            :placeholder="globalProxy.has_global ? '可空，空则走全局代理' : 'socks5h://user:pass@host:port（可空）'" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -289,9 +305,9 @@ export default {
             placeholder="socks5h://user:pass@host:port" />
         </el-form-item>
       </el-form>
-      <div class="muted">单账号代理，保存覆盖现有；留空保存或点清空代理即解绑直连。改完请重新验活。</div>
+      <div class="muted">单独代理只对这个账号生效；留空保存或点清空代理即清掉单独代理，自动回落全局代理。改完请重新验活。</div>
       <template #footer>
-        <el-button type="warning" plain @click="proxyShow=false;clearProxy(cur)">清空代理</el-button>
+        <el-button v-if="cur?.proxy_source==='individual'" type="warning" plain @click="proxyShow=false;clearProxy(cur)">清空单独代理</el-button>
         <el-button @click="proxyShow=false">取消</el-button>
         <el-button type="primary" @click="bindProxy">保存</el-button>
       </template>
@@ -308,8 +324,8 @@ export default {
             placeholder="socks5h://user:pass@host:port" />
         </el-form-item>
       </el-form>
-      <div class="muted">账号池默认代理：新账号（含登录器同步）没单独填代理时自动绑它；
-        已有账号点「应用到全部/选中」批量覆盖。不影响服务器其他项目。</div>
+      <div class="muted">没设单独代理的账号自动走全局代理，改全局即时跟随，不用逐个应用；
+        设了单独代理的账号不受全局影响。不影响服务器其他项目。</div>
       <template #footer>
         <el-button type="warning" plain :disabled="!globalProxy.has_global"
           @click="globalShow=false;clearGlobal()">清空全局代理</el-button>
