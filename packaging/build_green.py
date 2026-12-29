@@ -80,9 +80,10 @@ def install_python(out: Path, platform: str, skip: bool):
             pth.write_text(t.replace("#import site", "import site") + "Lib\\site-packages\n")
         site = rt / "Lib" / "site-packages"
         site.mkdir(parents=True)
+        win_deps = [d.replace("uvicorn[standard]", "uvicorn") for d in DEPS]  # uvloop 无 Windows wheel
         subprocess.run([sys.executable, "-m", "pip", "install", "-q",
                         "--target", str(site), "--platform", "win_amd64",
-                        "--python-version", "3.12", "--only-binary=:all:", *DEPS],
+                        "--python-version", "3.12", "--only-binary=:all:", *win_deps],
                        check=True)
     else:
         t = out / "tmp" / "pbs.tar.gz"
