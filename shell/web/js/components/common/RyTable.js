@@ -2,5 +2,6 @@
 export default { name:"RyTable",
   props:{ data:{type:Array,default:()=>[]}, loading:Boolean, emptyText:{type:String,default:"暂无数据"} },
   emits:["selection-change"],
-  template:`<div class="ry-table"><el-table :data="data" v-loading="loading" stripe border
+  computed:{ rows(){ return Array.isArray(this.data) ? this.data : []; } },
+  template:`<div class="ry-table"><el-table :data="rows" v-loading="loading" stripe border
     :empty-text="emptyText" @selection-change="$emit('selection-change',$event)"><slot/></el-table></div>` };

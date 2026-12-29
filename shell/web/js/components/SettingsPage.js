@@ -16,6 +16,9 @@ export default {
       finally { this.loading = false; }
     },
     async save() {
+      if (!this.settings.length) {
+        ElementPlus.ElMessage.warning("设置还没读到，先点「重新读取」"); return;
+      }
       this.saving = true;
       try {
         const obj = {};
@@ -76,7 +79,7 @@ export default {
         <span class="muted" style="margin-left:10px">{{ s.key }}</span>
       </el-form-item>
     </el-form>
-    <template v-if="queue">
+    <template v-if="queue && queue.queue_timeout != null">
       <h4>生成队列</h4>
       <el-form label-width="220px">
         <el-form-item label="排队等待超时(秒)">
@@ -88,7 +91,7 @@ export default {
       </el-form>
     </template>
     <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
-    <el-button @click="load">重新读取</el-button>
+    <el-button :loading="loading" @click="load">重新读取</el-button>
     <el-button type="warning" plain @click="openReveal">查看管理密钥</el-button>
     <el-button type="danger" plain @click="openReset">重置管理密钥</el-button>
     <el-button plain @click="openChange">修改管理密码</el-button>

@@ -323,6 +323,27 @@ def get_task(tid: str) -> dict | None:
     return _TASKS.get(tid)
 
 
+def delete_task(tid: str) -> bool:
+    """删一条任务记录，返回是否真删到。"""
+    if tid not in _TASKS:
+        return False
+    del _TASKS[tid]
+    _save_tasks()
+    return True
+
+
+def clear_tasks(keep: int = 0) -> int:
+    """清空任务记录（保留最近 keep 条已完成/失败的，运行中的不删）。"""
+    keep = max(0, int(keep or 0))
+    done = [t for t in list_tasks() if t.get("status") != "running"]
+    drop = done[keep:] if keep else done
+    for t in drop:
+        _TASKS.pop(t["id"], None)
+    if drop:
+        _save_tasks()
+    return len(drop)
+
+
 def clear_group_tasks(gid: str) -> int:
     """清空某群的任务记录（内存），返回删掉的条数。"""
     ids = [tid for tid, t in _TASKS.items() if t.get("group_id") == gid]

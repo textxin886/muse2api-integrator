@@ -19,13 +19,17 @@ export default {
       finally { this.loading = false; }
     },
     async refreshAll() {
+      if (this.refreshing) return;
+      this.refreshing = true;
       try {
         const r = await api.consoleQuotaRefresh();
-        this.refreshing = true;
+        const n = (r.started || []).length;
+        if (!n) { this.refreshing = false;
+          ElementPlus.ElMessage.info("账号池为空，没有可刷新的额度"); return; }
         ElementPlus.ElMessage.info(
-          `已在后台刷新 ${r.started.length} 个账号额度，可离开页面`);
+          `已在后台刷新 ${n} 个账号额度，可离开页面`);
         this.poll();
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      } catch (e) { this.refreshing = false; ElementPlus.ElMessage.error(e.message); }
     },
     async poll() {
       clearTimeout(this._timer);
@@ -37,7 +41,8 @@ export default {
         this.refreshing = false;
         await this.load();
         ElementPlus.ElMessage.success("额度刷新完成");
-      } catch { this.refreshing = false; }
+      } catch (e) { this.refreshing = false;
+        ElementPlus.ElMessage.warning("额度刷新状态读取失败：" + (e.message || e) + "，点「刷新看板」看最新值"); }
     },
   },
   template: `
@@ -49,7 +54,7 @@ export default {
         <div class="stat-label">额外额度合计（tokens）</div></div>
       <div class="wb-card stat"><div class="stat-num">{{ board.avg_weekly_left_pct ?? '—' }}<small v-if="board.avg_weekly_left_pct!=null">%</small></div>
         <div class="stat-label">周额度平均剩余</div></div>
-      <div class="wb-card stat"><div class="stat-num">{{ board.alerts.length }}</div>
+      <div class="wb-card stat"><div class="stat-num">{{ (board.alerts || []).length }}</div>
         <div class="stat-label">待处理提醒</div></div>
     </div>
 
@@ -76,14 +81,14 @@ export default {
         </el-table-column>
         <el-table-column label="状态" width="100" align="center">
           <template #default="{row}">
-            <el-tag :type="row.ok?'success':(row.ok===false?'danger':'warning')" size="small">
-              {{ row.ok ? '可用' : (row.ok===false ? '异常' : '未检测') }}</el-tag>
+            <el-tag :type="row.enabled===false?'info':(row.ok?'success':(row.ok===false?'danger':'warning'))" size="small">
+              {{ row.enabled===false ? '已停用' : (row.ok ? '可用' : (row.ok===false ? '异常' : '未检测')) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="周额度" min-width="220">
           <template #default="{row}">
             <template v-if="row.weekly_used_pct!=null">
-              <el-progress :percentage="Math.min(100,row.weekly_used_pct)"
+              <el-progress :percentage="Math.max(0,Math.min(100,row.weekly_used_pct))"
                 :status="row.weekly_used_pct>85?'exception':(row.weekly_used_pct>60?'warning':'success')" />
               <div class="muted">已用 {{ row.weekly_used_pct }}% · 剩余 {{ row.weekly_left_pct }}%
                 · {{ row.weekly_reset }} 重置</div>

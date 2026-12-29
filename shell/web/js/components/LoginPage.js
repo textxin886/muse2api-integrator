@@ -7,11 +7,12 @@ export default {
   props: { needSetup: Boolean },
   emits: ["authed"],
   data: () => ({
-    pw: "", pw2: "", remember: localStorage.getItem("wb_remember") !== "0",
+    pw: "", pw2: "", remember: (() => { try { return localStorage.getItem("wb_remember") !== "0"; } catch { return true; } })(),
     busy: false, err: "",
   }),
   methods: {
     async submit() {
+      if (this.busy) return;  // 连按回车/连点不重复提交
       this.err = "";
       if (!this.pw) { this.err = "管理密码不能为空"; return; }
       if (this.needSetup && this.pw !== this.pw2) {
@@ -21,7 +22,7 @@ export default {
       try {
         if (this.needSetup) await api.authSetup(this.pw, this.remember);
         else await api.authLogin(this.pw, this.remember);
-        localStorage.setItem("wb_remember", this.remember ? "1" : "0");
+        try { localStorage.setItem("wb_remember", this.remember ? "1" : "0"); } catch { /* 存不了不挡登录 */ }
         this.$emit("authed");
       } catch (e) { this.err = e.message || "登录失败"; }
       finally { this.busy = false; }
@@ -43,11 +44,12 @@ export default {
       <el-form @submit.prevent="submit">
         <el-form-item>
           <el-input v-model="pw" type="password" show-password size="large"
+            :autocomplete="needSetup ? 'new-password' : 'current-password'"
             :placeholder="needSetup ? '设置管理密码（自己定）' : '请输入管理密码'"
             @keyup.enter="submit" />
         </el-form-item>
         <el-form-item v-if="needSetup">
-          <el-input v-model="pw2" type="password" show-password size="large"
+          <el-input v-model="pw2" type="password" show-password size="large" autocomplete="new-password"
             placeholder="再输入一次确认" @keyup.enter="submit" />
         </el-form-item>
         <div class="login-row">

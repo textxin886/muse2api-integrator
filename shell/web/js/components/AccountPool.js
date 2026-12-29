@@ -5,7 +5,7 @@ import { totalQuotaText, totalExtra, fmtTokens } from "../utils/quota.js";
 export default {
   name: "AccountPool",
   components:{ RySearch, RyToolbar, RyTable, RyPagination },
-  props: { accounts: Array, loading: Boolean },
+  props: { accounts: { type: Array, default: () => [] }, loading: Boolean },
   emits: ["refresh"],
   data: () => ({ busy: {}, addShow: false, proxyShow: false, globalShow: false,
     cur: null, sel: [], page: 1, pageSize: 10,
@@ -13,7 +13,7 @@ export default {
     globalProxy: { has_global: false, global_masked: "" },
     form: { label: "", cookie_header: "", batch: "", proxy: "" },
     proxyForm: { server: "" }, globalForm: { server: "" },
-    savingProxy: false, savingGlobal: false }),
+    savingProxy: false, savingGlobal: false, adding: false }),
   computed: {
     filtered() {
       return (this.accounts || []).filter((a) => {
@@ -33,30 +33,34 @@ export default {
       return this.filtered.slice(s, s + this.pageSize);
     },
   },
+  watch: { query: { deep: true, handler() { this.page = 1; } } },
   mounted() { this.loadGlobal(); this.pollJobs(); },
   beforeUnmount() { clearTimeout(this._jobTimer); },
   methods: {
     fmtTime, fmtLeft, totalQuotaText,
     async loadGlobal() {
-      try { this.globalProxy = await api.proxyGet(); } catch { /* 旧后端无接口时静默 */ }
+      try { this.globalProxy = await api.proxyGet(); }
+      catch { this.globalProxy = { has_global: false, global_masked: "", unknown: true }; }
     },
     search() { this.page = 1; },
     resetQuery() { this.query = { label: "", status: "", proxy: "" }; this.page = 1; },
     async act(kind, a) {
       // 验活/刷额度是后台任务：点完就能走，不用在页面等几十秒
+      if (this.busy[a.id]) return;
+      this.busy[a.id] = kind;
       try {
         if (kind === "test") await api.testAccount(a.id);
         else if (kind === "quota") await api.refreshQuota(a.id);
         else if (kind === "cooldown") {
           await api.clearCooldown(a.id);
+          delete this.busy[a.id];
           ElementPlus.ElMessage.success("冷却已清除");
           this.$emit("refresh"); return;
         }
-        this.busy[a.id] = kind;
         ElementPlus.ElMessage.info(
           `${kind === "test" ? "验活" : "刷额度"}已在后台开始，可离开页面，完成后自动刷新`);
         this.pollJobs();
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      } catch (e) { delete this.busy[a.id]; ElementPlus.ElMessage.error(e.message); }
     },
     async pollJobs() {
       clearTimeout(this._jobTimer);
@@ -78,39 +82,59 @@ export default {
           (this._seenJobs ||= {})[key] = j.status;
         }
         if (running) this._jobTimer = setTimeout(() => this.pollJobs(), 3000);
-      } catch { /* 旧后端无 jobs 接口时静默 */ }
+      } catch (e) {
+        if (Object.keys(this.busy).length) { this.busy = {};
+          ElementPlus.ElMessage.warning("后台任务状态读取失败：" + (e.message || e) + "，点「刷新」看最新状态"); }
+      }
     },
     async toggle(a, v) {
+      const prev = a.enabled;
+      a.enabled = v;
       try { await api.patchAccount(a.id, { enabled: v }); this.$emit("refresh"); }
-      catch (e) { ElementPlus.ElMessage.error(e.message); }
+      catch (e) { a.enabled = prev; ElementPlus.ElMessage.error(e.message); }
     },
     async del(a) {
       try {
         await ElementPlus.ElMessageBox.confirm(
           `删除账号 ${a.label || a.id}？cookie 与代理配置一并删，不可恢复`, "确认删除");
       } catch { return; }
-      await api.deleteAccount(a.id);
-      ElementPlus.ElMessage.success("已删除"); this.$emit("refresh");
+      try {
+        await api.deleteAccount(a.id);
+        ElementPlus.ElMessage.success("已删除"); this.$emit("refresh");
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "删除失败"); }
     },
     async batchDel() {
       try {
         await ElementPlus.ElMessageBox.confirm(
           `删除选中的 ${this.sel.length} 个账号？不可恢复`, "确认批量删除");
       } catch { return; }
-      for (const a of this.sel) await api.deleteAccount(a.id);
-      ElementPlus.ElMessage.success("已删除"); this.sel = []; this.$emit("refresh");
+      let ok = 0, fail = 0;
+      for (const a of this.sel) {
+        try { await api.deleteAccount(a.id); ok++; } catch { fail++; }
+      }
+      if (fail) ElementPlus.ElMessage.error(`已删 ${ok} 个，失败 ${fail} 个`);
+      else ElementPlus.ElMessage.success(`已删除 ${ok} 个`);
+      this.sel = []; this.$emit("refresh");
     },
     async add() {
+      if (this.adding) return;
+      if (!this.form.batch.trim() && !this.form.cookie_header.trim()) {
+        ElementPlus.ElMessage.warning("先填 Cookie，或在批量导入里每行填一个账号"); return;
+      }
       const body = {};
       if (this.form.batch.trim()) body.batch = this.form.batch;
       else { body.label = this.form.label; body.cookie_header = this.form.cookie_header; }
       if (this.form.proxy.trim()) body.proxy = { server: this.form.proxy.trim() };
+      this.adding = true;
       try {
         const r = await api.addAccount(body);
         ElementPlus.ElMessage.success(`导入 ${r.count ?? 1} 个账号` +
           (r.warning ? "：" + r.warning : ""));
-        this.addShow = false; this.$emit("refresh");
+        this.addShow = false;
+        this.form = { label: "", cookie_header: "", batch: "", proxy: "" };
+        this.$emit("refresh");
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.adding = false; }
     },
     openProxy(a) { this.cur = a; this.proxyForm.server = ""; this.proxyShow = true; },
     async bindProxy() {
@@ -129,8 +153,11 @@ export default {
         await ElementPlus.ElMessageBox.confirm(
           `清空账号 ${a.label || a.id} 的单独代理？清空后自动走全局代理（没设全局则直连）`, "确认清空代理");
       } catch { return; }
-      await api.patchAccount(a.id, { proxy: null });
-      ElementPlus.ElMessage.success("单独代理已清空，已回落全局代理"); this.$emit("refresh");
+      try {
+        await api.patchAccount(a.id, { proxy: null });
+        this.proxyShow = false;
+        ElementPlus.ElMessage.success("单独代理已清空，已回落全局代理"); this.$emit("refresh");
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "清空代理失败"); }
     },
     async saveGlobal() {
       this.savingGlobal = true;
@@ -150,8 +177,11 @@ export default {
         await ElementPlus.ElMessageBox.confirm(
           "清空全局代理？没设单独代理的账号将改为直连，单独代理账号不受影响", "确认清空");
       } catch { return; }
-      this.globalProxy = await api.proxyPut("");
-      ElementPlus.ElMessage.success("全局代理已清空");
+      try {
+        this.globalProxy = await api.proxyPut("");
+        this.globalShow = false;
+        ElementPlus.ElMessage.success("全局代理已清空"); this.$emit("refresh");
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "清空全局代理失败"); }
     },
     async keepalive() {
       try {
@@ -240,7 +270,7 @@ export default {
           <el-tag v-if="poolExtra()" type="warning" size="small">额外额度合计 {{ poolExtra() }}</el-tag>
           <el-tag v-if="globalProxy.has_global" type="success" size="small">
             全局代理 {{ globalProxy.global_masked }}</el-tag>
-          <el-tag v-else type="info" size="small">未设全局代理</el-tag>
+          <el-tag v-else type="info" size="small">{{ globalProxy.unknown ? '全局代理读取失败' : '未设全局代理' }}</el-tag>
           <el-button size="small" @click="globalForm.server='';globalShow=true">全局代理</el-button>
           <el-button size="small" :loading="loading" @click="$emit('refresh');loadGlobal()">刷新</el-button>
         </template>
@@ -279,7 +309,7 @@ export default {
           <template #default="{row}">
             <div><b>{{ totalQuotaText(row) }}</b></div>
             <template v-if="quotaPct(row)!==null">
-              <el-progress :percentage="Math.min(100,quotaPct(row))"
+              <el-progress :percentage="Math.max(0,Math.min(100,quotaPct(row)))"
                 :status="quotaPct(row)>85?'exception':(quotaPct(row)>60?'warning':'success')" />
               <div class="muted">周已用 {{ quotaPct(row) }}% · {{ row.quota.weekly_reset||'' }} 重置
                 <span v-if="row.quota.extra_expires">· 额外{{ row.quota.extra_expires==='never'?'永不过期':row.quota.extra_expires+'到期' }}</span></div>
@@ -335,7 +365,7 @@ export default {
       </el-form>
       <template #footer>
         <el-button @click="addShow=false">取消</el-button>
-        <el-button type="primary" @click="add">导入账号</el-button>
+        <el-button type="primary" :loading="adding" @click="add">导入账号</el-button>
       </template>
     </el-dialog>
 
@@ -349,7 +379,7 @@ export default {
       <div class="muted">单独代理只对这个账号生效；保存前会真连 muse.ai 验证，不通不保存。
         留空保存或点清空代理即清掉单独代理，自动回落全局代理。改完请重新验活。</div>
       <template #footer>
-        <el-button v-if="cur?.proxy_source==='individual'" type="warning" plain @click="proxyShow=false;clearProxy(cur)">清空单独代理</el-button>
+        <el-button v-if="cur?.proxy_source==='individual'" type="warning" plain @click="clearProxy(cur)">清空单独代理</el-button>
         <el-button @click="proxyShow=false">取消</el-button>
         <el-button type="primary" :loading="savingProxy" @click="bindProxy">验证并保存</el-button>
       </template>
@@ -371,7 +401,7 @@ export default {
         设了单独代理的账号不受全局影响。不影响服务器其他项目。</div>
       <template #footer>
         <el-button type="warning" plain :disabled="!globalProxy.has_global"
-          @click="globalShow=false;clearGlobal()">清空全局代理</el-button>
+          @click="clearGlobal()">清空全局代理</el-button>
         <el-button @click="globalShow=false">取消</el-button>
         <el-button type="primary" :loading="savingGlobal" @click="saveGlobal">验证并保存</el-button>
       </template>

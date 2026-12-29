@@ -51,7 +51,8 @@
 .bs-row{display:flex;justify-content:space-between;gap:12px;padding:8px 0;
   border-bottom:1px dashed #34363f;font-size:13px}
 .bs-row:last-child{border-bottom:0}
-.bs-dim{color:var(--bs-dim);text-align:right}
+.bs-dim{color:var(--bs-dim);text-align:right;min-width:0;overflow-wrap:anywhere}
+.bs-row>*{min-width:0}
 .bs-dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;
   vertical-align:1px}
 .bs-dot.ok{background:#67c23a}

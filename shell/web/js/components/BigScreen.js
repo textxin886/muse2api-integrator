@@ -33,16 +33,19 @@ async function loadChartsLib() {
     await loadScript("https://unpkg.com/three@0.160.0/build/three.min.js");
 }
 
+const isVideo = (m) => m.kind === "video" ||
+  (!m.kind && /\.(mp4|webm|mov|m4v)$/i.test(m.name || m.url || ""));
+
 export default {
   name: "BigScreen",
   props: { summary: { type: Object, default: null } },
   data: () => ({
     now: new Date(), health: null, accounts: [], tasks: [], media: [],
-    cleanup: null, err: "", timer: null, charts: [],
+    cleanup: null, err: "", chartErr: false, timer: null, charts: [],
   }),
   computed: {
     okCount() { return this.accounts.filter(a => a.ok && a.enabled !== false).length; },
-    badCount() { return this.accounts.filter(a => a.ok === false).length; },
+    badCount() { return this.accounts.filter(a => a.ok === false && a.enabled !== false).length; },
     offCount() { return this.accounts.filter(a => a.enabled === false).length; },
     shellOk() { return this.health?.shell === "ok"; },
     upOk() { return this.health?.kernel === "protocol"; },
@@ -61,9 +64,9 @@ export default {
     video24h() {
       return this.accounts.reduce((s, a) => s + (a.video_24h_count || 0), 0);
     },
-    imgCount() { return this.media.filter(m => m.kind !== "video").length; },
-    vidCount() { return this.media.filter(m => m.kind === "video").length; },
-    mediaBytes() { return this.media.reduce((s, m) => s + (m.bytes || 0), 0); },
+    imgCount() { return this.media.filter(m => !isVideo(m)).length; },
+    vidCount() { return this.media.filter(m => isVideo(m)).length; },
+    mediaBytes() { return this.media.reduce((s, m) => s + (m.bytes ?? m.size ?? 0), 0); },
     taskDone() {
       return this.tasks.filter(t => /done|success|complete|ok/i.test(t.status || "")).length;
     },
@@ -73,6 +76,7 @@ export default {
     clock() { return fmtClock(this.now); },
     dateStr() { return fmtDate(this.now); },
   },
+  watch: { summary(s) { if (s) { this.applySummary(s); this.redraw(); } } },
   async mounted() {
     await this.load();
     this.timer = setInterval(() => { this.now = new Date(); }, 1000);
@@ -80,8 +84,10 @@ export default {
     window.addEventListener("resize", this.resize);
   },
   beforeUnmount() {
+    this._dead = true;
     clearInterval(this.timer); clearInterval(this.refreshTimer);
     window.removeEventListener("resize", this.resize);
+    if (this.threeResize) removeEventListener("resize", this.threeResize);
     this.charts.forEach(c => c.dispose && c.dispose());
     if (this.raf) cancelAnimationFrame(this.raf);
     this.renderer?.dispose?.();
@@ -89,17 +95,26 @@ export default {
   methods: {
     fmtTime, fmtLeft, totalQuotaText,
     resize() { this.charts.forEach(c => c.resize && c.resize()); },
+    applySummary(sum) {
+      this.health = sum.health; this.accounts = sum.accounts || [];
+      this.tasks = sum.tasks || []; this.media = sum.media || [];
+      this.cleanup = sum.cleanup;
+    },
     async load(silent) {
       try {
         const sum = (!silent && this.summary) || await api.homeSummary();
-        this.health = sum.health; this.accounts = sum.accounts || [];
-        this.tasks = sum.tasks || []; this.media = sum.media || [];
-        this.cleanup = sum.cleanup;
+        this.applySummary(sum);
         this.err = "";
       } catch (e) { if (!silent) this.err = e.message; }
+      this.redraw();
+    },
+    redraw() {
       this.$nextTick(async () => {
+        if (this._dead) return;
         this.animateNums();
-        try { await loadChartsLib(); } catch { return; }
+        try { await loadChartsLib(); this.chartErr = false; }
+        catch { this.chartErr = true; return; }  // 图表库拉不到要明说，别留空白面板
+        if (this._dead) return;
         this.drawCharts(); this.initThree();
       });
     },
@@ -195,16 +210,18 @@ export default {
             areaStyle: { color: "rgba(155,91,255,.13)" } },
         ],
       });
-      // 额度水位（剩余）
+      // 额度水位（剩余）：用核心 gauge，liquidFill 需额外扩展未加载会空白
       mk("liquid", {
-        series: [{ type: "liquidFill", radius: "82%",
-          data: [Math.max(0, 1 - pct / 100)],
-          color: ["rgba(245,166,35,.65)"],
-          backgroundStyle: { color: "rgba(236,245,255,.9)" },
-          outline: { borderDistance: 4,
-            itemStyle: { borderColor: "#f5a623", borderWidth: 2 } },
-          label: { formatter: (100 - pct) + "%\n周额度剩余",
-            color: "#eceef2", fontSize: 20, fontWeight: 800, lineHeight: 28 },
+        series: [{ type: "gauge", startAngle: 210, endAngle: -30, min: 0, max: 100,
+          progress: { show: true, width: 16, itemStyle: { color: "#f5a623" } },
+          axisLine: { lineStyle: { width: 16, color: [[1, "rgba(245,166,35,.15)"]] } },
+          axisTick: { show: false }, splitLine: { show: false },
+          axisLabel: { show: false }, pointer: { show: false },
+          anchor: { show: false },
+          detail: { valueAnimation: true, offsetCenter: [0, "5%"],
+            formatter: "{value}%", color: "#eceef2", fontSize: 34, fontWeight: 800 },
+          title: { offsetCenter: [0, "42%"], color: "#909399", fontSize: 12 },
+          data: [{ value: Math.max(0, 100 - pct), name: "周额度平均剩余" }],
         }],
       });
       // 媒体构成（真实字节）
@@ -293,6 +310,7 @@ export default {
       </div>
     </div>
     <div v-if="err" class="bs-err">数据加载失败：{{ err }}</div>
+    <div v-else-if="chartErr" class="bs-err">图表库加载失败（CDN 不通），数字仍为真实数据，图表暂不可用</div>
 
     <div class="bs-kpis">
       <div class="bs-kpi">

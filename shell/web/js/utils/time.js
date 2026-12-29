@@ -6,6 +6,10 @@ export function toDate(v) {
   if (v == null || v === "") return null;
   if (v instanceof Date) return isNaN(v) ? null : v;
   if (typeof v === "number") return new Date(v < 1e12 ? v * 1000 : v);
+  if (typeof v === "string" && /^\d+(\.\d+)?$/.test(v.trim())) {
+    const n = Number(v);
+    return new Date(n < 1e12 ? n * 1000 : n);
+  }
   const d = new Date(v);
   return isNaN(d) ? null : d;
 }
@@ -17,7 +21,7 @@ export function fmtDateTime(v) {
   if (!d) return "—";
   const p = new Intl.DateTimeFormat("zh-CN", {
     timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
   }).formatToParts(d);
   return `${pad(p,"year")}-${pad(p,"month")}-${pad(p,"day")} ${pad(p,"hour")}:${pad(p,"minute")}:${pad(p,"second")}`;
 }
@@ -34,7 +38,7 @@ export function fmtClock(v = new Date()) {
   const d = toDate(v);
   if (!d) return "—";
   return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    timeZone: TZ, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
   }).format(d);
 }
 

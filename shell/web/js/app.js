@@ -56,7 +56,7 @@ const App = {
   components: { BigScreen, AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
     TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeGrid, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
-    loading: true, err: "", update: null, updateDlg: false,
+    loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC, chatTab: chatTabFromHash() }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); this.chatTab = chatTabFromHash(); });
@@ -68,12 +68,14 @@ const App = {
       const st = await api.authStatus();
       this.needSetup = !st.has_password;
       this.authed = !!st.authed;
-    } catch { this.needSetup = false; this.authed = false; }
+    } catch (e) { this.authErr = e.message || "无法连接服务"; }
     this.authChecked = true;
     if (this.authed) await this.enter();
   },
   methods: {
     fmtDateTime,
+    reloadPage() { location.reload(); },
+    openUpdate() { if (this.update?.url) window.open(this.update.url, "_blank"); },
     async enter() {
       this.authed = true; this.needSetup = false;
       await this.refresh();
@@ -101,6 +103,7 @@ const App = {
     async logout() {
       try { await api.authLogout(); } catch { /* 忽略 */ }
       this.authed = false; this.accounts = []; this.health = null;
+      this.summary = null; this.update = null; this.err = "";
     },
     go(k) {
       if (k === "groups" || k === "group") this.chatTab = "groups";
@@ -127,6 +130,9 @@ const App = {
   },
   template: `
   <div v-if="!authChecked" class="login-wrap"><div class="muted">加载中…</div></div>
+  <div v-else-if="authErr" class="login-wrap"><div class="login-card">
+    <h3>连不上服务</h3><p class="muted">{{ authErr }}。服务可能没启动或网络不通，这不是密码问题。</p>
+    <el-button type="primary" style="width:100%" @click="reloadPage">重新连接</el-button></div></div>
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
     <main class="wb-main" :class="{ full: page==='canvas' || page==='chat' }">
@@ -140,7 +146,7 @@ const App = {
         <el-button size="small" :loading="loading" @click="refresh">全部刷新</el-button>
         <el-button size="small" @click="logout">退出登录</el-button>
       </header>
-      <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
+      <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
       <nav v-if="page!=='home' && page!=='canvas' && page!=='chat'" class="wb-crumb" aria-label="面包屑">
         <a href="#/" @click.prevent="go('home')">首页</a>
@@ -179,7 +185,7 @@ const App = {
       <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#1c1d23;padding:12px;border-radius:8px">{{ update?.notes || "无更新说明" }}</pre>
       <template #footer>
         <el-button @click="updateDlg=false">稍后</el-button>
-        <el-button @click="window.open(update.url,'_blank')">去 GitHub 下载</el-button>
+        <el-button v-if="update?.url" @click="openUpdate">去 GitHub 下载</el-button>
         <el-button type="primary" :loading="updating" @click="applyUpdate">一键更新</el-button>
       </template>
     </el-dialog>

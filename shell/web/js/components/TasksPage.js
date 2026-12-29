@@ -5,6 +5,7 @@ export default {
   components:{ RySearch, RyToolbar, RyTable, RyPagination },
   data: () => ({ tasks: [], loading: false, sel: [], page: 1, pageSize: 10, query:{kw:"",status:""} }),
   computed:{filtered(){return this.tasks.filter(t=>(!this.query.kw||JSON.stringify(t).toLowerCase().includes(this.query.kw.toLowerCase()))&&(!this.query.status||t.status===this.query.status))},paged(){const s=(this.page-1)*this.pageSize;return this.filtered.slice(s,s+this.pageSize)}},
+  watch:{query:{deep:true,handler(){this.page=1}}},
   mounted() { this.load(); },
   methods: {
     fmtTime,
@@ -15,13 +16,30 @@ export default {
       finally { this.loading = false; }
     },
     async del(t) {
-      await ElementPlus.ElMessageBox.confirm(`删除任务 ${t.id}？`, "确认");
-      await api.deleteTask(t.id); this.load();
+      try {
+        await ElementPlus.ElMessageBox.confirm(`删除任务 ${t.id}？`, "确认");
+      } catch { return; }
+      try {
+        await api.deleteTask(t.id);
+        await this.load();
+        // 后端若没真删，刷新后还在：明说，别让按钮像没反应
+        if (this.tasks.some(x => x.id === t.id))
+          ElementPlus.ElMessage.warning("后端未删除该任务记录（接口返回成功但记录还在）");
+        else ElementPlus.ElMessage.success("已删除");
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "删除失败"); }
     },
     async clear() {
-      await ElementPlus.ElMessageBox.confirm("清空全部任务记录？", "确认");
-      const r = await api.clearTasks(0);
-      ElementPlus.ElMessage.success(`已清 ${r.removed ?? ""} 条`); this.load();
+      try {
+        await ElementPlus.ElMessageBox.confirm("清空全部任务记录？（运行中的保留）", "确认");
+      } catch { return; }
+      try {
+        const r = await api.clearTasks(0);
+        await this.load();
+        const left = this.tasks.filter(x => x.status !== "running").length;
+        if (left) ElementPlus.ElMessage.warning(
+          `后端未清空：仍剩 ${left} 条已结束记录（接口返回成功但记录还在）`);
+        else ElementPlus.ElMessage.success(`已清 ${r.cleared ?? r.removed ?? 0} 条`);
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "清空失败"); }
     },
     tag(s) { return { done: "success", completed: "success", success: "success",
       failed: "danger", error: "danger", running: "warning", processing: "warning" }[s] || "info"; },
@@ -38,7 +56,7 @@ export default {
     </ry-search>
     <div class="wb-card">
     <ry-toolbar>
-      <el-button type="danger" plain @click="clear">清空记录</el-button>
+      <el-button type="danger" plain :disabled="!tasks.length" @click="clear">清空记录</el-button>
       <template #right><el-button size="small" @click="load" :loading="loading">刷新</el-button></template>
     </ry-toolbar>
     <ry-table :data="paged" :loading="loading" empty-text="暂无任务" @selection-change="sel=$event">

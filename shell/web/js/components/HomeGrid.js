@@ -72,14 +72,12 @@ export default {
       return b;
     },
   },
+  watch: {
+    // 父级「全部刷新」换了 summary 时角标同步更新，不停留在首屏旧值
+    summary(s) { if (s) this.applySummary(s); },
+  },
   async mounted() {
-    if (this.summary) {  // 聚合接口已带齐角标，不再逐个拉
-      const s = this.summary;
-      this.extra = { quota: s.quota, groups: s.groups, proxy: s.proxy,
-        tasks: (s.tasks || []).length, media: (s.media || []).length,
-        cleanup: s.cleanup };
-      return;
-    }
+    if (this.summary) { this.applySummary(this.summary); return; }
     // 兜底：全部 allSettled，拉不到就没角标，首页照常可用
     const [q, g, p, t, m, c] = await Promise.allSettled([
       api.consoleQuota(), api.consoleGroups(), api.proxyGet(),
@@ -97,6 +95,11 @@ export default {
   },
   methods: {
     go(key) { this.$emit("go", key); },
+    applySummary(s) {  // 聚合接口已带齐角标，不再逐个拉
+      this.extra = { quota: s.quota, groups: s.groups, proxy: s.proxy,
+        tasks: (s.tasks || []).length, media: (s.media || []).length,
+        cleanup: s.cleanup };
+    },
   },
   template: `
   <section class="hg">

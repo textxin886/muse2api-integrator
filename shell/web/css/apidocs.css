@@ -19,7 +19,7 @@
 .ad-m.GET{background:#61affe}.ad-m.POST{background:#49cc90}.ad-m.PUT{background:#fca130}.ad-m.PATCH{background:#50e3c2;color:#065f46}.ad-m.DELETE{background:#f93e3e}
 .ad-ep.GET{border-color:#2c4a6b}.ad-ep.GET .ad-ep-head{background:rgba(97,175,254,.12)}
 .ad-ep.POST{border-color:#1d5c3a}.ad-ep.POST .ad-ep-head{background:rgba(73,204,144,.12)}
-.ad-ep.PUT{border-color:#fcd9a8}.ad-ep.PUT .ad-ep-head{background:var(--wb-panel)beb}
+.ad-ep.PUT{border-color:#6b4e12}.ad-ep.PUT .ad-ep-head{background:rgba(252,161,48,.12)}
 .ad-ep.PATCH{border-color:#14532d}.ad-ep.PATCH .ad-ep-head{background:rgba(80,227,194,.10)}
 .ad-ep.DELETE{border-color:#7f1d1d}.ad-ep.DELETE .ad-ep-head{background:rgba(249,62,62,.12)}
 .ad-body{padding:14px 16px;border-top:1px solid var(--wb-border)}
@@ -28,11 +28,12 @@
 .ad-table{width:100%;border-collapse:collapse;font-size:13px}
 .ad-table th{text-align:left;color:#9aa0ad;border-bottom:2px solid var(--wb-border);padding:6px 8px;font-weight:600}
 .ad-table td{border-bottom:1px solid var(--wb-border);padding:6px 8px;vertical-align:top}
-.ad-table code{color:#f5c15c;font-weight:600}
+.ad-table code{color:#f5c15c;font-weight:600;overflow-wrap:anywhere}
+.ad-table td{overflow-wrap:anywhere}
 .ad-req{color:#fca5a5;font-size:11px;font-weight:700}
 pre.ad-code{background:#101116;color:#e2e8f0;border:1px solid var(--wb-border);border-radius:9px;padding:13px 15px;overflow-x:auto;font-size:12.5px;line-height:1.55;margin:0}
 .ad-try{border:1px dashed #6b4e12;background:#22242c;border-radius:9px;padding:12px;margin-top:14px}
-.ad-try textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;border:1px solid var(--wb-border);border-radius:7px;padding:9px;background:var(--wb-panel)}
+.ad-try textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;border:1px solid var(--wb-border);border-radius:7px;padding:9px;background:var(--wb-panel);color:var(--wb-text)}
 .ad-resp{margin-top:10px}
 .ad-status{font-weight:800}.ad-status.ok{color:#7ee2a8}.ad-status.err{color:#fca5a5}
 @media(max-width:900px){.ad-wrap{flex-direction:column;height:auto}.ad-side{width:auto;flex:none;max-height:240px;border-right:none;border-bottom:1px solid var(--wb-border)}.ad-main{max-height:none;padding:16px}}

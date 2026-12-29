@@ -5,7 +5,7 @@ export default {
   name: "ApiDocs",
   data: () => ({
     base: location.origin, open: {}, cur: "",
-    key: localStorage.getItem("wb_api_key") || "",
+    key: (() => { try { return localStorage.getItem("wb_api_key") || ""; } catch { return ""; } })(),
     tryBody: {}, tryPath: {}, resp: {}, busy: {},
   }),
   computed: {
@@ -111,10 +111,24 @@ export default {
       if (e.auth) s += ` \\\n  -H "Authorization: Bearer <API_KEY>"`;
       if (e.body) s += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(e.body)}'`;
       return s; },
-    copy(t) { navigator.clipboard.writeText(t); ElementPlus.ElMessage.success("已复制"); },
-    saveKey() { localStorage.setItem("wb_api_key", this.key); ElementPlus.ElMessage.success("密钥已保存到本浏览器"); },
+    async copy(t) {
+      try { await navigator.clipboard.writeText(t); ElementPlus.ElMessage.success("已复制"); }
+      catch { ElementPlus.ElMessage.warning("复制失败，请手动选中复制"); }
+    },
+    saveKey() {
+      try {
+        if (this.key.trim()) { localStorage.setItem("wb_api_key", this.key.trim());
+          ElementPlus.ElMessage.success("密钥已保存到本浏览器"); }
+        else { localStorage.removeItem("wb_api_key");
+          ElementPlus.ElMessage.success("已清除本浏览器保存的密钥"); }
+      } catch { ElementPlus.ElMessage.warning("浏览器不让存本地数据，密钥只在本次页面有效"); }
+    },
     async tryIt(g, e) {
-      const k = this.id(g, e); this.busy[k] = true; const t0 = Date.now();
+      const k = this.id(g, e);
+      if ((this.tryPath[k] || e.path).includes("{")) {
+        ElementPlus.ElMessage.warning("先把路径里的 {id} 换成真实任务 id 再发送"); return;
+      }
+      this.busy[k] = true; const t0 = Date.now();
       try {
         const headers = { "Content-Type": "application/json" };
         if (this.key) { headers.Authorization = "Bearer " + this.key; headers["x-api-key"] = this.key; }
@@ -125,7 +139,7 @@ export default {
         let pretty = txt; try { pretty = JSON.stringify(JSON.parse(txt), null, 2); } catch {}
         this.resp[k] = { status: r.status, ms: Date.now() - t0, body: pretty.slice(0, 8000) };
       } catch (err) { this.resp[k] = { status: 0, ms: Date.now() - t0, body: String(err) }; }
-      this.busy[k] = false;
+      finally { this.busy[k] = false; }
     },
   },
   template: `

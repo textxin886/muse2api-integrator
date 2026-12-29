@@ -61,7 +61,8 @@
   .hg-name{font-size:14.5px}
   .hg-desc{font-size:11.5px}
   .hg-badge{top:9px;right:9px;font-size:10.5px;padding:1px 7px}
-  .hg-hero-pills{margin-left:0}
+  .hg-hero-pills{margin-left:0;max-width:100%}
+  .hg-pill{max-width:100%;flex-wrap:wrap}
   .hg-hero-title{font-size:18px}
 }
 

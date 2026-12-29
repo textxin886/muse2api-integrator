@@ -7,12 +7,12 @@ export default {
   name: "ProxyPage",
   props: { accounts: { type: Array, default: () => [] } },
   emits: ["refresh", "go"],
-  data: () => ({ proxy: null, loading: false, saving: false, form: "" }),
+  data: () => ({ proxy: null, loading: false, saving: false, form: "", loadErr: false }),
   computed: {
     counts() {
       const c = { individual: 0, global: 0, none: 0 };
       this.accounts.forEach(a => {
-        if (c[a.proxy_source] != null) c[a.proxy_source]++;
+        if (c[a.proxy_source] != null) c[a.proxy_source]++; else c.none++;
       });
       return c;
     },
@@ -21,8 +21,8 @@ export default {
   methods: {
     async load() {
       this.loading = true;
-      try { this.proxy = await api.proxyGet(); }
-      catch { this.proxy = null; /* 拉不到显示未知，不报错刷屏 */ }
+      try { this.proxy = await api.proxyGet(); this.loadErr = false; }
+      catch { this.proxy = null; this.loadErr = true; }
       finally { this.loading = false; }
     },
     async save() {
@@ -76,7 +76,7 @@ export default {
             <span v-if="proxy.global_masked" class="muted" style="margin-left:8px">
               {{ proxy.global_masked }}</span>
           </span>
-          <span v-else class="muted">读取中 / 接口不可用</span>
+          <span v-else class="muted">{{ loadErr ? '读取失败，点右上「刷新」重试' : '读取中…' }}</span>
         </div>
         <div class="kv"><span>账号分布</span>
           <span class="muted">单独 {{ counts.individual }} · 跟随全局 {{ counts.global }}

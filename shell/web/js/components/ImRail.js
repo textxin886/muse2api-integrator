@@ -29,6 +29,7 @@ export default {
     <div class="im-rail-logo"><img src="assets/icons/logo.png" alt=""></div>
     <button v-for="[key,label,icon] in items" :key="key" type="button"
       class="im-rail-item" :class="{active: active===key}"
+      :title="label" :aria-pressed="active===key"
       @click="$emit('select', key)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
         stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -41,7 +42,7 @@ export default {
 // 头像字母：取标签第一个字母/汉字，大写展示
 export function avatarLetter(label) {
   const s = String(label || "?").trim();
-  const m = s.match(/[A-Za-z0-9]/);
+  const m = s.match(/[A-Za-z0-9\u4e00-\u9fff]/);
   return (m ? m[0] : s[0] || "?").toUpperCase();
 }
 
@@ -57,22 +58,22 @@ export function fmtBubbleTime(v) {
   if (!v) return "";
   const d = new Date(typeof v === "number" && v < 1e12 ? v * 1000 : v);
   if (isNaN(d)) return "";
-  const parts = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai", month: "numeric", day: "numeric",
-    hour: "2-digit", minute: "2-digit", hour12: false,
-  }).formatToParts(d);
-  const get = (t) => parts.find(p => p.type === t)?.value || "";
-  const today = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai", month: "numeric", day: "numeric",
-  }).format(new Date());
-  const day = `${get("month")}/${get("day")}`;
-  return (day === today.replace("/", "/") ? "" : day + " ")
-    + `${get("hour")}:${get("minute")}`;
+  const fmt = (x) => new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "numeric",
+    day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(x);
+  const get = (parts, t) => parts.find(p => p.type === t)?.value || "";
+  const p = fmt(d), now = fmt(new Date());
+  const sameDay = ["year", "month", "day"]
+    .every(t => get(p, t) === get(now, t));
+  const day = `${get(p, "month")}/${get(p, "day")}`;
+  return (sameDay ? "" : day + " ") + `${get(p, "hour")}:${get(p, "minute")}`;
 }
 
 // 跨页面跳控制台某个页签：先记下页签，再切 hash，控制台挂载时读取
 export function goConsoleTab(tab) {
   try { sessionStorage.setItem("im-console-tab", tab); } catch { /* 忽略 */ }
-  if (location.hash.replace(/^#\/?/, "") === "console") location.reload();
-  else location.hash = "console";
+  dispatchEvent(new CustomEvent("im-console-tab", { detail: tab }));
+  const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
+  if (k !== "chat" && k !== "console") location.hash = "chat";
 }

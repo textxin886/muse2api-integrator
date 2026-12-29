@@ -1,5 +1,7 @@
 import { api, fmtLeft, downloadLogin } from "../api.js";
 import { totalQuotaText, parseExtra, fmtTokens } from "../utils/quota.js";
+import { normMedia, mediaCmdPrompt, readImageAttachments }
+  from "../utils/media.js";
 import ImRail, { avatarLetter, avatarStyle, fmtBubbleTime }
   from "./ImRail.js";
 
@@ -12,8 +14,8 @@ export default {
   data: () => ({
     tab: "chat", accounts: [], activeId: null, channels: null,
     sort: "quota", query: "", loading: false, quotaRefreshing: false,
-    curId: null, histories: {}, drafts: {}, sending: false, attachments: [],
-    globalProxy: null, keepaliveBusy: false,
+    curId: null, histories: {}, drafts: {}, sendingIds: [], attachMap: {},
+    globalProxy: null, proxyErr: "", keepaliveBusy: false, switching: false,
   }),
   computed: {
     protocolReady() {
@@ -32,72 +34,152 @@ export default {
       get() { return this.drafts[this.curId] || ""; },
       set(v) { if (this.curId) this.drafts[this.curId] = v; },
     },
+    // 发送中 / 附件都按账号隔离：切号不串到别的账号头上
+    sending() { return this.sendingIds.includes(this.curId); },
+    attachments: {
+      get() { return this.attachMap[this.curId] || []; },
+      set(v) { if (this.curId) this.attachMap[this.curId] = v; },
+    },
     proxyCounts() {
       const c = { individual: 0, global: 0, none: 0 };
-      for (const a of this.accounts) c[a.proxy_source || "none"]++;
+      for (const a of this.accounts)
+        c[a.proxy_source in c ? a.proxy_source : "none"]++;
       return c;
     },
   },
+  watch: {
+    tab: "saveState", curId: "saveState", sort: "saveState",
+    query: "saveState", drafts: { handler: "saveState", deep: true },
+  },
   mounted() {
+    this._dead = false;
+    try {
+      const st = JSON.parse(localStorage.getItem("im-console-state-v1") || "{}");
+      if (["chat", "contacts", "proxy", "sync"].includes(st.tab))
+        this.tab = st.tab;
+      if (st.curId) this.curId = st.curId;
+      if (["quota", "label"].includes(st.sort)) this.sort = st.sort;
+      if (typeof st.query === "string") this.query = st.query;
+      if (st.drafts && typeof st.drafts === "object") this.drafts = st.drafts;
+    } catch { /* 忽略 */ }
     try {
       const t = sessionStorage.getItem("im-console-tab");
-      if (t) { this.tab = t; sessionStorage.removeItem("im-console-tab"); }
+      if (t) {
+        if (["chat", "contacts", "proxy", "sync"].includes(t)) this.tab = t;
+        sessionStorage.removeItem("im-console-tab");
+      }
     } catch { /* 忽略 */ }
+    this._onTab = (e) => {
+      if (["chat", "contacts", "proxy", "sync"].includes(e.detail))
+        this.onRail(e.detail);
+    };
+    addEventListener("im-console-tab", this._onTab);
     this.load();
-    api.proxyGet().then(r => { this.globalProxy = r; }).catch(() => {});
+    this.loadProxy();
   },
-  beforeUnmount() { clearTimeout(this._timer); },
+  beforeUnmount() {
+    this._dead = true;
+    clearTimeout(this._timer);
+    removeEventListener("im-console-tab", this._onTab);
+  },
   methods: {
     fmtLeft, totalQuotaText, avatarLetter, avatarStyle, fmtBubbleTime,
-    downloadLogin,
+    mediaOf: normMedia,
+    saveState() {
+      try {
+        localStorage.setItem("im-console-state-v1", JSON.stringify({
+          tab: this.tab, curId: this.curId, sort: this.sort,
+          query: this.query, drafts: this.drafts }));
+      } catch { /* 忽略 */ }
+    },
+    async downloadLoginSafe() {
+      try { await downloadLogin(); }
+      catch (e) { ElementPlus.ElMessage.error(e.message); }
+    },
+    loadProxy() {
+      api.proxyGet()
+        .then(r => { this.globalProxy = r; this.proxyErr = ""; })
+        .catch(e => { this.proxyErr = e.message; });
+    },
     go(hash) { location.hash = hash; },
     onRail(key) {
       if (key === "groups") { location.hash = "groups"; return; }
       if (key === "settings") { location.hash = "settings"; return; }
       this.tab = key;
-      if (key === "proxy")
-        api.proxyGet().then(r => { this.globalProxy = r; }).catch(() => {});
+      if (key === "proxy") this.loadProxy();
     },
     async load() {
+      const seq = (this._loadSeq = (this._loadSeq || 0) + 1);
       this.loading = true;
       try {
         const r = await api.consoleAccounts(this.sort);
-        this.accounts = r.accounts || [];
+        if (seq !== this._loadSeq || this._dead) return;
+        this.accounts = (r.accounts || []).filter(a => a && a.id);
         this.activeId = r.active_account_id;
         this.channels = r.channels;
         if (!this.curId || !this.accounts.some(a => a.id === this.curId))
-          this.curId = this.activeId || this.accounts[0]?.id || null;
+          this.curId = (this.accounts.some(a => a.id === this.activeId)
+            ? this.activeId : this.accounts[0]?.id) || null;
         if (this.curId) await this.loadHistory(this.curId);
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
-      finally { this.loading = false; }
+      } catch (e) {
+        if (seq === this._loadSeq) ElementPlus.ElMessage.error(e.message);
+      } finally { if (seq === this._loadSeq) this.loading = false; }
     },
     toggleSort() {
       this.sort = this.sort === "quota" ? "label" : "quota";
       this.load();
     },
     async smartSwitch() {
+      if (this.switching) return;
+      if (!this.accounts.length) {
+        ElementPlus.ElMessage.warning("账号池为空，先去同步页导入账号");
+        return;
+      }
+      this.switching = true;
       try {
         const r = await api.consoleSwitch({ smart: true });
         this.activeId = r.active_account_id;
-        this.curId = r.active_account_id;
+        if (r.active_account_id) {
+          this.curId = r.active_account_id;
+          await this.loadHistory(this.curId);
+        }
         const a = this.accounts.find(x => x.id === r.active_account_id);
         ElementPlus.ElMessage.success(
-          `已切到额度最高可用号：${a?.label || r.active_account_id}`);
+          `已切到额度最高可用号：${a?.label || r.active_account_id || "无可用号"}`);
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.switching = false; }
     },
     async switchTo(a) {
+      if (this.switching || !a) return;
+      this.switching = true;
       try {
         await api.consoleSwitch({ account_id: a.id });
         this.activeId = a.id;
         ElementPlus.ElMessage.success(`当前账号：${a.label || a.id}`);
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.switching = false; }
     },
     async loadHistory(id) {
+      if (this.sendingIds.includes(id)) return;
       try {
         const r = await api.consoleChatHistory(id);
-        this.histories[id] = r.messages || [];
-        this.scrollBottom();
-      } catch { /* 记录拉不到不挡聊天 */ }
+        if (this._dead || this.sendingIds.includes(id)) return;
+        const server = (r.messages || []).filter(m => m && m.role);
+        const lastAt = Math.max(0, ...server.map(m => Number(m.at) || 0));
+        const localErr = (this.histories[id] || [])
+          .filter(m => m.error && (Number(m.at) || 0) > lastAt);
+        this.histories[id] = [...server, ...localErr];
+        if (id === this.curId) this.scrollBottom();
+      } catch (e) {
+        this._histErr = this._histErr || new Set();
+        if (!this._histErr.has(id)) {
+          this._histErr.add(id);
+          ElementPlus.ElMessage.warning("聊天记录拉取失败：" + e.message);
+        }
+      }
+    },
+    bubbleText(m) {
+      return m.content || (normMedia(m.media).length ? "" : "（无内容）");
     },
     pick(a) { this.curId = a.id; this.loadHistory(a.id); },
     openChat(a) {
@@ -105,37 +187,47 @@ export default {
     },
     async newChat() {
       if (!this.curId) return;
+      if (this.sending) {
+        ElementPlus.ElMessage.warning("正在等回复，回复完再开新对话");
+        return;
+      }
       try {
         await ElementPlus.ElMessageBox.confirm(
           "开新对话？当前记录与上下文将清空。", "新对话");
       } catch { return; }
-      await api.consoleChatClear(this.curId);
-      this.histories[this.curId] = [];
-      ElementPlus.ElMessage.info("已开新对话，上下文已清空");
+      try {
+        await api.consoleChatClear(this.curId);
+        this.histories[this.curId] = [];
+        ElementPlus.ElMessage.info("已开新对话，上下文已清空");
+      } catch (e) { ElementPlus.ElMessage.error("清空失败：" + e.message); }
     },
-    onAttach(e) {
-      for (const f of [...e.target.files].slice(0, 4)) {
-        if (!f.type.startsWith("image/")) continue;
-        const rd = new FileReader();
-        rd.onload = () => this.attachments.push(rd.result);
-        rd.readAsDataURL(f);
-      }
+    async onAttach(e) {
+      const files = [...e.target.files];
       e.target.value = "";
+      const id = this.curId;
+      if (!id) return;
+      const { urls, errors } = await readImageAttachments(
+        files, (this.attachMap[id] || []).length);
+      errors.forEach(m => ElementPlus.ElMessage.warning(m));
+      if (urls.length)
+        this.attachMap[id] = [...(this.attachMap[id] || []), ...urls];
     },
     mediaCmd(kind) {
       const t = this.draft.trim();
       this.draft = (kind === "image" ? "/生图 " : "/生视频 ")
         + t.replace(/^\/(生图|生视频|图片|视频)\s*/, "");
+      this.$nextTick(() => this.$refs.composer?.focus());
     },
     weeklyLeft(a) {
       const p = a?.quota?.weekly_used_pct;
-      return typeof p === "number" ? Math.max(0, 100 - p) : null;
+      return typeof p === "number"
+        ? Math.min(100, Math.max(0, 100 - p)) : null;
     },
     quotaLine(a) {
       const q = a?.quota || {};
       const parts = [];
       if (typeof q.weekly_used_pct === "number")
-        parts.push(`周剩余 ${Math.max(0, 100 - q.weekly_used_pct)}%`);
+        parts.push(`周剩余 ${Math.min(100, Math.max(0, 100 - q.weekly_used_pct))}%`);
       if (q.weekly_reset) parts.push(`${q.weekly_reset} 重置`);
       const extra = parseExtra(q.extra_left);
       if (extra != null) parts.push(`额外 ${fmtTokens(extra)}`);
@@ -149,29 +241,54 @@ export default {
     },
     async refreshQuota() {
       if (this.quotaRefreshing) return;
+      if (!this.accounts.length) {
+        ElementPlus.ElMessage.warning("账号池为空，没有可刷新的额度");
+        return;
+      }
+      this.quotaRefreshing = true;
       try {
         const r = await api.consoleQuotaRefresh();
-        this.quotaRefreshing = true;
-        ElementPlus.ElMessage.info(
-          `已在后台刷新 ${r.started.length} 个账号额度`);
-        this.pollQuota();
-      } catch (e) { ElementPlus.ElMessage.error(e.message); }
+        const n = (r.started || []).length;
+        if (!n) {
+          this.quotaRefreshing = false;
+          ElementPlus.ElMessage.info("没有账号需要刷新额度");
+          return;
+        }
+        ElementPlus.ElMessage.info(`已在后台刷新 ${n} 个账号额度`);
+        this.pollQuota(0);
+      } catch (e) {
+        this.quotaRefreshing = false;
+        ElementPlus.ElMessage.error(e.message);
+      }
     },
-    async pollQuota() {
+    async pollQuota(tries = 0) {
       clearTimeout(this._timer);
+      if (this._dead) return;
       try {
         const { jobs } = await api.accountJobs();
+        if (this._dead) return;
         if ((jobs || []).some(j => j.kind === "quota"
             && j.status === "running")) {
-          this._timer = setTimeout(() => this.pollQuota(), 3000);
+          if (tries >= 40) { // 约 2 分钟还没完就停轮询，别无限刷
+            this.quotaRefreshing = false;
+            ElementPlus.ElMessage.warning(
+              "额度刷新耗时较久，已停止等待，稍后手动刷新列表");
+            return;
+          }
+          this._timer = setTimeout(() => this.pollQuota(tries + 1), 3000);
           return;
         }
         this.quotaRefreshing = false;
         await this.load();
-        ElementPlus.ElMessage.success("额度刷新完成");
-      } catch { this.quotaRefreshing = false; }
+        if (!this._dead) ElementPlus.ElMessage.success("额度刷新完成");
+      } catch (e) {
+        this.quotaRefreshing = false;
+        if (!this._dead)
+          ElementPlus.ElMessage.warning("额度刷新状态查询失败：" + e.message);
+      }
     },
     async keepalive() {
+      if (this.keepaliveBusy) return;
       this.keepaliveBusy = true;
       try {
         await api.keepalive();
@@ -180,7 +297,8 @@ export default {
       finally { this.keepaliveBusy = false; }
     },
     onEnter(e) {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing
+          && e.keyCode !== 229) {
         e.preventDefault();
         this.send();
       }
@@ -192,28 +310,45 @@ export default {
       });
     },
     async send() {
-      const text = this.draft.trim();
-      if (!text || this.sending || !this.cur) return;
+      if (!this.cur) {
+        ElementPlus.ElMessage.warning("先在左侧选一个账号");
+        return;
+      }
       const id = this.cur.id;
+      if (this.sendingIds.includes(id)) return;
+      const atts = [...this.attachments];
+      let text = this.draft.trim();
+      if (!text && atts.length)
+        text = atts.length > 1 ? "请看这几张图片" : "请看这张图片";
+      if (!text) return;
+      if (mediaCmdPrompt(text) === "") {
+        ElementPlus.ElMessage.warning("请在生图/生视频指令后写上提示词");
+        this.$refs.composer?.focus();
+        return;
+      }
       if (!this.histories[id]) this.histories[id] = [];
       const hist = this.histories[id];
-      const atts = [...this.attachments];
       hist.push({ role: "user", content: text, at: Date.now(),
         media: atts.map(u => ({ kind: "image", url: u })) });
       this.drafts[id] = "";
-      this.attachments = [];
-      this.sending = true;
+      this.attachMap[id] = [];
+      this.sendingIds.push(id);
       this.scrollBottom();
       try {
         const r = await api.consoleChat(id, text, [], atts);
-        hist.push({ role: "assistant", content: r.reply,
+        hist.push({ role: "assistant", content: r.reply || "",
           media: r.media || [], at: Date.now() });
       } catch (e) {
         hist.push({ role: "assistant", content: "⚠ " + e.message,
           at: Date.now(), error: true });
+        ElementPlus.ElMessage.error("发送失败：" + e.message);
+        // 失败把草稿和附件还回去，不用重打（用户已打了新内容则不覆盖）
+        if (!this.drafts[id]) this.drafts[id] = text;
+        if (atts.length && !(this.attachMap[id] || []).length)
+          this.attachMap[id] = atts;
       } finally {
-        this.sending = false;
-        this.scrollBottom();
+        this.sendingIds = this.sendingIds.filter(x => x !== id);
+        if (id === this.curId) this.scrollBottom();
       }
     },
   },
@@ -227,7 +362,7 @@ export default {
         <button class="im-icon-btn" title="刷新列表" @click="load">↻</button>
       </div>
       <div class="im-list-tools">
-        <button class="im-tool" @click="smartSwitch">⚡ 智能切号</button>
+        <button class="im-tool" :disabled="switching" @click="smartSwitch">⚡ 智能切号</button>
         <button class="im-tool" :class="{on: sort==='quota'}"
           :title="sort==='quota' ? '当前按额度排序，点按切标签排序' : '当前按标签排序，点按切额度排序'"
           @click="toggleSort">⇅ 额度排序</button>
@@ -285,7 +420,7 @@ export default {
           </div>
           <div class="im-head-actions">
             <el-button v-if="cur.id!==activeId" size="small"
-              @click="switchTo(cur)">切到此号</el-button>
+              :loading="switching" @click="switchTo(cur)">切到此号</el-button>
             <el-button size="small" @click="newChat">新对话</el-button>
           </div>
         </header>
@@ -306,13 +441,15 @@ export default {
               <div class="im-bubble-meta">
                 {{ m.role==='user' ? '我' : (cur.label || cur.id) }}
                 · {{ fmtBubbleTime(m.at) }}</div>
-              <div class="im-bubble" :class="{err: m.error}">{{ m.content }}
-                <div v-if="m.media && m.media.length" class="im-media">
-                  <template v-for="(md,mi) in m.media" :key="mi">
+              <div class="im-bubble" :class="{err: m.error}">{{ bubbleText(m) }}
+                <div v-if="mediaOf(m.media).length" class="im-media">
+                  <template v-for="(md,mi) in mediaOf(m.media)" :key="mi">
                     <video v-if="md.kind==='video'" :src="md.url" controls
-                      class="im-media-item"></video>
-                    <img v-else :src="md.url" class="im-media-item" alt="图片">
-                    <a :href="md.url" :download="md.name || (md.kind==='video' ? 'video.mp4' : 'image.png')"
+                      preload="metadata" class="im-media-item"></video>
+                    <img v-else :src="md.url" class="im-media-item" alt="图片"
+                      loading="lazy" @error="$event.target.style.display='none'">
+                    <a :href="md.url" target="_blank" rel="noopener"
+                       :download="md.name || (md.kind==='video' ? 'video.mp4' : 'image.png')"
                        class="im-media-dl">下载</a>
                   </template>
                 </div>
@@ -338,14 +475,16 @@ export default {
               @change="onAttach"></label>
           <button class="im-tool-btn" @click="mediaCmd('image')">生图</button>
           <button class="im-tool-btn" @click="mediaCmd('video')">生视频</button>
-          <textarea v-model="draft" rows="2" @keydown="onEnter"
+          <textarea ref="composer" v-model="draft" rows="2" @keydown="onEnter"
             :placeholder="'给 ' + (cur.label || cur.id) + ' 发消息，可发图附件，或 /生图 /生视频 生成（Enter 发送）'"></textarea>
-          <button class="im-send green" :disabled="sending || !draft.trim()"
+          <button class="im-send green"
+            :disabled="sending || (!draft.trim() && !attachments.length)"
             @click="send">{{ sending ? '回复中' : '发送' }}</button>
           </div>
         </footer>
       </template>
-      <el-empty v-else description="先在左侧选一个账号" />
+      <el-empty v-else
+        :description="accounts.length ? '先在左侧选一个账号' : '账号池为空，先去同步页导入账号'" />
     </section>
 
     <section v-else-if="tab==='contacts'" class="im-chat im-detail">
@@ -373,7 +512,7 @@ export default {
           <span>{{ fmtLeft(cur.onetap_expires_at) }}</span></div>
         <div class="im-detail-actions">
           <el-button type="primary" @click="openChat(cur)">发消息</el-button>
-          <el-button :disabled="cur.id===activeId"
+          <el-button :disabled="cur.id===activeId" :loading="switching"
             @click="switchTo(cur)">切到此号</el-button>
           <el-button @click=\"go('accounts')\">账号池管理</el-button>
         </div>
@@ -392,7 +531,8 @@ export default {
           <div class="stat-label">无代理直连</div></div>
       </div>
       <div class="kv"><span>全局代理</span>
-        <b>{{ globalProxy?.has_global ? globalProxy.global_masked : '未设置' }}</b></div>
+        <b>{{ proxyErr ? '读取失败：' + proxyErr
+          : (globalProxy?.has_global ? globalProxy.global_masked : '未设置') }}</b></div>
       <p class="muted">每号可绑单独代理，没绑的跟随全局代理。
         改代理在账号池里操作（保存前会真连验证，不通不保存）。</p>
       <div class="im-proxy-rows">
@@ -421,7 +561,7 @@ export default {
       <div class="im-detail-actions">
         <el-button type="primary" @click=\"go('accounts')\">
           去账号池导入 / 同步</el-button>
-        <el-button @click="downloadLogin">下载账号登录器</el-button>
+        <el-button @click="downloadLoginSafe">下载账号登录器</el-button>
         <el-button :loading="keepaliveBusy" @click="keepalive">一键保活</el-button>
         <el-button :loading="loading" @click="load">刷新账号列表</el-button>
       </div>

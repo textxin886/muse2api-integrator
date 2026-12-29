@@ -31,6 +31,18 @@ CANVAS = ROOT / "data" / "canvas.json"
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 app = FastAPI(title="muse2api-shell")
+
+
+@app.exception_handler(account_pool.AccountNotFound)
+async def _acct_not_found(request: Request, exc: Exception):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"detail": str(exc) or "账号不存在"}, status_code=404)
+
+
+@app.exception_handler(account_pool.AccountError)
+async def _acct_error(request: Request, exc: Exception):
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"detail": str(exc)[:300]}, status_code=400)
 app.middleware("http")(auth.guard)  # 工作台登录拦截；/v1 API 调用不受影响
 app.add_middleware(perf.PerfMiddleware)  # 静态不缓存+gzip（最外层）
 
@@ -140,7 +152,7 @@ async def accounts():
     return {"accounts": accts}
 
 
-# 验活/刷额度/保活要开无头浏览器连 muse.ai，冷启动常要几十秒：
+# 验活/刷额度/保活走协议直连也要几秒到几十秒：
 # 改后台任务，接口立刻返回，用户不用在页面等；状态查 /api/accounts/jobs。
 _JOBS: dict[str, dict] = {}
 
@@ -175,6 +187,8 @@ async def account_jobs():
 
 @app.post("/api/accounts/{aid}/test")
 async def account_test(aid: str):
+    if not pool.get_account(aid):
+        raise HTTPException(404, "账号不存在")
     async def run():
         r = await pool.atest_account(aid)   # 验活：会话是否有效、账号可用否
         try:
@@ -187,6 +201,8 @@ async def account_test(aid: str):
 
 @app.post("/api/accounts/{aid}/quota")
 async def account_quota(aid: str):
+    if not pool.get_account(aid):
+        raise HTTPException(404, "账号不存在")
     return _start_job("quota", aid, lambda: pool.arefresh_quota(aid))
 
 
@@ -396,17 +412,23 @@ async def status():
 
 @app.get("/api/tasks")
 async def tasks(limit: int = 50):
-    return {"tasks": console.list_tasks()[:limit]}
+    return {"tasks": console.list_tasks()[:max(1, min(500, limit))]}
 
 
 @app.delete("/api/tasks/{tid}")
 async def task_delete(tid: str):
+    if not console.delete_task(tid):
+        raise HTTPException(404, "任务不存在")
     return {"ok": True}
 
 
 @app.post("/api/tasks/clear")
 async def tasks_clear(body: dict | None = None):
-    return {"ok": True, "cleared": 0}
+    try:
+        keep = max(0, int((body or {}).get("keep") or 0))
+    except (TypeError, ValueError):
+        keep = 0
+    return {"ok": True, "cleared": console.clear_tasks(keep)}
 
 
 @app.get("/api/media")
@@ -414,10 +436,12 @@ async def media():
     d = ROOT / "data" / "media"
     items = []
     if d.is_dir():
-        for f in sorted(d.iterdir(), reverse=True):
-            if f.is_file():
-                items.append({"name": f.name, "size": f.stat().st_size,
-                              "url": f"/media/{f.name}"})
+        for f in sorted((x for x in d.iterdir() if x.is_file()),
+                        key=lambda x: x.stat().st_mtime, reverse=True):
+            st = f.stat()
+            items.append({"name": f.name, "size": st.st_size,
+                          "mtime": int(st.st_mtime),
+                          "url": f"/media/{f.name}"})
     return {"media": items}
 
 
@@ -520,7 +544,8 @@ async def settings_reset_key(body: dict, request: Request):
 
 @app.put("/api/settings")
 async def settings_put(body: dict):
-    vals = {k: str(v) for k, v in (body.get("settings") or {}).items()
+    vals = {k: str(v).replace("\r", "").replace("\n", "").strip()
+            for k, v in (body.get("settings") or {}).items()
             if k in SETTING_KEYS}
     if vals:
         lines = ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()             if ENV_FILE.is_file() else []
@@ -535,6 +560,10 @@ async def settings_put(body: dict):
         ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = ENV_FILE.with_suffix(".tmp")
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, ENV_FILE)
     return {"ok": True, "saved": list(vals), "note": "重启服务后生效"}
 
@@ -547,6 +576,10 @@ def _pick_account():
 
 @app.post("/api/chat")
 async def group_chat(body: GroupChat):
+    if not body.members:
+        raise HTTPException(400, "至少选一个成员")
+    if not body.message.strip():
+        raise HTTPException(400, "消息为空")
     cleanup.maybe_check()
     account = _pick_account()
     if not account:
@@ -563,6 +596,8 @@ async def group_chat(body: GroupChat):
 
 @app.post("/api/chat/single")
 async def single_chat(body: SingleChat):
+    if not body.message.strip():
+        raise HTTPException(400, "消息为空")
     cleanup.maybe_check()
     account = _pick_account()
     if not account:
@@ -575,7 +610,13 @@ async def single_chat(body: SingleChat):
 @app.get("/api/ledger")
 async def get_ledger():
     if LEDGER.is_file():
-        return json.loads(LEDGER.read_text(encoding="utf-8"))
+        try:
+            d = json.loads(LEDGER.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return {"notes": d.get("notes") or "",
+                        "projects": d.get("projects") or []}
+        except Exception:
+            pass
     return {"notes": "", "projects": []}
 
 
@@ -636,6 +677,8 @@ async def _localize_result(o):
 
 @app.post("/api/canvas/image")
 async def canvas_image(body: CanvasImage):
+    if not body.prompt.strip():
+        raise HTTPException(400, "提示词为空")
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
@@ -645,6 +688,8 @@ async def canvas_image(body: CanvasImage):
 
 @app.post("/api/canvas/video")
 async def canvas_video(body: CanvasVideo):
+    if not body.prompt.strip():
+        raise HTTPException(400, "提示词为空")
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
@@ -654,14 +699,24 @@ async def canvas_video(body: CanvasVideo):
 
 @app.get("/api/canvas/task/{task_id}")
 async def canvas_task(task_id: str):
-    return {"id": task_id, "status": "completed"}
+    # 画布生视频是同步接口，结果直接随响应返回，没有异步任务；
+    # 这里查不到就明确报 failed，前端轮询立即停，不假装 completed 空等。
+    t = console.get_task(task_id)
+    if t:
+        return {"id": task_id, "status": t.get("status") or "failed",
+                "result": t.get("summary") or ""}
+    return {"id": task_id, "status": "failed",
+            "error": "任务不存在（生视频为同步生成，结果在生成响应里）"}
 
 
 @app.get("/api/canvas/workflow")
 async def get_workflow():
     """多工作区：{workspaces:[{id,name,nodes,edges,pan,zoom}], active}，兼容旧单画布。"""
     if CANVAS.is_file():
-        d = json.loads(CANVAS.read_text(encoding="utf-8"))
+        try:
+            d = json.loads(CANVAS.read_text(encoding="utf-8"))
+        except Exception:
+            d = None
         if isinstance(d, dict) and d.get("workspaces"):
             return d
         if isinstance(d, dict) and (d.get("nodes") is not None):
@@ -674,10 +729,17 @@ async def get_workflow():
 
 @app.put("/api/canvas/workflow")
 async def put_workflow(body: dict):
+    if not isinstance(body, dict) or not isinstance(
+            body.get("workspaces"), list):
+        raise HTTPException(400, "画布数据格式不对：缺少 workspaces")
     CANVAS.parent.mkdir(parents=True, exist_ok=True)
     tmp = CANVAS.with_suffix(".tmp")
     tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2),
                    encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, CANVAS)
     return {"ok": True}
 
@@ -854,8 +916,10 @@ async def home_summary():
     def media_items():
         d = ROOT / "data" / "media"
         return [{"name": f.name, "size": f.stat().st_size,
+                 "mtime": int(f.stat().st_mtime),
                  "url": f"/media/{f.name}"}
-                for f in sorted(d.iterdir(), reverse=True) if f.is_file()] \
+                for f in sorted(d.iterdir(), key=lambda x: x.stat().st_mtime,
+                                reverse=True) if f.is_file()] \
             if d.is_dir() else []
 
     data = {
@@ -891,7 +955,8 @@ def _clean_attachments(body: dict) -> list[str]:
     out = []
     for u in (body.get("attachments") or [])[:4]:
         if isinstance(u, str) and len(u) <= 3_000_000 and (
-                u.startswith("data:image/") or u.startswith("http")):
+                u.startswith("data:image/") or u.startswith("http")
+                or u.startswith("/media/")):
             out.append(u)
     return out
 
@@ -914,7 +979,7 @@ async def console_chat(body: dict):
                    None)
     if not account:
         raise HTTPException(404, "账号不存在")
-    message = (body.get("message") or "").strip()
+    message = str(body.get("message") or "").strip()
     if not message:
         raise HTTPException(400, "消息为空")
     attachments = _clean_attachments(body)
@@ -946,9 +1011,12 @@ async def console_groups():
 @app.post("/api/console/groups")
 async def console_group_create(body: dict):
     groups = console.load_groups()
+    members = body.get("members") or []
+    if not isinstance(members, list):
+        raise HTTPException(400, "成员格式不对")
     g = {"id": uuid.uuid4().hex[:12],
-         "name": (body.get("name") or "未命名群").strip(),
-         "members": body.get("members") or [],
+         "name": str(body.get("name") or "未命名群").strip() or "未命名群",
+         "members": members,
          "history": [], "created_at": int(time.time())}
     if not g["members"]:
         raise HTTPException(400, "至少选一个成员账号")
@@ -963,9 +1031,9 @@ async def console_group_update(gid: str, body: dict):
     for g in groups:
         if g.get("id") == gid:
             if body.get("name"):
-                g["name"] = body["name"].strip()
+                g["name"] = str(body["name"]).strip() or g.get("name") or "未命名群"
             if body.get("members") is not None:
-                if not body["members"]:
+                if not isinstance(body["members"], list) or not body["members"]:
                     raise HTTPException(400, "至少留一个成员账号")
                 g["members"] = body["members"]
             if body.get("history") is not None:
@@ -979,8 +1047,11 @@ async def console_group_update(gid: str, body: dict):
 
 @app.delete("/api/console/groups/{gid}")
 async def console_group_delete(gid: str):
-    groups = [g for g in console.load_groups() if g.get("id") != gid]
-    console.save_groups(groups)
+    groups = console.load_groups()
+    kept = [g for g in groups if g.get("id") != gid]
+    if len(kept) == len(groups):
+        raise HTTPException(404, "群不存在")
+    console.save_groups(kept)
     return {"ok": True}
 
 
@@ -1002,7 +1073,7 @@ async def console_group_task(gid: str, body: dict):
     if not group:
         raise HTTPException(404, "群不存在")
     kind = body.get("kind") if body.get("kind") == "conclude" else ""
-    message = (body.get("message") or "").strip()
+    message = str(body.get("message") or "").strip()
     if kind == "conclude" and not message:
         message = "沉淀本轮结论"
     if not message:

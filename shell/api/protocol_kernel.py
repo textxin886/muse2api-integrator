@@ -573,6 +573,29 @@ async def _resolve_ref(conn: _Conn, ref) -> tuple[str, bytes, str]:
                "image/webp": "webp", "image/gif": "gif",
                "video/mp4": "mp4"}.get(mime, "bin")
         return mime, data, f"ref.{ext}"
+    # 本地转存媒体 /media/xxx（结果节点下游参考就是这个形态）：
+    # 直接读 data/media 文件转附件，不走网络。防目录穿越只取文件名。
+    media_name = ""
+    if s.startswith("/media/"):
+        media_name = s[len("/media/"):]
+    elif s.startswith("media/"):
+        media_name = s[len("media/"):]
+    elif s.startswith(("https://", "http://")) and "/media/" in urllib.parse.urlsplit(s).path:
+        media_name = urllib.parse.urlsplit(s).path.split("/media/", 1)[1]
+    if media_name:
+        name = Path(urllib.parse.unquote(media_name)).name
+        f = ROOT / "data" / "media" / name
+        if f.is_file():
+            data = f.read_bytes()
+            if len(data) > _REF_DOWNLOAD_MAX:
+                raise ValueError(f"参考图超过 {_REF_DOWNLOAD_MAX // (1024 * 1024)}MB 上限")
+            if not data:
+                raise ValueError("参考图文件为空")
+            mime = mp.detect_mime_from_magic(data) \
+                or mp.infer_mime_from_ext(name) or "application/octet-stream"
+            return mime, data, name
+        if not s.startswith(("https://", "http://")):
+            raise ValueError("参考图本地文件不存在（可能已被清理），请重新生成上游图片")
     if s.startswith(("https://", "http://")):
         data, mime, filename = await asyncio.to_thread(
             _download_bytes, s, conn.cookie_header, conn.proxy_url,
@@ -581,7 +604,7 @@ async def _resolve_ref(conn: _Conn, ref) -> tuple[str, bytes, str]:
     try:  # 裸 base64
         data = base64.b64decode(s, validate=True)
     except Exception:
-        raise ValueError("参考图格式不支持（需 data URL 或 http(s) 地址）")
+        raise ValueError("参考图格式不支持（需 data URL、http(s) 地址或本地 /media/ 路径）")
     mime = mp.detect_mime_from_magic(data)
     if not mime:
         raise ValueError("参考图 base64 无法识别类型")
