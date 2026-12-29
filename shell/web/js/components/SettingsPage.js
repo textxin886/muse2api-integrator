@@ -4,7 +4,8 @@ export default {
   data: () => ({ settings: [], queue: null, loading: false, saving: false,
                 revealDlg: false, revealInput: "", revealedKey: "", revealing: false,
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
-                chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false }),
+                chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false,
+                agnesConfigured: false, agnesKey: "" }),
   mounted() { this.load(); },
   methods: {
     async load() {
@@ -12,6 +13,7 @@ export default {
       try {
         const r = await api.settings();
         this.settings = r.settings || []; this.queue = r.queue;
+        this.agnesConfigured = !!(r.agnes && r.agnes.configured);
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.loading = false; }
     },
@@ -23,8 +25,10 @@ export default {
       try {
         const obj = {};
         this.settings.forEach(s => obj[s.key] = s.value);
+        if (this.agnesKey.trim()) obj.AGNES_API_KEY = this.agnesKey.trim();
         const r = await api.saveSettings(obj, this.queue);
-        ElementPlus.ElMessage.success("已保存，" + (r.note || "重启后生效"));
+        if (this.agnesKey.trim()) { this.agnesConfigured = true; this.agnesKey = ""; }
+        ElementPlus.ElMessage.success("已保存，Agnes 通道即时生效，其余" + (r.note || "重启后生效"));
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.saving = false; }
     },
@@ -90,6 +94,15 @@ export default {
         </el-form-item>
       </el-form>
     </template>
+    <h4>Agnes 通道 <span class="muted">画布视频卡可选 agnes-video-2.5-flash（免费档 720P/4–12秒/参考图≤5）</span></h4>
+    <el-form label-width="220px">
+      <el-form-item label="Agnes API Key">
+        <el-input v-model="agnesKey" type="password" show-password style="max-width:320px"
+          :placeholder="agnesConfigured ? '已配置（留空不改）' : '填 Agnes API Key'" />
+        <span class="muted" style="margin-left:10px">{{ agnesConfigured ? "已配置" : "未配置" }}；只存服务器 .env，不回显</span>
+      </el-form-item>
+    </el-form>
+    <p class="muted">参考图要被 Agnes 拉取，上面的「Agnes 公网访问地址」填工作台公网域名（如 https://你的域名），画布生成的 /media/ 图片才能作参考图。</p>
     <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
     <el-button :loading="loading" @click="load">重新读取</el-button>
     <el-button type="warning" plain @click="openReveal">查看管理密钥</el-button>

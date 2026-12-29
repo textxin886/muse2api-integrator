@@ -371,19 +371,23 @@ function refsOf(n){return upstream(n).filter(u=>u.media)}
 function genBody(n){const refs=refsOf(n);let mode=n.mode||"image";
  if(!["image","text","video","audio"].includes(mode)){mode="image";n.mode=mode}
  const modes=[["image","生图"],["text","文本"],["video","视频"],["audio","音频"]];
- const models={image:["muse-image"],video:["muse-video"],
+ const models={image:["muse-image"],video:["muse-video","agnes-video-2.5-flash"],
    text:["muse-spark"],audio:["muse-spark"]}[mode]||["muse-image"];
  if(!models.includes(n.model))n.model=models[0];
+ const isAgnes=mode==="video"&&n.model==="agnes-video-2.5-flash";
+ if(isAgnes){n.res="720p";n.dur=Math.max(4,Math.min(12,Number(n.dur)||10))}
  const meta={image:`${esc(n.ratio)} · ${esc(n.size||"1024")}px · ${n.count||1} 张`,
-   video:`${esc(n.res)} · ${esc(n.ratio)} · ${n.dur}s · 全能参考模式`,
+   video:isAgnes?`Agnes 免费档 · 720p · ${esc(n.ratio)} · ${n.dur}s · 参考图≤5`
+     :`${esc(n.res)} · ${esc(n.ratio)} · ${n.dur}s · 全能参考模式`,
    text:"分镜/文案生成",audio:`音色 ${esc(n.voice||"旁白")}`}[mode];
  const opts=
   mode==="image"?`${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"},{v:"4:3",t:"4:3"},{v:"3:4",t:"3:4"}])}
    ${segHtml(n,"size",[{v:"1024",t:"1024px"},{v:"1536",t:"1536px"},{v:"2048",t:"2048px"}])}
    ${segHtml(n,"count",[1,2,4].map(v=>({v,t:v+" 张"})))}`
   :mode==="video"?`${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"}])}
-   ${segHtml(n,"res",[{v:"480p",t:"480p"},{v:"720p",t:"720p"},{v:"1080p",t:"1080p"}])}
-   ${segHtml(n,"dur",[5,10,15,20,25,30].map(v=>({v,t:v+"s"})))}`
+   ${isAgnes?segHtml(n,"res",[{v:"720p",t:"720p（Agnes 免费档）"}])
+     :segHtml(n,"res",[{v:"480p",t:"480p"},{v:"720p",t:"720p"},{v:"1080p",t:"1080p"}])}
+   ${segHtml(n,"dur",(isAgnes?[4,6,8,10,12]:[5,10,15,20,25,30]).map(v=>({v,t:v+"s"})))}`
   :mode==="audio"?`${segHtml(n,"voice",[{v:"旁白",t:"旁白"},{v:"男声",t:"男声"},{v:"女声",t:"女声"},{v:"童声",t:"童声"}])}`
   :"";
  const showRefs=mode==="image"||mode==="video";
@@ -432,7 +436,9 @@ function nodeBody(n){const ups=upstream(n),upMedia=ups.map(u=>u.media).filter(Bo
       +segHtml(n,"dur",[5,10,15,20,25,30].map(v=>({v,t:v+"s"})))
      :segHtml(n,"size",[{v:"1024",t:"1024px"},{v:"1536",t:"1536px"},{v:"2048",t:"2048px"}])
       +segHtml(n,"count",[1,2,4].map(v=>({v,t:v+" 张"})))}
-   <div class="meta">Muse 生成 · ${n.type==="video"
+   ${n.type==="video"?`<select data-f="model">
+     ${["muse-video","agnes-video-2.5-flash"].map(m=>`<option ${n.model===m?"selected":""}>${m}</option>`).join("")}</select>`:""}
+   <div class="meta">${n.model==="agnes-video-2.5-flash"?"Agnes 免费档 · 720p":"Muse 生成"} · ${n.type==="video"
      ?`${esc(n.res)} · 比例 ${esc(n.ratio)} · ${n.dur}s`
      :`比例 ${esc(n.ratio)} · ${esc(n.size||"1024")}px · ${n.count||1} 张`}</div>
    ${n.media?mediaHtml(n.media):""}
@@ -474,6 +480,7 @@ function nodeEl(n){const d=document.createElement("div");
     if(c)c.textContent=el.value.length}});
   el.addEventListener("change",()=>{n[el.dataset.f]=el.value;
    if(el.dataset.f==="kind"){n.type=el.value;render()}
+   if(el.dataset.f==="model")render();
    if(el.dataset.f==="sep")render();scheduleSave()})});
  d.querySelectorAll("[data-seg]").forEach(b=>b.onclick=()=>{
    const[f,v]=b.dataset.seg.split(":");n[f]=(f==="dur"||f==="count")?Number(v):v;
@@ -812,7 +819,8 @@ function promptOf(n){const ups=upstream(n);
  const neg=[n.neg,...ups.filter(u=>u.type==="neg").map(u=>u.text)].filter(Boolean).join("，");
  let p=(n.text||"").trim()||upText;
  const md=n.type==="gen"?n.mode:n.type;
- const spec=(md==="video"?[n.ratio?`画面比例 ${n.ratio}`:"",n.res?`清晰度 ${n.res}`:"",
+ const spec=(md==="video"&&n.model==="agnes-video-2.5-flash")?"":
+   (md==="video"?[n.ratio?`画面比例 ${n.ratio}`:"",n.res?`清晰度 ${n.res}`:"",
      n.dur?`时长 ${n.dur} 秒`:""]
    :md==="image"?[n.ratio?`画面比例 ${n.ratio}`:"",
      n.size?`尺寸 ${n.size}px`:"",(n.count||1)>1?`生成 ${n.count} 张`:""]
@@ -834,7 +842,8 @@ async function runNode(n){
   document.querySelector(`.node[data-id="${n.id}"] textarea`)?.focus();
   throw new Error("提示词为空")}
  const refs=refsOf(n).map(u=>u.media);
- n.running=true;n.result="生成中（号池轮转调度）…";render();
+ const isAgnes=(n.type==="gen"?n.mode:n.type)==="video"&&n.model==="agnes-video-2.5-flash";
+ n.running=true;n.result=isAgnes?"生成中（Agnes 通道）…":"生成中（号池轮转调度）…";render();
  try{
   let url="";
   const mode=n.type==="gen"?n.mode:n.type;
@@ -842,7 +851,8 @@ async function runNode(n){
    const r=await post("/api/canvas/image",{prompt,refs});url=findUrl(r);
   }else if(mode==="video"){
    const r=await post("/api/canvas/video",
-     {prompt,first_frame:refs[0]||null,refs:refs.slice(1)});
+     {prompt,first_frame:refs[0]||null,refs:refs.slice(1),
+      model:n.model||null,ratio:n.ratio||null,dur:Number(n.dur)||null});
    url=findUrl(r);const tid=r.id||r.task_id||r.data?.id;
    if(!url&&tid)for(let i=0;i<160;i++){
      await new Promise(s=>setTimeout(s,5000));
@@ -1048,7 +1058,7 @@ document.querySelectorAll("[data-atab]").forEach(t=>t.onclick=()=>{
     :"<p class=\"meta\">暂无历史，先聊一句</p>")+
    '<button onclick="closeModal()">关闭</button>');
  if(t.dataset.atab==="mcp")openModal(`<h3>MCP 接入</h3>
-  <p>MCP 服务已对外暴露：POST /mcp（Bearer 管理密钥）。Muse 账号或任意 MCP 客户端连上即可接管画布：建/改/连/删节点、改生成配置、触发生图生视频、查结果、自动整理、批量改配置。本面板快捷指令走同一套能力。</p>
+  <p>MCP 服务已对外暴露：POST /mcp（Bearer 管理密钥）。Muse 账号或任意 MCP 客户端连上即可接管画布：建/改/连/删节点、改生成配置、触发生图生视频、查结果、自动整理、批量改配置。视频卡可选 Agnes 通道（agnes-video-2.5-flash），MCP 建卡时 model 传该值即可让 Agnes 参与搭建工作流。本面板快捷指令走同一套能力。</p>
   <button onclick="closeModal()">关闭</button>`)});
 function agentLog(who,text){const d=document.createElement("div");
  d.className="msg "+who;d.textContent=text;$("alog").appendChild(d);
@@ -1057,7 +1067,8 @@ function agentWelcome(){agentLog("ai","我是画布小助理。能帮你整理�
  const q=document.createElement("div");q.className="quick";
  q.innerHTML=["把参考图按场景、人物分类并自动整理","查一下号池还有几个可用账号",
   "把所有生成配置卡批量统一 16:9 · 720p · 15秒",
-  "基于当前人物和场景，新建一张生成配置分镜卡并连好参考图"]
+  "基于当前人物和场景，新建一张生成配置分镜卡并连好参考图",
+  "用 Agnes 搭建工作流：资产图 → 合成首帧 → Agnes 生视频"]
   .map(t=>`<button>${t}</button>`).join("");
  q.querySelectorAll("button").forEach(b=>b.onclick=()=>{
   $("ainput").value=b.textContent;q.remove();agentSend()});
@@ -1073,6 +1084,14 @@ function agentLocalAction(text){const w=ws();if(!w)return false;
    if(n.mode==="video"){n.res="720p";n.dur=15;v++}}
   render();scheduleSave();
   agentLog("ai",`已把 ${c} 张生成卡统一为 16:9，其中 ${v} 张视频卡设为 720p · 15秒。`);return true}
+ if(/agnes/i.test(text)){const w2=ws();
+  const a=addNode("gen");a.title="① 资产图 · 文生图";a.mode="image";a.model="muse-image";
+  const b=addNode("gen");b.title="② 合成首帧 · 资产图合成场景";b.mode="image";b.model="muse-image";
+  const c=addNode("gen");c.title="③ Agnes 生视频 · 首帧动起来";c.mode="video";
+  c.model="agnes-video-2.5-flash";c.res="720p";c.dur=10;
+  w2.edges.push({from:a.id,to:b.id},{from:b.id,to:c.id});
+  arrange();render();scheduleSave();
+  agentLog("ai","已用 Agnes 搭建工作流：①资产图 → ②合成首帧 → ③Agnes 生视频（720p/10s/参考图≤5）。填好每张卡提示词，依次点开始生成；Agnes 需先在设置页填 API Key 和公网访问地址。");return true}
  if(/新建.*(分镜卡|生成配置)|分镜卡/.test(text)){const g=addNode("gen");
   const refs=w.nodes.filter(n=>(n.type==="ref"||n.type==="scene")&&n.media);
   for(const r of refs)w.edges.push({from:r.id,to:g.id});
@@ -1156,7 +1175,7 @@ function normalize(){for(const w of doc.workspaces){
   for(const n of w.nodes){
    if(!["16:9","9:16","1:1","4:3","3:4"].includes(n.ratio))n.ratio="16:9";
    if(!["480p","720p","1080p"].includes(n.res))n.res="720p";
-   if(![5,10,15,20,25,30].includes(Number(n.dur)))n.dur=15;else n.dur=Number(n.dur);
+   if(![4,5,6,8,10,12,15,20,25,30].includes(Number(n.dur)))n.dur=15;else n.dur=Number(n.dur);
    if(!["1024","1536","2048"].includes(String(n.size)))n.size="1024";
    if(![1,2,4].includes(Number(n.count)))n.count=1;else n.count=Number(n.count);
    if(!["旁白","男声","女声","童声"].includes(n.voice))n.voice="旁白"}

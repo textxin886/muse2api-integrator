@@ -3,6 +3,7 @@
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
 ## 未发布
+- 画布接入 Agnes 可选视频通道：视频卡模型可选 agnes-video-2.5-flash（免费档 720P/4–12秒/参考图≤5，/media/ 参考图用公网地址拼接，结果转存本地）；设置页填 Agnes API Key（存 .env 600、不回显）与公网访问地址；小助理快捷指令一键搭建「资产图→合成首帧→Agnes 生视频」工作流，MCP 建卡/批量配置/video_generate 均可指定 Agnes 模型
 - 私聊/群聊刷新上下文：私聊记录落盘 data/chats.json、群任务落盘 data/group_tasks.json、协议 session 按私聊/各群隔离落盘 data/sessions.json（均 600 权限），刷新/重启恢复同一会话接着聊，session 失效新建时自动回放历史；群历史带成员回复，四模式都带上下文
 - 私聊/群聊图片视频：输入框可发图片附件（随消息协议附件发送），/生图、/生视频（或生成图片/生成视频）指令走协议账号池生成，图片/视频直接在气泡显示可下载，群聊 @一位成员执行
 - 加载性能优化：静态/HTML/API 响应 gzip 压缩（装 brotli 则优先）且 Cache-Control no-store 不缓存、每次拉最新；首页九宫格角标+大屏合并为 /api/home-summary 聚合接口（5 秒缓存）；CDN 脚本 defer、ECharts/Three 改大屏懒加载、关键模块预加载；uvicorn keepalive 30s/backlog/关 access log（单 worker 保协议连接一致）

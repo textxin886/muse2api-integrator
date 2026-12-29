@@ -29,7 +29,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from api import protocol_kernel
+from api import agnes, protocol_kernel
 
 ROOT = Path(__file__).resolve().parents[2]
 CANVAS = ROOT / "data" / "canvas.json"
@@ -185,9 +185,11 @@ TOOLS = [
     _tool("image_generate", "协议生图，返回 data URL",
           {"prompt": {"type": "string"}, "refs": {"type": "array"},
            "account_id": {"type": "string"}}, ["prompt"]),
-    _tool("video_generate", "协议生视频，返回 data URL（耗时较长）",
+    _tool("video_generate", "生视频：默认协议账号池；model=agnes-video-2.5-flash 走 Agnes 通道（720P/4-12秒/参考图最多5张）",
           {"prompt": {"type": "string"}, "first_frame": {"type": "string"},
-           "refs": {"type": "array"}, "account_id": {"type": "string"}},
+           "refs": {"type": "array"}, "account_id": {"type": "string"},
+           "model": {"type": "string"}, "ratio": {"type": "string"},
+           "dur": {"type": "number"}},
           ["prompt"]),
     _tool("canvas_get", "画布摘要：工作区/节点（id/类型/标题/位置/有无结果）/连线",
           {"workspace_id": {"type": "string"}}),
@@ -224,7 +226,7 @@ TOOLS = [
     _tool("canvas_config_batch", "批量改生成配置（不传 node_ids 则全部生成卡）",
           {"node_ids": {"type": "array"}, "ratio": {"type": "string"},
            "res": {"type": "string"}, "dur": {"type": "number"},
-           "mode": {"type": "string"},
+           "mode": {"type": "string"}, "model": {"type": "string"},
            "workspace_id": {"type": "string"}}),
     _tool("canvas_arrange", "自动整理分类：场景/参考→生成配置→结果分行排布",
           {"workspace_id": {"type": "string"}}),
@@ -321,7 +323,7 @@ def _summary(doc: dict, w: dict) -> dict:
                        "title": n.get("title"), "x": n.get("x"),
                        "y": n.get("y"), "mode": n.get("mode"),
                        "ratio": n.get("ratio"), "res": n.get("res"),
-                       "dur": n.get("dur"),
+                       "dur": n.get("dur"), "model": n.get("model"),
                        "has_media": bool(n.get("media")),
                        "text_preview": (n.get("text") or "")[:80]}
                       for n in w.get("nodes", [])],
@@ -354,10 +356,11 @@ async def _canvas_generate(doc, w, n, account_id):
     prompt = (n.get("text") or "").strip() or up_text
     if not prompt:
         raise ValueError("提示词为空：先在生成卡填写分镜提示词再开始生成")
-    acct = _pick(account_id)
-    if not acct:
-        raise ValueError("没有可用账号")
     mode = n.get("mode") if n.get("type") == "gen" else n.get("type")
+    use_agnes = mode == "video" and agnes.is_agnes_model(n.get("model"))
+    acct = None if use_agnes else _pick(account_id)
+    if not use_agnes and not acct:
+        raise ValueError("没有可用账号")
     if mode == "video":
         parts = [f"画面比例 {n['ratio']}" if n.get("ratio") else "",
                  f"清晰度 {n['res']}" if n.get("res") else "",
@@ -376,6 +379,10 @@ async def _canvas_generate(doc, w, n, account_id):
         prompt += f"\n避免：{n['neg']}"
     if mode == "image":
         r = await protocol_kernel.protocol_image(acct, prompt, refs=refs or None)
+    elif mode == "video" and use_agnes:
+        r = await agnes.agnes_video(n.get("text") or prompt, refs=refs,
+                                    ratio=n.get("ratio") or "16:9",
+                                    dur=n.get("dur") or 10)
     elif mode == "video":
         r = await protocol_kernel.protocol_video(
             acct, prompt, first_frame=refs[0] if refs else None,
@@ -412,7 +419,9 @@ async def _canvas_generate(doc, w, n, account_id):
         w["edges"].append({"from": n["id"], "to": o["id"]})
         outs = [o]
     _save_canvas(doc)
-    return {"node_id": n["id"], "mode": mode, "account_id": acct["id"],
+    return {"node_id": n["id"], "mode": mode,
+            "account_id": acct["id"] if acct else None,
+            "channel": "agnes" if use_agnes else "muse",
             "media": url[:200] + ("…" if len(url) > 200 else ""),
             "media_len": len(url),
             "result_nodes": [o["id"] for o in outs]}
@@ -448,6 +457,12 @@ async def _call_tool(name: str, args: dict):
         return await protocol_kernel.protocol_image(
             acct, args["prompt"], refs=args.get("refs") or None)
     if name == "video_generate":
+        if agnes.is_agnes_model(args.get("model")):
+            refs = ([args["first_frame"]] if args.get("first_frame") else []) \
+                + list(args.get("refs") or [])
+            return await agnes.agnes_video(args["prompt"], refs=refs,
+                                           ratio=args.get("ratio") or "16:9",
+                                           dur=args.get("dur") or 10)
         acct = _pick(args.get("account_id"))
         if not acct:
             raise ValueError("没有可用账号")
@@ -491,7 +506,8 @@ async def _call_tool(name: str, args: dict):
             if c.get(f) is not None:
                 n[f] = c[f]
         if c.get("mode") in MODES and not c.get("model"):
-            n["model"] = _model_for(c["mode"])
+            if not (c["mode"] == "video" and agnes.is_agnes_model(n.get("model"))):
+                n["model"] = _model_for(c["mode"])
         _save_canvas(doc)
         return {"ok": True, "node_id": n["id"]}
     if name == "canvas_node_delete":
@@ -524,10 +540,10 @@ async def _call_tool(name: str, args: dict):
             if not ids and n.get("type") != "gen":
                 continue
             cfg = _cfg(args)
-            for f in ("ratio", "res", "dur", "mode"):
+            for f in ("ratio", "res", "dur", "mode", "model"):
                 if cfg.get(f) is not None:
                     n[f] = cfg[f]
-            if cfg.get("mode") in MODES:
+            if cfg.get("mode") in MODES and not cfg.get("model"):
                 n["model"] = _model_for(cfg["mode"])
             c += 1
         _save_canvas(doc)

@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from api import accounts as account_pool, auth, cleanup, console, proxy_test, self_update
+from api import accounts as account_pool, agnes, auth, cleanup, console, proxy_test, self_update
 from api.openai_api import router as openai_router
 from api.mcp_bridge import router as mcp_router, localize_media
 from api import perf, protocol_kernel
@@ -475,6 +475,7 @@ SETTING_KEYS = {
     "MUSE2API_MEDIA_RETENTION_DAYS": "媒体保留天数(0永久)",
     "CLEANUP_ENABLED": "旁聊清理开关(1/0)",
     "CLEANUP_INTERVAL_HOURS": "清理间隔(小时)",
+    "AGNES_PUBLIC_BASE_URL": "Agnes 公网访问地址(拼参考图)",
 }
 
 
@@ -495,7 +496,9 @@ async def settings_get():
     return {"settings": [{"key": k, "label": v,
                           "value": env.get(k, os.environ.get(k, ""))}
                          for k, v in SETTING_KEYS.items()],
-            "queue": {}}
+            "queue": {},
+            "agnes": {"configured": agnes.configured(),
+                      "model": agnes.MODEL}}
 
 
 @app.post("/api/settings/reveal-key")
@@ -547,6 +550,11 @@ async def settings_put(body: dict):
     vals = {k: str(v).replace("\r", "").replace("\n", "").strip()
             for k, v in (body.get("settings") or {}).items()
             if k in SETTING_KEYS}
+    # Agnes Key 是密钥：只写不回显，空值表示不改，存 .env(600)不进 git
+    agnes_key = str((body.get("settings") or {}).get("AGNES_API_KEY") or "") \
+        .replace("\r", "").replace("\n", "").strip()
+    if agnes_key:
+        vals["AGNES_API_KEY"] = agnes_key
     if vals:
         lines = ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()             if ENV_FILE.is_file() else []
         seen = set()
@@ -658,6 +666,9 @@ class CanvasVideo(BaseModel):
     prompt: str
     first_frame: str | None = None
     refs: list[str] = []  # 多首帧/参考图：第一张作首帧，其余作参考
+    model: str | None = None  # agnes-video-2.5-flash 走 Agnes 通道
+    ratio: str | None = None
+    dur: float | None = None
 
 
 async def _localize_result(o):
@@ -690,6 +701,14 @@ async def canvas_image(body: CanvasImage):
 async def canvas_video(body: CanvasVideo):
     if not body.prompt.strip():
         raise HTTPException(400, "提示词为空")
+    if agnes.is_agnes_model(body.model):
+        refs = ([body.first_frame] if body.first_frame else []) + list(body.refs or [])
+        try:
+            return await agnes.agnes_video(body.prompt, refs=refs,
+                                           ratio=body.ratio or "16:9",
+                                           dur=body.dur or 10)
+        except agnes.AgnesError as e:
+            raise HTTPException(502, str(e)[:300])
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
