@@ -736,6 +736,24 @@ static int runBatch(const std::string& txtPath, const std::string& server,
 // ------------------------------------------------------------ 窗口
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_CTLCOLORSTATIC: {
+            HDC dc=(HDC)wp; SetBkColor(dc,RGB(255,255,255)); SetTextColor(dc,RGB(0x30,0x31,0x33));
+            static HBRUSH b=CreateSolidBrush(RGB(255,255,255)); return (LRESULT)b; }
+        case WM_CTLCOLOREDIT: {
+            HDC dc=(HDC)wp; SetBkColor(dc,RGB(0xF5,0xF7,0xFA)); SetTextColor(dc,RGB(0x30,0x31,0x33));
+            static HBRUSH b=CreateSolidBrush(RGB(0xF5,0xF7,0xFA)); return (LRESULT)b; }
+        case WM_DRAWITEM: {
+            auto* d=(DRAWITEMSTRUCT*)lp;
+            if(d->CtlID==100){ HDC dc=d->hDC; RECT r=d->rcItem;
+              HBRUSH br=CreateSolidBrush(d->itemState&ODS_DISABLED?RGB(0xA0,0xC3,0xFF):RGB(0x40,0x9E,0xFF));
+              HPEN pen=CreatePen(PS_SOLID,1,RGB(0x40,0x9E,0xFF)); SelectObject(dc,br); SelectObject(dc,pen);
+              RoundRect(dc,r.left,r.top,r.right,r.bottom,16,16);
+              wchar_t t[64]; GetWindowTextW(d->hwndItem,t,64);
+              SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+              HFONT f=CreateFontW(-17,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+              SelectObject(dc,f); DrawTextW(dc,t,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+              DeleteObject(br); DeleteObject(pen); DeleteObject(f); return TRUE; }
+            return FALSE; }
         case WM_COMMAND:
             if (LOWORD(wp) == 100) onButton(hwnd);
             return 0;
@@ -779,12 +797,12 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc; wc.hInstance = hi;
     wc.lpszClassName = L"MuseLogin";
-    wc.hbrBackground = CreateSolidBrush(RGB(0x1b, 0x1e, 0x26));
+    wc.hbrBackground = CreateSolidBrush(RGB(0xFF,0xFF,0xFF));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
     HWND hwnd = CreateWindowExW(0, L"MuseLogin", u8w("Muse 账号登录器").c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 460, 432, nullptr, nullptr, hi, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 460, 500, nullptr, nullptr, hi, nullptr);
     HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -803,21 +821,25 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         return h;
     };
     Config cfg = loadConfig();
-    label("服务地址", 20);
-    g_server = edit(cfg.server.c_str(), 46, false);
-    label("API Key", 92);
-    g_key = edit(cfg.key.c_str(), 118, true);
-    label("账号标签（留空自动生成）", 164);
-    g_label = edit("", 190, false);
-    label("代理地址", 236);
-    g_proxy = edit(cfg.proxy.c_str(), 262, false);
+    HFONT titleFont = CreateFontW(-24, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+    HWND ttl = CreateWindowExW(0,L"STATIC",u8w("Muse 账号登录器").c_str(),WS_CHILD|WS_VISIBLE,24,18,400,34,hwnd,nullptr,hi,nullptr);
+    SendMessageW(ttl,WM_SETFONT,(WPARAM)titleFont,TRUE);
+    label("登录 muse.ai 后自动同步到工作台账号池", 54);
+    label("服务地址（本地默认 127.0.0.1:18610，服务器填域名）", 88);
+    g_server = edit(cfg.server.c_str(), 114, false);
+    label("API Key（工作台管理密钥）", 160);
+    g_key = edit(cfg.key.c_str(), 186, true);
+    label("账号标签（留空自动生成）", 232);
+    g_label = edit("", 258, false);
+    label("代理地址（可选）", 304);
+    g_proxy = edit(cfg.proxy.c_str(), 330, false);
     g_btn = CreateWindowExW(0, L"BUTTON", u8w("登录并同步").c_str(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-        24, 310, 400, 40, hwnd, (HMENU)100, hi, nullptr);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        24, 378, 400, 44, hwnd, (HMENU)100, hi, nullptr);
     SendMessageW(g_btn, WM_SETFONT, (WPARAM)font, TRUE);
     g_status = CreateWindowExW(0, L"STATIC", L"",
         WS_CHILD | WS_VISIBLE | SS_LEFT,
-        24, 360, 400, 44, hwnd, nullptr, hi, nullptr);
+        24, 432, 400, 44, hwnd, nullptr, hi, nullptr);
     SendMessageW(g_status, WM_SETFONT, (WPARAM)font, TRUE);
     ShowWindow(hwnd, show);
     MSG m;
