@@ -4,6 +4,6 @@
 不带内核本体。以后上传 git 仓库只带清单，用户在工作台「内核管理」页
 点下载/更新，面板把内核拉到清单 path 指定位置。
 
-- upstream-muse2api：git 内核，path=upstream，更新只 git pull --ff-only
+- 协议直连内核：自研随包（shell/api/protocol_kernel.py），无外部内核
 - muse-cli：pip 内核，path=venv-cleanup，更新 pip install -U
 - muse-media-skill：自有技能，本地随仓库

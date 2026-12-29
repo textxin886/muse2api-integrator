@@ -161,7 +161,7 @@ PUBLIC = {"/api/auth/status", "/api/auth/setup", "/api/auth/login",
 
 def _api_key_ok(request: Request) -> bool:
     """登录器 exe 等程序带管理密钥调 /admin/* 接口，不走浏览器登录。"""
-    key = os.environ.get("UPSTREAM_API_KEY", "")
+    key = os.environ.get("MUSE2API_KEY", "") or os.environ.get("UPSTREAM_API_KEY", "")
     if not key:
         try:
             for line in (ROOT / ".env").read_text(

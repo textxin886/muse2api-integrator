@@ -6,7 +6,9 @@ src-tauri/src/protocol_muse.rs，本文件为独立重写，未复制其代码�
 """
 from __future__ import annotations
 
+import base64
 import json
+import re
 import secrets
 import urllib.parse
 import urllib.request
@@ -523,3 +525,792 @@ class LineBuffer:
                 except ValueError:
                     pass
         return lines
+
+
+# ---------- 媒体（生图/生视频） ----------
+# 协议事实（参考叠号 protocol_muse.rs，独立重写）：Muse 没有专用生图/生视频
+# 端点，生成走普通 /chat/stream 对话，由 VM 内 agent 工具产出；成品以多种
+# 形态回流：事件 payload 内的结构化媒体块（url/path/variants/media_paths/
+# tool result metadata）、display_text 里的 markdown / [image: mime path]
+# 方括号标签 / 裸 daemon 路径，以及 /chat/history 本轮条目。daemon 路径
+# （workspace/...、/fs/raw/...、/media/raw/...、sandbox://...）需再经
+# GET /fs/raw/<rel> 或 POST /fs/read 拉字节；http 直链可能带 media_grant
+# 查询参数（自带授权，优先不带 cookie 拉取）。参考图附件：小图内联
+# {type:image,data_base64}，大文件先分片 POST /fs/write 到
+# workspace/user/files/ 再以 {type:file_ref,path} 引用。
+INLINE_IMAGE_SINGLE_MAX = 2 * 1024 * 1024
+INLINE_IMAGE_TOTAL_MAX = 3 * 1024 * 1024
+FS_WRITE_CHUNK = 262_144
+FS_SINGLE_WRITE_MAX = 8 * 1024 * 1024
+UPLOAD_DIR = "workspace/user/files"
+
+_EXT_MIME = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "webp": "image/webp", "gif": "image/gif", "svg": "image/svg+xml",
+    "heic": "image/heic", "heif": "image/heif", "avif": "image/avif",
+    "mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm",
+    "mov": "video/quicktime", "mp3": "audio/mpeg", "wav": "audio/wav",
+    "ogg": "audio/ogg", "m4a": "audio/mp4", "pdf": "application/pdf",
+}
+_MEDIA_EXTS = {e for e, m in _EXT_MIME.items()
+               if m.split("/")[0] in ("image", "video", "audio")}
+
+
+def infer_mime_from_ext(name_or_path: str) -> Optional[str]:
+    clean = re.split(r"[?#]", name_or_path or "", maxsplit=1)[0]
+    if "." not in clean.rsplit("/", 1)[-1]:
+        return None
+    return _EXT_MIME.get(clean.rsplit(".", 1)[-1].lower())
+
+
+def detect_mime_from_magic(data: bytes) -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if data.startswith(b"ID3"):
+        return "audio/mpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    return None
+
+
+def classify_media_kind(value: str = "", mime: Optional[str] = None,
+                        name: Optional[str] = None) -> str:
+    """image/video/audio/file；mime 优先，其次扩展名。"""
+    m = (mime or "").strip().lower()
+    if m.startswith("data:"):
+        m = m[5:].split(";", 1)[0]
+    for kind in ("image", "video", "audio"):
+        if m.startswith(kind + "/"):
+            return kind
+    for cand in (value, name or ""):
+        mm = infer_mime_from_ext(cand or "")
+        if mm:
+            k = mm.split("/")[0]
+            return k if k in ("image", "video", "audio") else "file"
+    return "file"
+
+
+@dataclass
+class MediaCandidate:
+    """一个待解析的媒体引用。source_type: daemon|http|data。"""
+    kind: str                      # image|video|audio|file
+    source_type: str
+    value: str                     # daemon 相对路径 / http URL / data URL
+    mime_type: Optional[str] = None
+    name: Optional[str] = None
+    fallback_url: Optional[str] = None   # variants.original 等 http 备选
+
+    @property
+    def dedup_key(self) -> str:
+        if self.source_type == "data":
+            return f"data:{len(self.value)}:{self.value[:64]}"
+        return f"{self.source_type}:{self.value}"
+
+
+def normalize_daemon_rel_path(raw: str) -> Optional[str]:
+    """任意 daemon 引用归一为工作区相对路径；非法/越界返回 None。"""
+    s = (raw or "").strip()
+    if not s or len(s) > 4096 or "\\" in s or "\x00" in s:
+        return None
+    if s.startswith(("https://", "http://")):
+        s = urllib.parse.urlparse(s).path
+        s = urllib.parse.unquote(s)
+    elif s.startswith("sandbox://"):
+        s = re.split(r"[?#]", s[len("sandbox://"):], maxsplit=1)[0]
+    else:
+        s = re.split(r"[?#]", s, maxsplit=1)[0]
+    for marker in ("/fs/raw/", "fs/raw/", "/media/raw/", "media/raw/"):
+        if marker in s:
+            s = s.split(marker, 1)[1]
+            break
+    if s.startswith("/home/hatch/workspace/"):
+        s = "workspace/" + s[len("/home/hatch/workspace/"):]
+    elif s.startswith("/home/hatch/"):
+        s = "workspace/" + s[len("/home/hatch/"):].lstrip("/")
+    rel = s.lstrip("/")
+    if not rel or any(seg in ("", ".", "..") for seg in rel.split("/")):
+        return None
+    return rel
+
+
+def is_daemon_ref(s: str) -> bool:
+    return (s.startswith("sandbox://") or "/fs/raw/" in s
+            or "/media/raw/" in s or s.startswith("/home/hatch/")
+            or s.startswith("workspace/")
+            or (s.startswith("/") and not s.startswith("//")))
+
+
+def is_uploaded_path(path: str) -> bool:
+    rel = normalize_daemon_rel_path(path) or path.strip().lstrip("/")
+    return rel.lower().startswith(UPLOAD_DIR + "/")
+
+
+def filter_uploaded(cands: list[MediaCandidate],
+                    uploaded_paths: Iterable[str] = ()) -> list[MediaCandidate]:
+    """剔除用户自己上传的参考图回显，避免把参考图当生成结果。"""
+    ups = {p.strip().lstrip("/").lower() for p in uploaded_paths}
+    out = []
+    for c in cands:
+        if c.source_type == "daemon" and (
+                is_uploaded_path(c.value) or c.value.lower() in ups):
+            continue
+        out.append(c)
+    return out
+
+
+def _s(v: Any) -> Optional[str]:
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    return None
+
+
+class _CandBag:
+    """候选收集器：按 dedup_key 去重，后到者补 fallback/mime/name/kind。"""
+
+    def __init__(self) -> None:
+        self.items: list[MediaCandidate] = []
+        self._idx: dict[str, int] = {}
+
+    def add(self, cand: MediaCandidate) -> None:
+        i = self._idx.get(cand.dedup_key)
+        if i is None:
+            self._idx[cand.dedup_key] = len(self.items)
+            self.items.append(cand)
+            return
+        old = self.items[i]
+        old.fallback_url = old.fallback_url or cand.fallback_url
+        old.mime_type = old.mime_type or cand.mime_type
+        old.name = old.name or cand.name
+        if old.kind == "file" and cand.kind != "file":
+            old.kind = cand.kind
+
+    def add_daemon(self, raw_path: str, hint_kind: Optional[str] = None,
+                   mime: Optional[str] = None, name: Optional[str] = None,
+                   fallback_url: Optional[str] = None) -> None:
+        rel = normalize_daemon_rel_path(raw_path)
+        if not rel:
+            return
+        mime = mime or infer_mime_from_ext(rel)
+        kind = classify_media_kind(rel, mime, name)
+        if kind == "file" and hint_kind:
+            h = hint_kind.lower()
+            kind = {"image": "image", "media": "image", "video": "video",
+                    "audio": "audio"}.get(h, kind)
+        self.add(MediaCandidate(
+            kind, "daemon", rel, mime,
+            name or rel.rsplit("/", 1)[-1] or None, fallback_url))
+
+
+# ----- 文本形态：markdown / 方括号标签 / 裸路径 -----
+_MD_LINK = re.compile(r"(!?)\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+_BRACKET = re.compile(r"\[([^\[\]\n]{4,})\](?!\()")
+_PLAIN_TOKEN = re.compile(r"[^\s`\"'()<>\[\],;]+")
+_HEX16 = re.compile(r"^[0-9a-fA-F]{16,}\.(png|jpe?g|gif|webp|heic|heif|avif|svg|mp4|mov|webm|m4v)$")
+
+
+def _collect_from_text(text: str, bag: _CandBag) -> None:
+    if not text:
+        return
+    for is_img, label, target in _MD_LINK.findall(text):
+        target = target.strip()
+        if is_daemon_ref(target):
+            kind = classify_media_kind(target, None, label or None)
+            if is_img or "/fs/raw/" in target or "/media/raw/" in target \
+                    or target.startswith("sandbox://") or kind != "file":
+                bag.add_daemon(target, "image" if is_img and kind == "file"
+                               else None, name=label or None,
+                               fallback_url=target if target.startswith(
+                                   ("https://", "http://")) else None)
+        elif target.startswith(("https://", "http://")):
+            kind = classify_media_kind(target)
+            if is_img or kind != "file" or "media_grant=" in target:
+                bag.add(MediaCandidate(
+                    kind if kind != "file" else "image", "http", target,
+                    infer_mime_from_ext(target), label or None))
+    for inner in _BRACKET.findall(text):
+        _collect_bracket(inner.strip(), bag)
+    for tok in _PLAIN_TOKEN.findall(text):
+        if not (tok.startswith(("workspace/", "/workspace/", "/home/hatch/",
+                                 "sandbox://", "/fs/raw/", "/media/raw/"))):
+            continue
+        ext = re.split(r"[?#]", tok, maxsplit=1)[0].rsplit(".", 1)[-1].lower()
+        if ext not in _MEDIA_EXTS or is_uploaded_path(tok):
+            continue
+        bag.add_daemon(tok)
+
+
+def _collect_bracket(inner: str, bag: _CandBag) -> None:
+    low = inner.lower()
+    for prefix, kind in (("image:", "image"), ("video:", "video"),
+                         ("audio:", "audio"), ("file:", None)):
+        if low.startswith(prefix):
+            parts = inner[len(prefix):].split()
+            if len(parts) < 2:
+                return
+            mime, path = parts[0], parts[1]
+            if kind and not mime.lower().startswith(kind + "/"):
+                return
+            k = kind or classify_media_kind(path, mime)
+            if path.startswith(("https://", "http://")):
+                bag.add(MediaCandidate(k, "http", path, mime,
+                                       path.rsplit("/", 1)[-1] or None))
+            else:
+                bag.add_daemon(path, k, mime)
+            return
+    base = inner.rsplit("/", 1)[-1]
+    if _HEX16.match(base):
+        bag.add_daemon(inner, mime=infer_mime_from_ext(inner) or "image/png")
+
+
+def collect_media_from_text(text: str) -> list[MediaCandidate]:
+    bag = _CandBag()
+    _collect_from_text(text or "", bag)
+    return bag.items
+
+
+def strip_media_placeholders(text: str) -> str:
+    """去掉回复文本里的媒体占位（markdown daemon 图 / 方括号标签）。"""
+    def md_sub(m: re.Match) -> str:
+        t = m.group(3)
+        if m.group(1) and (t.startswith(("sandbox://", "/fs/raw/",
+                                          "/media/raw/", "workspace/"))):
+            return ""
+        return m.group(0)
+
+    out = _MD_LINK.sub(md_sub, text or "")
+
+    def br_sub(m: re.Match) -> str:
+        inner = m.group(1).strip()
+        low = inner.lower()
+        if low.startswith(("image:", "video:", "audio:", "file:")) \
+                or _HEX16.match(inner.rsplit("/", 1)[-1]):
+            return ""
+        return m.group(0)
+
+    out = _BRACKET.sub(br_sub, out)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+# ----- 结构化形态：事件/history JSON 递归 -----
+_RECURSE_KEYS = (
+    "payload", "content", "messages", "chat_events", "events", "resources",
+    "attachments", "files", "media", "variants", "widgets", "placeholders",
+    "transcript", "items", "images", "videos", "video", "audios", "audio",
+    "artifacts", "tool_result", "tool_call", "tool_calls", "result",
+    "output", "part", "parts", "block", "blocks", "elements", "entries",
+    "attachment", "file", "image", "data", "message", "delta", "metadata",
+)
+_MEDIA_TYPES = {"image", "image_url", "video", "audio", "file", "file_ref",
+                "attachment", "artifact", "media"}
+
+
+def _maybe_json(v: Any) -> Any:
+    if isinstance(v, str):
+        t = v.strip()
+        if t.startswith(("{", "[")):
+            try:
+                return json.loads(t)
+            except ValueError:
+                return v
+    return v
+
+
+def _variants(node: dict) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """variants.original/thumbnail（或 media/metadata 内嵌）→ (url,mime,path)。"""
+    var = node.get("variants")
+    if isinstance(var, dict):
+        u = _s(var.get("original")) or _s(var.get("thumbnail"))
+        if u and u.startswith(("https://", "http://")):
+            return u, None, None
+    for key in ("media", "metadata"):
+        child = _maybe_json(node.get(key))
+        if isinstance(child, dict):
+            u, mime, path = _variants(child)
+            mime = mime or _s(child.get("mime_type")) or _s(child.get("media_type")) \
+                or _s(child.get("content_type")) or _s(child.get("mimeType"))
+            path = path or _s(child.get("path"))
+            if u:
+                return u, mime, path
+    return None, None, None
+
+
+def _metadata_media_paths(val: Any, bag: _CandBag, depth: int = 0) -> None:
+    """tool 输出 metadata：{media_type, media_paths:[...]}（可嵌 output/stdout）。"""
+    if depth > 3:
+        return
+    obj = _maybe_json(val)
+    if not isinstance(obj, dict):
+        return
+    mtype = _s(obj.get("media_type")) or "image"
+    paths = obj.get("media_paths")
+    if isinstance(paths, list):
+        for p in paths:
+            if _s(p):
+                bag.add_daemon(p, mtype)
+    for key in ("output", "stdout"):
+        if key in obj:
+            _metadata_media_paths(obj[key], bag, depth + 1)
+
+
+def _collect_recursive(node: Any, bag: _CandBag, depth: int = 0) -> None:
+    if depth > 16 or len(bag.items) >= 32:
+        return
+    node = _maybe_json(node)
+    if isinstance(node, list):
+        for item in node:
+            _collect_recursive(item, bag, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+    role = (_s(node.get("role")) or _s(node.get("sender")) or "").lower()
+    if role == "user":
+        return  # 用户消息里的参考图不是生成结果
+    ptype = (_s(node.get("type")) or _s(node.get("kind")) or "").lower()
+    var_url, var_mime, var_path = _variants(node)
+    mime = (_s(node.get("mime_type")) or _s(node.get("media_type"))
+            or _s(node.get("content_type")) or _s(node.get("mimeType"))
+            or var_mime)
+    name = (_s(node.get("filename")) or _s(node.get("file_name"))
+            or _s(node.get("name")) or _s(node.get("title"))
+            or _s(node.get("alt")) or _s(node.get("label")))
+
+    if ptype == "tool_call" and isinstance(node.get("result"), dict):
+        meta = _maybe_json(node["result"].get("metadata"))
+        if isinstance(meta, dict):
+            ftype = _s(meta.get("file_type"))
+            paths = meta.get("file_paths")
+            if isinstance(paths, list):
+                for p in paths:
+                    if _s(p):
+                        bag.add_daemon(p, ftype)
+            if "output" in meta:
+                _metadata_media_paths(meta["output"], bag)
+    if ptype == "text" and isinstance(node.get("text"), str):
+        _collect_from_text(node["text"], bag)
+
+    # 内联 base64
+    b64 = _s(node.get("data_base64")) or _s(node.get("b64_json")) \
+        or _s(node.get("base64"))
+    if not b64 and (ptype in ("image", "base64", "video", "audio")
+                    or (mime or "").split("/")[0] in ("image", "video", "audio")):
+        b64 = _s(node.get("data"))
+    src = node.get("source") if isinstance(node.get("source"), dict) else {}
+    if not b64 and (_s(src.get("type")) or "").lower() == "base64":
+        b64 = _s(src.get("data"))
+    eff_mime = mime or _s(src.get("media_type")) or _s(src.get("mime_type"))
+
+    handled = False
+    if b64:
+        if b64.startswith("data:"):
+            data_url = b64
+        else:
+            m = eff_mime or infer_mime_from_ext(name or "") or "image/png"
+            data_url = f"data:{m};base64,{b64}"
+        bag.add(MediaCandidate(classify_media_kind(data_url, eff_mime, name),
+                               "data", data_url, eff_mime, name, var_url))
+        handled = True
+
+    if not handled:
+        iu = node.get("image_url")
+        url = (_s(node.get("url"))
+               or (_s(iu) if isinstance(iu, str)
+                   else _s(iu.get("url")) if isinstance(iu, dict) else None)
+               or _s(node.get("data_url")) or _s(node.get("href"))
+               or _s(node.get("src")) or _s(node.get("uri"))
+               or _s(node.get("file_url")) or _s(node.get("download_url"))
+               or _s(node.get("media_url")) or _s(node.get("video_url")))
+        if url:
+            if url.startswith("data:"):
+                bag.add(MediaCandidate(
+                    classify_media_kind(url, eff_mime, name), "data", url,
+                    eff_mime, name, var_url))
+                handled = True
+            elif is_daemon_ref(url):
+                # http 形态的 daemon 引用（如 media_grant 直链）保留原 URL
+                # 作 fallback：daemon 拉取失败时还能凭 grant 下载
+                bag.add_daemon(url, ptype, eff_mime, name,
+                               var_url or (url if url.startswith(
+                                   ("https://", "http://")) else None))
+                handled = True
+            elif url.startswith(("https://", "http://")):
+                kind = classify_media_kind(url, eff_mime, name)
+                looks_dl = "/download" in url.lower() \
+                    or "download=1" in url.lower() or "media_grant=" in url
+                if ptype in _MEDIA_TYPES or iu is not None \
+                        or kind != "file" or looks_dl:
+                    if kind == "file":
+                        kind = ("video" if ptype == "video" else
+                                "audio" if ptype == "audio" else "image")
+                    bag.add(MediaCandidate(kind, "http", url, eff_mime,
+                                           name, var_url))
+                    handled = True
+
+    if not handled:
+        path = (_s(node.get("path")) or _s(node.get("file_path"))
+                or _s(node.get("fs_path")) or _s(node.get("local_path"))
+                or _s(node.get("relative_path")) or _s(node.get("image_path"))
+                or _s(node.get("media_path")) or _s(node.get("video_path"))
+                or _s(node.get("output_path")) or var_path)
+        if path:
+            kind = classify_media_kind(path, eff_mime, name)
+            if ptype in _MEDIA_TYPES or kind != "file" or var_url \
+                    or any(k in node for k in
+                           ("image_path", "media_path", "video_path")):
+                bag.add_daemon(path, ptype, eff_mime, name, var_url)
+                handled = True
+
+    if not handled and var_url:
+        kind = classify_media_kind(var_url, eff_mime, name)
+        if kind == "file":
+            kind = {"video": "video", "audio": "audio"}.get(ptype, "image")
+        bag.add(MediaCandidate(kind, "http", var_url, eff_mime, name))
+
+    for key in _RECURSE_KEYS:
+        if key in node:
+            _collect_recursive(node[key], bag, depth + 1)
+
+
+def collect_media_candidates(root: Any) -> list[MediaCandidate]:
+    """从任意事件/history JSON 递归提取媒体候选（已去重、剔除 user 回显）。"""
+    bag = _CandBag()
+    _collect_recursive(root, bag)
+    # display_text/content 里的文本形态（结构化递归不扫普通字符串字段）
+    if isinstance(root, dict):
+        payload = root.get("payload") if isinstance(root.get("payload"), dict) else {}
+        for cont in (root, payload):
+            for key in ("display_text", "content"):
+                if isinstance(cont.get(key), str):
+                    _collect_from_text(cont[key], bag)
+    return bag.items
+
+
+# ----- /chat/history 本轮窗口 -----
+def _entry_field(entry: Any, key: str) -> Optional[str]:
+    if not isinstance(entry, dict):
+        return None
+    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+    return _s(entry.get(key)) or _s(payload.get(key))
+
+
+def history_entries(hist: Any) -> list:
+    if not isinstance(hist, dict):
+        return []
+    root = hist.get("data") or hist.get("result") or hist
+    if not isinstance(root, dict):
+        return []
+    arr = root.get("chat_events") or root.get("messages") \
+        or root.get("items") or root
+    if not isinstance(arr, list):
+        return []
+    entries = list(arr)
+    seqs = [e.get("seq") for e in entries
+            if isinstance(e, dict) and isinstance(e.get("seq"), (int, float))]
+    if len(seqs) >= 2 and seqs[0] > seqs[-1]:
+        entries.sort(key=lambda e: e.get("seq", float("inf"))
+                     if isinstance(e, dict) else float("inf"))
+    return entries
+
+
+def _entry_role(entry: Any) -> str:
+    event = (_entry_field(entry, "event")
+             or _entry_field(entry, "event_name") or "").lower()
+    role = (_entry_field(entry, "role") or event
+            or _entry_field(entry, "type") or "").lower()
+    if event == "message.user" or role.endswith(".user"):
+        return "user"
+    if role.endswith(".assistant"):
+        return "assistant"
+    return role
+
+
+def history_turn(hist: Any, node_id: str = "",
+                 fallback_latest: bool = False) -> list:
+    """本轮条目：匹配 node_id 的 user 条目之后、下一条 user 之前。
+
+    node_id 匹配 node_id/client_node_id/request_id/message_id/id 及
+    metadata 内同名字段。匹配不到且 fallback_latest 时取最后一轮。
+    """
+    entries = history_entries(hist)
+    if not entries:
+        return []
+    node = (node_id or "").strip()
+    idx = None
+    if node:
+        for i, e in enumerate(entries):
+            if _entry_role(e) != "user" or not isinstance(e, dict):
+                continue
+            payload = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+            meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            meta2 = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+            ids = [_entry_field(e, k) for k in
+                   ("node_id", "client_node_id", "request_id",
+                    "message_id", "id")]
+            ids += [_s(meta.get(k)) for k in ("node_id", "client_node_id")]
+            ids += [_s(meta2.get(k)) for k in ("node_id", "client_node_id")]
+            if node in ids:
+                idx = i
+    if idx is None:
+        if not fallback_latest:
+            return []
+        for i in range(len(entries) - 1, -1, -1):
+            if _entry_role(entries[i]) == "user":
+                idx = i
+                break
+        if idx is None:
+            return []
+    turn = []
+    for e in entries[idx + 1:]:
+        if _entry_role(e) == "user":
+            break
+        turn.append(e)
+    return turn
+
+
+def extract_media_from_history(hist: Any, node_id: str = "",
+                               fallback_latest: bool = False
+                               ) -> list[MediaCandidate]:
+    bag = _CandBag()
+    for entry in history_turn(hist, node_id, fallback_latest):
+        for cand in collect_media_candidates(entry):
+            bag.add(cand)
+    return filter_uploaded(bag.items)
+
+
+# ----- 完成判定 / 额度 -----
+_PENDING_STOP = {"tool_use", "tool_calls", "requires_action", "approval",
+                 "needs_review", "waiting_review", "pending_review",
+                 "review_required"}
+_PENDING_STATUS = {"waiting_approval", "pending_approval", "needs_review",
+                   "waiting_review", "pending_review", "review_required",
+                   "in_progress", "running", "pending", "generating"}
+
+
+def message_done_has_pending_work(payload: dict) -> bool:
+    """message_done 后是否还有工具/审批/后台任务在跑（媒体可能还没到）。"""
+    if not isinstance(payload, dict):
+        return False
+    stop = (_s(payload.get("stop_reason"))
+            or _s(payload.get("finish_reason")) or "").lower()
+    if stop in _PENDING_STOP:
+        return True
+    if (_s(payload.get("status")) or "").lower() in _PENDING_STATUS:
+        return True
+    if isinstance(payload.get("actions"), list) and payload["actions"]:
+        return True
+    if _s(payload.get("background_job_id")) or payload.get("is_background"):
+        return True
+    ph = payload.get("placeholders")
+    if isinstance(ph, list) and any(
+            isinstance(p, dict) and (p.get("resolved") is False
+                                     or (_s(p.get("status")) or "").lower()
+                                     in _PENDING_STATUS)
+            for p in ph):
+        return True
+    return False
+
+
+def detect_media_quota_exhausted(text: str) -> Optional[str]:
+    """额度/地区限制文案识别，命中返回可读原因。"""
+    low = (text or "").lower()
+    if any(k in low for k in ("video_weekly_budget_exhausted",
+                              "media_weekly_budget_exhausted",
+                              "weekly video generation limit",
+                              "reached your weekly video")):
+        return "视频周额度已用完"
+    if any(k in low for k in ("video_daily_budget_exhausted",
+                              "media_daily_budget_exhausted",
+                              "daily video generation limit",
+                              "reached your daily video")):
+        return "视频日额度已用完"
+    if "video" in low and "limit" in low and any(
+            k in low for k in ("reached", "exhaust", "exceed", "used up")):
+        return "视频生成额度已达上限"
+    if any(k in low for k in ("not available in your region",
+                              "not available in your country",
+                              "该地区暂不支持", "所在地区不支持")):
+        return "当前地区不支持该媒体生成"
+    return None
+
+
+def text_promises_async_media(text: str) -> bool:
+    """回复只承诺稍后交付（后台生成中），需继续等而非当完成。"""
+    t = text or ""
+    return any(k in t for k in ("正在生成", "生成中", "稍后", "马上就好",
+                                "请稍等", "完成后", "generating",
+                                "in progress", "will be ready"))
+
+
+# ----- 请求构造：prompt / 附件 -----
+def build_media_prompt(kind: str, prompt: str, has_refs: bool = False,
+                       aspect_ratio: Optional[str] = None,
+                       size: Optional[str] = None,
+                       duration: Optional[float] = None,
+                       extra: Optional[str] = None) -> str:
+    """生图/生视频 prompt 包装：直出、不反问、不用历史素材。"""
+    p = (prompt or "").strip()
+    parts: list[str] = []
+    if kind == "video":
+        if has_refs:
+            parts.append("基于我本次上传附带的参考图片生成视频"
+                         "（以第一张作为起始帧/主要参考，其余作主体与风格参考；"
+                         f"严禁使用历史图片或其他图像）：{p}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本生成，严禁参考任何历史图片"
+                         f"或上下文）：生成一个视频：{p}")
+        if duration:
+            parts.append(f"时长严格为 {duration:g} 秒")
+        parts.append("通道要求：请直接使用 Muse 内置通道立即生成并交付成品"
+                     "视频文件，无需向我确认通道或连接，不要只记待生成清单；"
+                     "严禁在生成前停下来核对细节、反问定版或只输出选项等我确认，"
+                     "必须直接生成并交付完整成品视频")
+    else:
+        if has_refs:
+            parts.append(f"基于我本次上传附带的参考图片进行生图/编辑，"
+                         f"输出一张图片：{p}")
+        else:
+            parts.append("全新文生图创作（未提供参考图，请勿查找历史相册或"
+                         f"向用户索要原图，直接根据文字描述从零生成一张全新图片）：{p}")
+        parts.append("直出要求：请直接按上述要求一次生成并交付成品图片，"
+                     "严禁在生图前停下来核对细节冲突、反问定版或只输出"
+                     "版式选项等我确认")
+    ar = (aspect_ratio or "").strip()
+    sz = (size or "").strip()
+    if ar:
+        parts.append(f"画面比例严格为 {ar}")
+    elif sz:
+        parts.append(f"尺寸/比例：{sz}")
+    if extra:
+        parts.append(extra.strip())
+    return "，".join(x for x in parts if x)
+
+
+def upload_rel_path(filename: str, idx: int) -> str:
+    stem, dot, ext = (filename or "file").strip().rpartition(".")
+    if not stem:
+        stem, ext = (filename or "file").strip(), ""
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)[:48] or "file"
+    safe_ext = re.sub(r"[^A-Za-z0-9.]", "", ("." + ext) if ext else "")[:16]
+    tag = uuid.uuid4().hex[:6]
+    return f"{UPLOAD_DIR}/{safe_stem}_{idx}_{tag}{safe_ext}"
+
+
+def fs_write_body(path: str, data: bytes, overwrite: bool, append: bool,
+                  create_parent: bool) -> bytes:
+    return json.dumps({
+        "path": path,
+        "data_base64": base64.b64encode(data).decode(),
+        "overwrite": overwrite, "append": append,
+        "create_parent": create_parent,
+    }).encode()
+
+
+def inline_image_item(mime: str, data: bytes, filename: str) -> dict:
+    return {"type": "image", "mime_type": mime,
+            "data_base64": base64.b64encode(data).decode(),
+            "filename": filename}
+
+
+def file_ref_item(mime: str, rel_path: str, filename: str) -> dict:
+    return {"type": "file_ref", "mime_type": mime, "path": rel_path,
+            "filename": filename}
+
+
+def append_uploaded_manifest(prompt: str, items: list[dict]) -> str:
+    """file_ref 附件在 prompt 尾部附清单（agent 按路径取参考素材）。"""
+    lines = []
+    for item in items:
+        if item.get("type") != "file_ref":
+            continue
+        rel = (item.get("path") or "").strip().lstrip("/")
+        if not rel or rel in prompt:
+            continue
+        lines.append(f"- {item.get('filename') or rel} "
+                     f"({item.get('mime_type') or 'application/octet-stream'})"
+                     f"：/{rel}（工作区相对路径：{rel}）")
+    if not lines:
+        return prompt
+    block = "[已上传至工作区的参考附件]\n" + "\n".join(lines)
+    return f"{prompt.rstrip()}\n\n{block}" if prompt.strip() else block
+
+
+def parse_data_url(ref: str) -> Optional[tuple[str, bytes]]:
+    """data:<mime>;base64,<...> → (mime, bytes)；非 data URL 返回 None。"""
+    s = (ref or "").strip()
+    if not s.startswith("data:") or "," not in s:
+        return None
+    meta, payload = s[5:].split(",", 1)
+    mime = meta.split(";", 1)[0].strip() or "application/octet-stream"
+    try:
+        if ";base64" in meta:
+            data = base64.b64decode(payload, validate=False)
+        else:
+            data = urllib.parse.unquote_to_bytes(payload)
+    except Exception:
+        return None
+    return mime, data
+
+
+def extract_daemon_payload_bytes(raw: bytes, max_bytes: int
+                                 ) -> Optional[tuple[bytes, Optional[str]]]:
+    """daemon 文件响应 → (字节, mime)：裸字节或 JSON 包裹的 base64/content。"""
+    if not raw:
+        return None
+    if raw[:1] == b"{":
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            val = None
+        if isinstance(val, dict):
+            inner = val.get("result") if isinstance(val.get("result"), dict) else val
+            mime = (_s(inner.get("mime_type")) or _s(inner.get("content_type"))
+                    or _s(val.get("mime_type")) or _s(val.get("content_type")))
+            encoding = (_s(inner.get("encoding"))
+                        or _s(val.get("encoding")) or "").lower()
+            b64 = (_s(inner.get("data_base64"))
+                   or _s(inner.get("content_base64"))
+                   or _s(val.get("data_base64"))
+                   or _s(val.get("content_base64")))
+            if b64:
+                pure = b64.split(",", 1)[1] if b64.startswith("data:") \
+                    and "," in b64 else b64
+                try:
+                    data = base64.b64decode(pure)
+                except Exception:
+                    data = b""
+                if data and len(data) <= max_bytes:
+                    return data, detect_mime_from_magic(data) or mime
+                return None
+            text = inner.get("content") or inner.get("data") \
+                or val.get("content") or val.get("data")
+            if isinstance(text, str) and text:
+                looks_text = any(c in text for c in "<\n\r{ ")
+                if encoding in ("utf8", "utf-8", "text") \
+                        or (encoding != "base64" and looks_text):
+                    data = text.encode()
+                    return (data, mime) if len(data) <= max_bytes else None
+                pure = text.split(",", 1)[1] if text.startswith("data:") \
+                    and "," in text else text.strip()
+                try:
+                    data = base64.b64decode(pure)
+                except Exception:
+                    data = b""
+                if data and len(data) <= max_bytes:
+                    return data, detect_mime_from_magic(data) or mime
+                if encoding != "base64" and len(text.encode()) <= max_bytes:
+                    return text.encode(), mime
+                return None
+    if len(raw) <= max_bytes:
+        return raw, detect_mime_from_magic(raw)
+    return None

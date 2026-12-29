@@ -2,7 +2,7 @@
 """组装绿色包：dist/muse2api-green-<platform>/ + 压缩包。
 
 仓库不带内核本体/data/.env/密钥/代理：组装时只复制 shell、launcher、
-kernels 清单、skills、文档；upstream 内核首次运行由启动器下载。
+kernels 清单、skills、文档；协议直连内核自研随包，无上游无头内核。
 Python 运行时进 runtime/python（Win embeddable / Linux standalone），
 依赖 pip install --target 进包内 site-packages，全程不写系统目录/变量。
 

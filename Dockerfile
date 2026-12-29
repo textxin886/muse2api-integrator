@@ -1,5 +1,5 @@
 FROM python:3.11-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends chromium ffmpeg fonts-wqy-zenhei git curl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY shell/requirements.txt /tmp/req.txt
 RUN pip install --no-cache-dir -r /tmp/req.txt

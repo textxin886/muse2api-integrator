@@ -3,8 +3,7 @@
 
 定版要求：所有环境依赖都在项目目录内，不占 C 盘/其他盘，不写系统环境变量。
 - HOME / XDG_* / TEMP / pip 缓存全部指向包内 data/home、tmp/
-- Python 用包内 runtime/python，Chromium 探测系统或包内 runtime/chromium
-- 内核不带本体：首次运行按 kernels/upstream-muse2api/kernel.json 下载到 upstream/
+- Python 用包内 runtime/python，协议直连内核随包自研，不开无头浏览器
 - 数据 data/、配置 .env 在包内，删文件夹即卸载干净
 用法：python launcher/launcher.py [--no-browser] [--port 18610]
 """
@@ -101,7 +100,7 @@ def ensure_env_file() -> dict:
     if not vals.get("MUSE2API_KEY"):
         vals["MUSE2API_KEY"] = "m2a_" + secrets.token_urlsafe(24)
         vals.setdefault("MUSE2API_HOST", "127.0.0.1")
-        vals.setdefault("MUSE2API_PORT", "18611")
+        vals.setdefault("MUSE2API_PORT", "18610")
         vals.setdefault("MUSE2API_CONCURRENCY", "1")
         p.write_text("".join(f"{k}={v}\n" for k, v in vals.items()), encoding="utf-8")
         print("=" * 60)
@@ -111,35 +110,6 @@ def ensure_env_file() -> dict:
         print("[launcher] 密钥也可在 .env 的 MUSE2API_KEY 查看，请妥善保管")
         print("=" * 60)
     return vals
-
-
-def ensure_kernel(env: dict) -> bool:
-    """upstream 内核本体不随包分发，首次运行下载。"""
-    up = ROOT / "upstream"
-    if (up / "app.py").exists():
-        return True
-    print("[launcher] 未检测到 upstream 内核，首次运行下载中…")
-    git = shutil.which("git")
-    if git:
-        r = subprocess.run([git, "clone", "--depth", "1",
-                            "https://github.com/czg86389-hub/muse2api.git", str(up)],
-                           env=env)
-        if r.returncode == 0 and (up / "app.py").exists():
-            return True
-        shutil.rmtree(up, ignore_errors=True)
-    # 无 git：下载 zip 解压（codeload）
-    try:
-        zpath = ROOT / "tmp" / "upstream.zip"
-        urllib.request.urlretrieve(
-            "https://codeload.github.com/czg86389-hub/muse2api/zip/refs/heads/main", zpath)
-        with zipfile.ZipFile(zpath) as z:
-            z.extractall(ROOT / "tmp" / "upstream-extract")
-        src = next((ROOT / "tmp" / "upstream-extract").iterdir())
-        shutil.move(str(src), str(up))
-        return (up / "app.py").exists()
-    except Exception as e:  # noqa: BLE001
-        print(f"[launcher] 内核下载失败：{e}\n请联网重试，或手动把 muse2api 仓库放到 upstream/ 目录。")
-        return False
 
 
 def _retry(label, fn, tries=3):
@@ -176,15 +146,12 @@ def ensure_pip_kernel(env, manifest):
     return _retry(manifest.get("name", pkg), go)
 
 def ensure_all_kernels(env) -> bool:
-    """首次运行自动下载全部内核与技能清单，逐个重试。upstream 必需，其余失败不阻断启动。"""
+    """首次运行自动下载全部内核与技能清单，逐个重试。失败不阻断启动。"""
     ok = True; results = {}
     for mf in sorted((ROOT / "kernels").glob("*/kernel.json")):
         m = json.loads(mf.read_text(encoding="utf-8"))
         t = m.get("type")
-        if t == "git":
-            r = _retry(m.get("name", m["id"]), lambda: ensure_kernel(env))
-            ok = ok and r
-        elif t == "pip":
+        if t == "pip":
             r = ensure_pip_kernel(env, m)
         else:
             r = (ROOT / m.get("path", "")).exists()
@@ -254,27 +221,10 @@ def main() -> int:
         return 1
     py = str(python_exe())
     env.update({
-        "MUSE2API_HOST": "127.0.0.1", "MUSE2API_PORT": "18611",
+        "MUSE2API_HOST": "127.0.0.1", "MUSE2API_PORT": str(args.port),
         "MUSE2API_KEY": vals["MUSE2API_KEY"],
         "MUSE2API_HOME": str(ROOT / "data"),
-        "UPSTREAM_BASE_URL": "http://127.0.0.1:18611",
-        "UPSTREAM_API_KEY": vals["MUSE2API_KEY"],
     })
-    # upstream 读同目录 .env：软链/复制到 upstream/.env（gitignore 忽略，不冲突更新）
-    up_env = ROOT / "upstream" / ".env"
-    if not up_env.exists():
-        try:
-            up_env.symlink_to(ROOT / ".env")
-        except OSError:
-            shutil.copyfile(ROOT / ".env", up_env)
-
-    logs = ROOT / "logs"
-    up_log = open(logs / "upstream.log", "ab")
-    up = subprocess.Popen([py, "-m", "uvicorn", "app:app", "--host", "127.0.0.1",
-                           "--port", "18611"], cwd=ROOT / "upstream", env=env,
-                          stdout=up_log, stderr=subprocess.STDOUT)
-    print("[launcher] upstream 启动中 (127.0.0.1:18611)…")
-    wait_health("http://127.0.0.1:18611/healthz", 60)
 
     shell = subprocess.Popen([py, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1",
                               "--port", str(args.port)], cwd=ROOT / "shell", env=env)
@@ -288,7 +238,7 @@ def main() -> int:
         print("[launcher] shell 未在 60 秒内就绪，请看上方日志")
 
     def stop(*_):
-        for p in (shell, up):
+        for p in (shell,):
             if p.poll() is None:
                 p.terminate()
     signal.signal(signal.SIGINT, stop)
