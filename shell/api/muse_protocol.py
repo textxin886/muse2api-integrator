@@ -1313,3 +1313,304 @@ def extract_daemon_payload_bytes(raw: bytes, max_bytes: int
     if len(raw) <= max_bytes:
         return raw, detect_mime_from_magic(raw)
     return None
+
+
+# ---------- 协议补齐：服务路由 / activity 分类 / 审批 / 错误分类 ----------
+# 协议事实：审批端点在 sentinel 服务（service=1），其余 chat/fs/session/
+# spaces/history 在 daemon 服务（service=0）。走错服务审批永远拿不到。
+def service_for_path(path: str) -> int:
+    p = (path or "").split("?", 1)[0]
+    return SERVICE_SENTINEL if p == "/approvals" or p.startswith("/approvals/") \
+        else SERVICE_DAEMON
+
+
+_IDLE_ACTIVITIES = frozenset({
+    "", "idle", "ready", "done", "completed", "finished", "stopped",
+    "error", "failed", "available", "standby", "online", "sleeping",
+    "waiting_for_user", "waiting_input"})
+_WAITING_ACTIVITIES = frozenset({
+    "waiting_for_subagents", "waiting_subagent", "running_tool",
+    "executing", "tool_use", "tool_call", "subagent_running", "thinking",
+    "working", "processing", "planning", "rendering", "generating",
+    "queued", "busy", "searching", "reading", "writing", "browsing",
+    "running"})
+
+
+def classify_activity(code: str) -> str:
+    """activity_code → idle / waiting / active。waiting 表示回合还没完，
+    message_done 后也不能 settle 截断（子代理/工具还在跑）。"""
+    c = (code or "").strip().lower()
+    if c in _IDLE_ACTIVITIES:
+        return "idle"
+    if c in _WAITING_ACTIVITIES:
+        return "waiting"
+    return "active"
+
+
+def is_approval_activity(code: str) -> bool:
+    c = (code or "").strip().lower()
+    return any(k in c for k in (
+        "approv", "permission", "consent", "confirm", "egress",
+        "requires_action", "action_required", "review"))
+
+
+def is_subagent_event(ev: dict, payload: Optional[dict] = None) -> bool:
+    for box in (ev, payload or {}):
+        if isinstance(box, dict):
+            for key in ("stream_lane", "transcript_surface"):
+                if str(box.get(key) or "").strip().lower() == "subagent":
+                    return True
+    return False
+
+
+def is_terminal_tool_event(name: str) -> bool:
+    low = (name or "").lower()
+    return any(k in low for k in (
+        "result", "done", "complete", "finish", "end", "error", "fail",
+        "cancel"))
+
+
+# ---------- 审批（sentinel /approvals） ----------
+@dataclass
+class ApprovalItem:
+    approval_id: str
+    title: str = ""
+    detail: str = ""
+    session_id: str = ""
+    options: list = field(default_factory=list)
+    expected_message_revision: Optional[int] = None
+    raw: dict = field(default_factory=dict)
+
+
+def _approval_items(container: Any, depth: int = 0) -> list:
+    if depth > 4:
+        return []
+    if isinstance(container, list):
+        out = []
+        for it in container:
+            out.extend(_approval_items(it, depth + 1))
+        return out
+    if not isinstance(container, dict):
+        return []
+    aid = _s(container.get("approval_id")) or _s(container.get("id"))
+    if aid and any(k in container for k in (
+            "decision", "options", "title", "summary", "command",
+            "destination", "tool_name", "kind", "status")):
+        return [container]
+    out = []
+    for key in ("approvals", "pending", "items", "data", "result"):
+        if key in container:
+            out.extend(_approval_items(container[key], depth + 1))
+    return out
+
+
+def parse_pending_approvals(val: Any) -> list:
+    """GET /approvals 响应 → ApprovalItem 列表（容忍多层包裹）。"""
+    items, seen = [], set()
+    for raw in _approval_items(val):
+        aid = (_s(raw.get("approval_id")) or _s(raw.get("id")) or "").strip()
+        if not aid or aid in seen:
+            continue
+        status = str(raw.get("status") or "").lower()
+        if status in ("approved", "denied", "resolved", "expired",
+                      "cancelled", "canceled"):
+            continue
+        seen.add(aid)
+        rev = raw.get("expected_message_revision") or raw.get("message_revision")
+        opts = raw.get("options") if isinstance(raw.get("options"), list) else []
+        items.append(ApprovalItem(
+            approval_id=aid,
+            title=_s(raw.get("title")) or _s(raw.get("summary")) or "",
+            detail=_s(raw.get("command")) or _s(raw.get("destination"))
+                   or _s(raw.get("detail")) or _s(raw.get("explanation")) or "",
+            session_id=_s(raw.get("session_id")) or "",
+            options=[str(o.get("id") or o.get("value") or o)
+                     if isinstance(o, dict) else str(o) for o in opts],
+            expected_message_revision=int(rev) if isinstance(rev, (int, float))
+            else None,
+            raw=raw))
+    return items
+
+
+_DECISION_MAP = {
+    "allow": "allow_once", "approve": "allow_once",
+    "approve_once": "allow_once", "allow_this_time": "allow_once",
+    "allow_always_scoped": "allow_always", "deny": "deny_once",
+    "reject": "deny_once", "decline": "deny_once", "cancel": "deny_once",
+}
+
+
+def approval_decide_request(approval_id: str, decision: str,
+                            expected_message_revision: Optional[int] = None,
+                            always_scope: Optional[str] = None,
+                            ) -> tuple:
+    """→ (path, body dict)。ID 含路径注入字符直接拒绝。"""
+    aid = (approval_id or "").strip()
+    if not aid or any(c in aid for c in "/?#\\") or ".." in aid:
+        raise ValueError("审批 ID 格式无效")
+    wire = _DECISION_MAP.get((decision or "").strip().lower(),
+                             (decision or "").strip().lower())
+    if wire not in ("allow_once", "allow_always", "deny_once", "deny_always"):
+        raise ValueError(f"未知审批决定: {decision}")
+    body: dict[str, Any] = {"approval_id": aid, "decision": wire,
+                            "notification_channel": "ui"}
+    if wire in ("allow_always", "deny_always"):
+        scope = (always_scope or "").strip() or "destination_domain"
+        body["always_scope"] = scope
+        if wire == "allow_always":
+            body["allow_always_scope"] = scope
+    if expected_message_revision is not None:
+        body["expected_message_revision"] = expected_message_revision
+    return f"/approvals/{aid}/decide", body
+
+
+def is_negative_decision(decision: str) -> bool:
+    low = (decision or "").lower()
+    return any(k in low for k in ("deny", "reject", "cancel", "decline"))
+
+
+# ---------- 错误分类（决定重试策略） ----------
+def classify_protocol_error(msg: str) -> str:
+    """→ auth / session_not_found / startup_not_ready / http_rejected /
+    transport / unknown。session 失效换新旁聊重试，启动未就绪退避重试，
+    HTTP 明确拒绝不重试，传输断线重连重订阅。"""
+    low = (msg or "").lower()
+    if any(k in low for k in ("401", "403", "needsauth", "登录已过期",
+                              "unauthorized", "forbidden")):
+        return "auth"
+    if any(k in low for k in ("session_not_found", "session not found",
+                              "unknown session", "no such session")):
+        return "session_not_found"
+    if any(k in low for k in ("not ready", "starting", "warming",
+                              "vm 暂未分配", "lease", "unavailable")):
+        return "startup_not_ready"
+    if any(k in low for k in ("http 4", "bad request", "invalid")):
+        return "http_rejected"
+    if any(k in low for k in ("closed", "disconnect", "reset", "timeout",
+                              "connection", "eof", "broken pipe")):
+        return "transport"
+    return "unknown"
+
+
+# ---------- 网关凭据缓存（TTL 240s，key 不落明文 cookie） ----------
+import hashlib as _hashlib
+import threading as _threading
+import time as _time
+
+CREDS_CACHE_TTL = 240.0
+_CREDS_CACHE: dict = {}
+_CREDS_LOCK = _threading.Lock()
+
+
+def _creds_cache_key(cookie_header: str, proxy_url: str = "") -> str:
+    return _hashlib.sha256(
+        (cookie_header + "\x00" + (proxy_url or "")).encode()).hexdigest()
+
+
+def cached_gateway_creds(cookie_header: str, opener=None,
+                         proxy_url: str = "", force_refresh: bool = False,
+                         now: Optional[float] = None, **kw) -> GatewayCreds:
+    """带缓存的 fetch_gateway_creds：同账号同代理 240 秒内复用，
+    免每次重连都 wake+lease+token 三连。失败不缓存。"""
+    key = _creds_cache_key(cookie_header, proxy_url)
+    t = _time.time() if now is None else now
+    with _CREDS_LOCK:
+        if force_refresh:
+            _CREDS_CACHE.pop(key, None)
+        else:
+            hit = _CREDS_CACHE.get(key)
+            if hit and t < hit[1]:
+                return hit[0]
+            _CREDS_CACHE.pop(key, None)
+    creds = fetch_gateway_creds(cookie_header, opener=opener, **kw)
+    with _CREDS_LOCK:
+        if len(_CREDS_CACHE) > 64:
+            _CREDS_CACHE.clear()
+        _CREDS_CACHE[key] = (creds, t + CREDS_CACHE_TTL)
+    return creds
+
+
+def invalidate_creds_cache(cookie_header: Optional[str] = None,
+                           proxy_url: str = "") -> None:
+    with _CREDS_LOCK:
+        if cookie_header is None:
+            _CREDS_CACHE.clear()
+        else:
+            _CREDS_CACHE.pop(_creds_cache_key(cookie_header, proxy_url), None)
+
+
+# ---------- session 辅助 ----------
+def extract_session_id(val: Any, depth: int = 0) -> Optional[str]:
+    if depth > 5:
+        return None
+    if isinstance(val, dict):
+        sid = val.get("session_id") or val.get("sessionId")
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+        for v in val.values():
+            if (r := extract_session_id(v, depth + 1)):
+                return r
+    elif isinstance(val, list):
+        for v in val:
+            if (r := extract_session_id(v, depth + 1)):
+                return r
+    return None
+
+
+def session_thread_url(session_id: str) -> str:
+    return f"{MUSE_ORIGIN}/chat/{urllib.parse.quote(session_id, safe='')}"
+
+
+def parse_session_thread_url(url: str) -> Optional[str]:
+    m = re.search(r"/chat/([A-Za-z0-9_-]{8,})", url or "")
+    return m.group(1) if m else None
+
+
+def isolated_session_start_body() -> bytes:
+    return json.dumps({"method": "/api/session/start",
+                       "params": {"origin": "fresh",
+                                  "lifecycle": "persistent"}}).encode()
+
+
+# ---------- 流式文本去重 / widget 占位 ----------
+def merge_delta_text(current: str, delta: str) -> str:
+    """delta 重放去重：整段已在尾部则不重复拼，半重叠只拼新尾巴。"""
+    if not delta:
+        return current
+    if not current:
+        return delta
+    if current.endswith(delta):
+        return current
+    for overlap in range(min(len(current), len(delta)), 0, -1):
+        if current.endswith(delta[:overlap]):
+            return current + delta[overlap:]
+    return current + delta
+
+
+_WIDGET_RE = re.compile(r"\[\[hatch_widget:[^\]]+\]\]")
+
+
+def strip_widget_placeholders(text: str) -> str:
+    return _WIDGET_RE.sub("", text or "").strip()
+
+
+def history_latest_seq(hist: Any) -> int:
+    """history 条目最大 seq（重连后增量对齐水位）。"""
+    best = -1
+    for e in history_entries(hist):
+        if isinstance(e, dict):
+            for k in ("seq", "sequence", "index"):
+                v = e.get(k)
+                if isinstance(v, (int, float)) and v > best:
+                    best = int(v)
+    return best
+
+
+def history_entries_after_seq(hist: Any, min_seq: int) -> list:
+    out = []
+    for e in history_entries(hist):
+        if isinstance(e, dict):
+            v = e.get("seq") or e.get("sequence") or e.get("index")
+            if isinstance(v, (int, float)) and v > min_seq:
+                out.append(e)
+    return out
