@@ -64,7 +64,6 @@ const App = {
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
         <div class="spacer"></div>
         <el-button size="small" :loading="loading" @click="refresh">全部刷新</el-button>
-        <el-button size="small" type="primary" @click="page='canvas'">打开画布</el-button>
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
 

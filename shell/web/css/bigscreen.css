@@ -77,3 +77,6 @@
   .canvas-frame{height:calc(100vh - 130px);min-height:420px}
 }
 @media(max-width:420px){.bs-kpis{grid-template-columns:1fr}}
+.bs-three{position:absolute;inset:0;pointer-events:none;opacity:.85}
+.bs-three canvas{display:block}
+.bs>*{z-index:1}

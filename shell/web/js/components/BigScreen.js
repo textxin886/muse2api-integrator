@@ -65,6 +65,8 @@ export default {
     clearInterval(this.timer); clearInterval(this.refreshTimer);
     window.removeEventListener("resize", this.resize);
     this.charts.forEach(c => c.dispose && c.dispose());
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.renderer?.dispose?.();
   },
   methods: {
     fmtTime, fmtLeft,
@@ -81,7 +83,7 @@ export default {
         if (c.status === "fulfilled") this.cleanup = c.value;
         this.err = "";
       } catch (e) { if (!silent) this.err = e.message; }
-      this.$nextTick(() => { this.animateNums(); this.drawCharts(); });
+      this.$nextTick(() => { this.animateNums(); this.drawCharts(); this.initThree(); });
     },
     animateNums() {
       this.$el.querySelectorAll("[data-count]").forEach(el =>
@@ -147,6 +149,113 @@ export default {
           backgroundStyle: { color: "rgba(56,189,248,.10)", borderRadius: 8 },
         }],
       });
+
+      // 近24h真实趋势：任务创建 + 媒体产出按小时
+      const hours = [...Array(24)].map((_, i) => {
+        const d = new Date(Date.now() - (23 - i) * 3600e3);
+        return { label: d.getHours() + ":00", t0: Math.floor(d.setMinutes(0,0,0) / 1000) };
+      });
+      const inH = (ts, h) => ts >= h.t0 && ts < h.t0 + 3600;
+      mk("trend", {
+        tooltip: { trigger: "axis" },
+        legend: { textStyle: { color: "#bae6fd" }, top: 0 },
+        grid: { left: 8, right: 14, top: 34, bottom: 4, containLabel: true },
+        xAxis: { type: "category", data: hours.map(h => h.label),
+          axisLabel: { color: "#7dd3fc", interval: 3 },
+          axisLine: { lineStyle: { color: "rgba(56,189,248,.3)" } } },
+        yAxis: { type: "value", minInterval: 1,
+          axisLabel: { color: "#7dd3fc" },
+          splitLine: { lineStyle: { color: "rgba(56,189,248,.12)" } } },
+        series: [
+          { name: "任务", type: "line", smooth: true, symbolSize: 6,
+            data: hours.map(h => this.tasks.filter(t => inH(t.created_at, h)).length),
+            lineStyle: { color: "#22d3ee", width: 2.5 }, itemStyle: { color: "#22d3ee" },
+            areaStyle: { color: "rgba(34,211,238,.18)" } },
+          { name: "媒体产出", type: "line", smooth: true, symbolSize: 6,
+            data: hours.map(h => this.media.filter(m => inH(m.mtime, h)).length),
+            lineStyle: { color: "#a78bfa", width: 2.5 }, itemStyle: { color: "#a78bfa" },
+            areaStyle: { color: "rgba(167,139,250,.16)" } },
+        ],
+      });
+      // 额度水位（剩余）
+      mk("liquid", {
+        series: [{ type: "liquidFill", radius: "82%",
+          data: [Math.max(0, 1 - pct / 100)],
+          color: ["rgba(34,211,238,.75)"],
+          backgroundStyle: { color: "rgba(8,47,73,.5)" },
+          outline: { borderDistance: 4,
+            itemStyle: { borderColor: "#22d3ee", borderWidth: 2 } },
+          label: { formatter: (100 - pct) + "%\n周额度剩余",
+            color: "#e0f2fe", fontSize: 20, fontWeight: 800, lineHeight: 28 },
+        }],
+      });
+      // 媒体构成（真实字节）
+      mk("mediaPie", {
+        tooltip: { trigger: "item", formatter: p =>
+          p.name + " " + p.value + " 个 · " + p.percent + "%" },
+        legend: { bottom: 0, textStyle: { color: "#bae6fd" } },
+        series: [{ type: "pie", radius: ["42%", "70%"], center: ["50%", "44%"],
+          roseType: "radius",
+          itemStyle: { borderColor: "#071426", borderWidth: 3, borderRadius: 6 },
+          label: { color: "#e0f2fe", formatter: "{b} {c}" },
+          data: [
+            { value: this.imgCount, name: "图片", itemStyle: { color: "#38bdf8" } },
+            { value: this.vidCount, name: "视频", itemStyle: { color: "#a78bfa" } },
+          ].filter(d => d.value > 0),
+        }],
+      });
+      // 任务状态真实分布
+      const st = {};
+      this.tasks.forEach(t => st[t.status || "unknown"] = (st[t.status || "unknown"] || 0) + 1);
+      mk("taskBar", {
+        grid: { left: 8, right: 16, top: 20, bottom: 4, containLabel: true },
+        xAxis: { type: "category", data: Object.keys(st),
+          axisLabel: { color: "#bae6fd" },
+          axisLine: { lineStyle: { color: "rgba(56,189,248,.3)" } } },
+        yAxis: { type: "value", minInterval: 1, axisLabel: { color: "#7dd3fc" },
+          splitLine: { lineStyle: { color: "rgba(56,189,248,.12)" } } },
+        series: [{ type: "bar", barWidth: 34,
+          data: Object.values(st),
+          itemStyle: { borderRadius: [7, 7, 0, 0],
+            color: new window.echarts.graphic.LinearGradient(0, 1, 0, 0, [
+              { offset: 0, color: "#0369a1" }, { offset: 1, color: "#22d3ee" }]) },
+          label: { show: true, position: "top", color: "#bae6fd" } }],
+      });
+    },
+
+    initThree() {
+      const el = this.$refs.three;
+      if (!el || !window.THREE || this.renderer) return;
+      const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: false });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+      el.appendChild(renderer.domElement);
+      const scene = new THREE.Scene();
+      const cam = new THREE.PerspectiveCamera(55, 2, .1, 100); cam.position.z = 9;
+      // 粒子星空
+      const N = innerWidth < 768 ? 350 : 700, pos = new Float32Array(N * 3);
+      for (let i = 0; i < N * 3; i++) pos[i] = (Math.random() - .5) * 26;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      const stars = new THREE.Points(g, new THREE.PointsMaterial(
+        { color: 0x38bdf8, size: .045, transparent: true, opacity: .75 }));
+      scene.add(stars);
+      // 地球线框
+      const globe = new THREE.Mesh(new THREE.SphereGeometry(2.6, 28, 20),
+        new THREE.MeshBasicMaterial({ color: 0x22d3ee, wireframe: true,
+          transparent: true, opacity: .16 }));
+      globe.position.set(4.6, 1.1, -1); scene.add(globe);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(3.4, .012, 8, 90),
+        new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: .5 }));
+      ring.position.copy(globe.position); ring.rotation.x = 1.25; scene.add(ring);
+      this.renderer = renderer;
+      const size = () => { const w = el.clientWidth, h = el.clientHeight;
+        renderer.setSize(w, h); cam.aspect = w / h; cam.updateProjectionMatrix(); };
+      size(); this.threeResize = size; addEventListener("resize", size);
+      const tick = () => { this.raf = requestAnimationFrame(tick);
+        if (document.hidden) return;
+        stars.rotation.y += .00045; globe.rotation.y += .0022;
+        ring.rotation.z += .0016; renderer.render(scene, cam); };
+      tick();
     },
     mb(b) {
       return b > 1048576 ? (b / 1048576).toFixed(1) + " MB"
@@ -154,7 +263,7 @@ export default {
     },
   },
   template: `
-  <div class="bs">
+  <div class="bs"><div ref="three" class="bs-three"></div>
     <div class="bs-head">
       <div>
         <div class="bs-title">MUSE2API 数据大屏</div>
@@ -199,6 +308,22 @@ export default {
       <section class="bs-panel">
         <h3>账号状态分布</h3>
         <div ref="pie" class="bs-chart"></div>
+      </section>
+      <section class="bs-panel bs-wide">
+        <h3>近 24 小时任务 / 媒体产出（真实数据）</h3>
+        <div ref="trend" class="bs-chart"></div>
+      </section>
+      <section class="bs-panel">
+        <h3>额度水位</h3>
+        <div ref="liquid" class="bs-chart"></div>
+      </section>
+      <section class="bs-panel">
+        <h3>媒体构成</h3>
+        <div ref="mediaPie" class="bs-chart"></div>
+      </section>
+      <section class="bs-panel">
+        <h3>任务状态分布</h3>
+        <div ref="taskBar" class="bs-chart"></div>
       </section>
       <section class="bs-panel bs-wide">
         <h3>各账号周额度已用</h3>
