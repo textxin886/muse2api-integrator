@@ -24,8 +24,7 @@ const NAV = [
   ["home", "home", "首页"],
   ["accounts", "accounts", "账号池"],
   ["quota", "receipt", "额度看板"],
-  ["chat", "rocket", "私聊"],
-  ["groups", "tasks", "群聊"],
+  ["chat", "rocket", "聊天"],
   ["canvas", "canvas", "创作画布"],
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
@@ -38,9 +37,14 @@ const ALIAS = {
   console: "chat",        // 旧「多账号控制台」= 私聊
   skills: "home", skill: "home", kernels: "home",  // 内核/技能已下线（全自研）
   overview: "home", bigscreen: "home", dashboard: "home",
-  group: "groups", api: "docs", im: "chat", private: "chat",
+  groups: "chat", group: "chat", api: "docs", im: "chat", private: "chat",
 };
 const hashOf = (k) => (k === "home" ? "#/" : "#/" + k);
+// 聊天页内切换：#/chat 私聊，旧 #/groups（及 #/group）直达群聊页签
+const chatTabFromHash = () => {
+  const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
+  return (k === "groups" || k === "group") ? "groups" : "chat";
+};
 const pageFromHash = () => {
   const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
   if (!k) return "home";
@@ -53,9 +57,9 @@ const App = {
     TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeGrid, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false,
-    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC }),
+    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC, chatTab: chatTabFromHash() }),
   async mounted() {
-    addEventListener("hashchange", () => { this.page = pageFromHash(); });
+    addEventListener("hashchange", () => { this.page = pageFromHash(); this.chatTab = chatTabFromHash(); });
     try {
       const st = await api.authStatus();
       this.needSetup = !st.has_password;
@@ -95,13 +99,18 @@ const App = {
       this.authed = false; this.accounts = []; this.health = null;
     },
     go(k) {
+      if (k === "groups" || k === "group") this.chatTab = "groups";
+      else if (k === "chat") this.chatTab = "chat";
       const key = ALIAS[k] || k;
       this.page = NAV.some(n => n[0] === key) ? key : "home";
       // 用 location.hash 写入规范路由（#/xxx），可分享/可前进后退；
       // hashchange 会再同步一次 page，结果一致。
-      if (location.hash !== hashOf(this.page)) location.hash = hashOf(this.page);
+      const target = (this.page === "chat" && this.chatTab === "groups")
+        ? "#/groups" : hashOf(this.page);
+      if (location.hash !== target) location.hash = target;
       window.scrollTo({ top: 0 });
     },
+    switchChat(tab) { this.go(tab === "groups" ? "groups" : "chat"); },
     async refresh() {
       this.loading = true; this.err = "";
       try {
@@ -141,9 +150,17 @@ const App = {
         <big-screen :summary="summary" />
       </template>
       <iframe v-else-if="page==='canvas'" class="canvas-frame" :src="canvasSrc" title="创作画布"></iframe>
-      <account-console v-else-if="page==='chat'" />
+      <template v-else-if="page==='chat'">
+        <div class="chat-tabs" role="tablist" aria-label="私聊群聊切换">
+          <button type="button" role="tab" :aria-selected="chatTab==='chat'"
+                  :class="{ on: chatTab==='chat' }" @click="switchChat('chat')">私聊</button>
+          <button type="button" role="tab" :aria-selected="chatTab==='groups'"
+                  :class="{ on: chatTab==='groups' }" @click="switchChat('groups')">群聊</button>
+        </div>
+        <account-console v-if="chatTab==='chat'" />
+        <group-chat v-else />
+      </template>
       <quota-board v-else-if="page==='quota'" />
-      <group-chat v-else-if="page==='groups'" />
       <account-pool v-else-if="page==='accounts'" :accounts="accounts" :loading="loading" @refresh="refresh" />
       <proxy-page v-else-if="page==='proxy'" :accounts="accounts" @refresh="refresh" @go="go" />
       <tasks-page v-else-if="page==='tasks'" />

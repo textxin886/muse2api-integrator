@@ -22,8 +22,7 @@ const ICONS = {
 const TILES = [
   ["accounts", "账号池", "上号、启停、保活与单号代理", "#409eff"],
   ["quota", "额度看板", "周额度、额外额度与到期提醒", "#e6a23c"],
-  ["chat", "私聊", "选一个账号一对一对话（控制台）", "#07c160"],
-  ["groups", "群聊", "多账号组群派活、并行/接力", "#9b5bff"],
+  ["chat", "聊天", "私聊与群聊，进去切换", "#07c160"],
   ["canvas", "创作画布", "节点编排生图、生视频与对话", "#f56c9c"],
   ["docs", "接口文档", "OpenAI 兼容接口与调用示例", "#2f9e8f"],
   ["proxy", "代理", "全局代理与各账号代理来源", "#5b8def"],
@@ -59,8 +58,12 @@ export default {
         if (parts.length) b.quota = parts.join(" · ");
         if (q.alerts?.length) b.quotaAlert = `${q.alerts.length} 条提醒`;
       }
-      if (n) b.chat = `${this.okCount} 号可聊`;
-      if (e.groups != null) b.groups = `${e.groups} 个群`;
+      if (n || e.groups != null) {
+        const parts = [];
+        if (n) parts.push(`${this.okCount} 号可聊`);
+        if (e.groups != null) parts.push(`${e.groups} 个群`);
+        b.chat = parts.join(" · ");
+      }
       if (e.proxy) b.proxy = e.proxy.has_global ? "全局已设" : "未设全局";
       if (e.tasks != null) b.tasks = `${e.tasks} 条`;
       if (e.media != null) b.media = `${e.media} 个文件`;
