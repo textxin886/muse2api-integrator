@@ -1,0 +1,1 @@
+{"id":"upstream-muse2api","name":"muse2api 上游内核","source":"https://github.com/czg86389-hub/muse2api.git","type":"git","path":"upstream","update":"git-pull","description":"账号池转 API 内核，只读跟更新，永不改文件"}

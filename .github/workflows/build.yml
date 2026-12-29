@@ -1,0 +1,47 @@
+name: build-green-package
+# 秋叶式绿色包双平台构建：Win exe + Linux 版，产物为 artifact
+# 仓库不带内核本体/data/.env/密钥/代理，内核首次运行由启动器下载
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-22.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zig (windows native launcher)
+        if: matrix.platform == 'windows'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Build green package
+        run: python packaging/build_green.py --platform ${{ matrix.platform }}
+      - name: Verify no secrets / kernel body
+        shell: bash
+        run: |
+          pkg="dist/muse2api-green-${{ matrix.platform }}"
+          test ! -e "$pkg/.env"
+          test ! -e "$pkg/upstream"
+          test ! -e "$pkg/data/accounts.json"
+          test ! -e "$pkg/data/account-proxy.txt"
+          ls "$pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse2api-green-${{ matrix.platform }}
+          path: |
+            dist/muse2api-green-${{ matrix.platform }}.zip
+            dist/muse2api-green-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

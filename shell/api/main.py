@@ -1,0 +1,452 @@
+"""我们的后端：只调 adapter，对页面提供 /api/*，静态托管 ../web。
+
+运行：cd shell && uvicorn api.main:app --host 127.0.0.1 --port 18620
+环境：UPSTREAM_BASE_URL / UPSTREAM_API_KEY（见 adapter）。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
+
+from adapter import Muse2APIAdapter, UpstreamError
+from api import cleanup, kernels
+
+ROOT = Path(__file__).resolve().parents[2]          # integrator/
+LEDGER = ROOT / "data" / "ledger.json"
+CANVAS = ROOT / "data" / "canvas.json"
+SKILLS = ROOT / "skills"
+WEB = Path(__file__).resolve().parents[1] / "web"
+
+app = FastAPI(title="muse2api-shell")
+
+
+@app.on_event("startup")
+async def _cleanup_daily():
+    asyncio.get_running_loop().create_task(cleanup.daily_loop())
+adapter = Muse2APIAdapter()
+
+
+def _wrap(coro):
+    async def run():
+        try:
+            return await coro
+        except UpstreamError as e:
+            raise HTTPException(e.status, str(e))
+    return run()
+
+
+class Member(BaseModel):
+    name: str
+    role: str = ""
+
+
+class GroupChat(BaseModel):
+    members: list[Member]
+    message: str
+    history: list[dict] = []
+
+
+class SingleChat(BaseModel):
+    member: Member
+    message: str
+    history: list[dict] = []
+
+
+def _member_messages(m: Member, history: list[dict], message: str) -> list[dict]:
+    msgs = [{"role": "system",
+             "content": f"你是群成员「{m.name}」。{m.role}".strip()}]
+    msgs += history
+    msgs.append({"role": "user", "content": message})
+    return msgs
+
+
+def _reply_text(resp: dict) -> str:
+    try:
+        return resp["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        return json.dumps(resp, ensure_ascii=False)[:2000]
+
+
+@app.get("/api/health")
+async def health():
+    return {"shell": "ok", "upstream": await _wrap(adapter.healthz())}
+
+
+@app.get("/api/accounts")
+async def accounts():
+    return {"accounts": await _wrap(adapter.list_accounts())}
+
+
+@app.post("/api/accounts/{aid}/test")
+async def account_test(aid: str):
+    return await _wrap(adapter.test_account(aid))
+
+
+@app.post("/api/accounts/{aid}/quota")
+async def account_quota(aid: str):
+    return await _wrap(adapter.refresh_quota(aid))
+
+
+# ---- 账号管理 / 任务 / 媒体 / 设置（服务端带密钥调 upstream，前端不带钥） ----
+
+@app.post("/api/accounts")
+async def account_add(body: dict):
+    return await _wrap(adapter.add_account(body))
+
+
+@app.patch("/api/accounts/{aid}")
+async def account_patch(aid: str, body: dict):
+    return await _wrap(adapter.patch_account(aid, body))
+
+
+@app.delete("/api/accounts/{aid}")
+async def account_delete(aid: str):
+    return await _wrap(adapter.delete_account(aid))
+
+
+@app.post("/api/accounts/{aid}/clear-cooldown")
+async def account_clear_cooldown(aid: str):
+    return await _wrap(adapter.clear_cooldown(aid))
+
+
+@app.post("/api/accounts/keepalive")
+async def accounts_keepalive():
+    return await _wrap(adapter.keepalive())
+
+
+@app.get("/api/status")
+async def status():
+    return await _wrap(adapter.status())
+
+
+@app.get("/api/tasks")
+async def tasks(limit: int = 50):
+    return await _wrap(adapter.list_tasks(limit))
+
+
+@app.delete("/api/tasks/{tid}")
+async def task_delete(tid: str):
+    return await _wrap(adapter.delete_task(tid))
+
+
+@app.post("/api/tasks/clear")
+async def tasks_clear(body: dict | None = None):
+    return await _wrap(adapter.clear_tasks(int((body or {}).get("keep") or 0)))
+
+
+@app.get("/api/media")
+async def media():
+    return await _wrap(adapter.list_media())
+
+
+@app.post("/api/media/delete")
+async def media_delete(body: dict):
+    return await _wrap(adapter.delete_media(body.get("names") or []))
+
+
+# 系统设置：只读改 .env 白名单安全项，密钥永不回显，改后需重启生效
+ENV_FILE = ROOT / ".env"
+SETTING_KEYS = {
+    "MUSE2API_CONCURRENCY": "并发数",
+    "MUSE2API_CHAT_TIMEOUT": "聊天超时(秒)",
+    "MUSE2API_IMAGE_TIMEOUT": "生图超时(秒)",
+    "MUSE2API_VIDEO_TIMEOUT": "生视频超时(秒)",
+    "MUSE2API_MEDIA_RETENTION_DAYS": "媒体保留天数(0永久)",
+    "CLEANUP_ENABLED": "旁聊清理开关(1/0)",
+    "CLEANUP_INTERVAL_HOURS": "清理间隔(小时)",
+}
+
+
+def _read_env() -> dict:
+    out = {}
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+@app.get("/api/settings")
+async def settings_get():
+    env = _read_env()
+    return {"settings": [{"key": k, "label": v,
+                          "value": env.get(k, os.environ.get(k, ""))}
+                         for k, v in SETTING_KEYS.items()],
+            "queue": await _wrap(adapter.queue_settings())}
+
+
+@app.put("/api/settings")
+async def settings_put(body: dict):
+    vals = {k: str(v) for k, v in (body.get("settings") or {}).items()
+            if k in SETTING_KEYS}
+    if vals:
+        lines = ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()             if ENV_FILE.is_file() else []
+        seen = set()
+        for i, line in enumerate(lines):
+            k = line.split("=", 1)[0].strip() if "=" in line else ""
+            if k in vals:
+                lines[i] = f"{k}={vals[k]}"; seen.add(k)
+        for k, v in vals.items():
+            if k not in seen:
+                lines.append(f"{k}={v}")
+        ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ENV_FILE.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, ENV_FILE)
+    if body.get("queue"):
+        await _wrap(adapter.save_queue_settings(body["queue"]))
+    return {"ok": True, "saved": list(vals), "note": "重启服务后生效"}
+
+
+@app.post("/api/chat")
+async def group_chat(body: GroupChat):
+    cleanup.maybe_check()
+    async def one(m: Member) -> dict:
+        try:
+            resp = await adapter.chat(
+                _member_messages(m, body.history, body.message))
+            return {"name": m.name, "reply": _reply_text(resp)}
+        except Exception as e:  # 单成员失败不拖垮全群
+            return {"name": m.name, "error": str(e)[:300]}
+    return {"replies": await asyncio.gather(*(one(m) for m in body.members))}
+
+
+@app.post("/api/chat/single")
+async def single_chat(body: SingleChat):
+    cleanup.maybe_check()
+    resp = await _wrap(adapter.chat(
+        _member_messages(body.member, body.history, body.message)))
+    return {"name": body.member.name, "reply": _reply_text(resp)}
+
+
+@app.get("/api/skills")
+async def skills():
+    out = []
+    if SKILLS.is_dir():
+        for p in sorted(SKILLS.glob("*/skill.json")):
+            if p.parent.name.startswith("_"):
+                continue
+            try:
+                out.append(json.loads(p.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                continue
+    return {"skills": out}
+
+
+@app.get("/api/ledger")
+async def get_ledger():
+    if LEDGER.is_file():
+        return json.loads(LEDGER.read_text(encoding="utf-8"))
+    return {"notes": "", "projects": []}
+
+
+@app.put("/api/ledger")
+async def put_ledger(body: dict):
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LEDGER.with_suffix(".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, LEDGER)
+    return {"ok": True}
+
+
+# ---- 旁聊清理任务：每天/调用触发，一天最多一次 ----
+
+@app.get("/api/cleanup/status")
+async def cleanup_status():
+    return cleanup.status()
+
+
+@app.get("/api/cleanup/list")
+async def cleanup_list():
+    return await cleanup.list_chats()
+
+
+@app.post("/api/cleanup/run")
+async def cleanup_run(body: dict | None = None):
+    return await cleanup.run_cleanup("manual", force=bool((body or {}).get("force", True)))
+
+
+# ---- 画布：提示词→首帧→视频，只调 adapter ----
+
+class CanvasImage(BaseModel):
+    prompt: str
+    refs: list[str] = []
+
+
+class CanvasVideo(BaseModel):
+    prompt: str
+    first_frame: str | None = None
+
+
+@app.post("/api/canvas/image")
+async def canvas_image(body: CanvasImage):
+    return await _wrap(adapter.generate_image(body.prompt, body.refs or None))
+
+
+@app.post("/api/canvas/video")
+async def canvas_video(body: CanvasVideo):
+    return await _wrap(adapter.generate_video(body.prompt, body.first_frame))
+
+
+@app.get("/api/canvas/task/{task_id}")
+async def canvas_task(task_id: str):
+    return await _wrap(adapter.poll_task(task_id))
+
+
+@app.get("/api/canvas/workflow")
+async def get_workflow():
+    if CANVAS.is_file():
+        return json.loads(CANVAS.read_text(encoding="utf-8"))
+    return {"nodes": [], "edges": []}
+
+
+@app.put("/api/canvas/workflow")
+async def put_workflow(body: dict):
+    CANVAS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CANVAS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, CANVAS)
+    return {"ok": True}
+
+
+# ---- 内核管理：kernels/ 清单驱动，下载/检测/更新由用户在面板触发 ----
+
+@app.get("/api/kernels")
+async def kernels_list():
+    return kernels.list_kernels()
+
+
+@app.post("/api/kernels/update-all")
+async def kernels_update_all():
+    try:
+        return await kernels.update_all()
+    except Exception as e:
+        raise HTTPException(502, f"批量更新失败: {e}")
+
+
+@app.post("/api/kernels/{kid}/check")
+async def kernels_check(kid: str):
+    try:
+        return await kernels.check(kid)
+    except KeyError:
+        raise HTTPException(404, "内核不存在")
+    except Exception as e:
+        raise HTTPException(502, f"检测失败: {e}")
+
+
+@app.post("/api/kernels/{kid}/download")
+async def kernels_download(kid: str):
+    try:
+        return await kernels.download(kid)
+    except KeyError:
+        raise HTTPException(404, "内核不存在")
+    except Exception as e:
+        raise HTTPException(502, f"下载失败: {e}")
+
+
+@app.post("/api/kernels/{kid}/update")
+async def kernels_update(kid: str):
+    try:
+        return await kernels.update(kid)
+    except KeyError:
+        raise HTTPException(404, "内核不存在")
+    except Exception as e:
+        raise HTTPException(502, f"更新失败: {e}")
+
+
+# ---- 登录器下载：zip 内 config 含代理凭据，必须管理密钥校验，不走静态目录 ----
+DOWNLOADS = ROOT / "data" / "downloads"
+
+
+@app.get("/api/downloads/account-login")
+async def download_account_login(request: Request):
+    key = os.environ.get("UPSTREAM_API_KEY", "") or _read_env().get("MUSE2API_KEY", "")
+    given = request.headers.get("authorization", "").removeprefix("Bearer ").strip() \
+        or request.headers.get("x-api-key", "")
+    if not key or given != key:
+        raise HTTPException(401, "需要管理密钥才能下载登录器")
+    f = DOWNLOADS / "Muse账号登录器.zip"
+    if not f.is_file():
+        raise HTTPException(404, "登录器文件不在服务器上")
+    return FileResponse(f, filename="Muse账号登录器.zip",
+                        media_type="application/zip")
+
+
+# ---- 反向代理：上游路径透传到内部端口（合并单项目部署） ----
+# shell 对外 18610，upstream 只绑 127.0.0.1:18611。
+UPSTREAM = os.environ.get("UPSTREAM_BASE_URL", "http://127.0.0.1:18611").rstrip("/")
+_HOP = {"host", "content-length", "transfer-encoding", "connection",
+        "keep-alive", "proxy-authenticate", "proxy-authorization",
+        "te", "trailer", "upgrade"}
+
+
+async def _proxy(request: Request, path: str):
+    url = f"{UPSTREAM}/{path}"
+    headers = {k: v for k, v in request.headers.items()
+               if k.lower() not in _HOP}
+    client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(600.0, connect=10.0))
+    req = client.build_request(
+        request.method, url, headers=headers,
+        params=request.query_params,
+        content=await request.body())
+    try:
+        resp = await client.send(req, stream=True)
+    except httpx.HTTPError as e:
+        await client.aclose()
+        raise HTTPException(502, f"upstream 不可达: {e}")
+    resp_headers = {k: v for k, v in resp.headers.items()
+                    if k.lower() not in _HOP}
+    return StreamingResponse(
+        resp.aiter_raw(), status_code=resp.status_code,
+        headers=resp_headers,
+        background=BackgroundTask(_close_proxy, resp, client))
+
+
+async def _close_proxy(resp, client):
+    await resp.aclose()
+    await client.aclose()
+
+
+@app.api_route("/admin", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_admin_root(request: Request):
+    return await _proxy(request, "admin")
+
+
+@app.api_route("/admin/{path:path}",
+               methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_admin(request: Request, path: str):
+    return await _proxy(request, f"admin/{path}")
+
+
+@app.api_route("/v1/{path:path}",
+               methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def proxy_v1(request: Request, path: str):
+    cleanup.maybe_check()
+    return await _proxy(request, f"v1/{path}")
+
+
+@app.get("/healthz")
+async def proxy_healthz(request: Request):
+    return await _proxy(request, "healthz")
+
+
+@app.get("/readyz")
+async def proxy_readyz(request: Request):
+    return await _proxy(request, "readyz")
+
+
+if WEB.is_dir():
+    app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

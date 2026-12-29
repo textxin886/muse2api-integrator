@@ -1,0 +1,20 @@
+# 内核本体不进仓库（用户面板/启动器下载）
+upstream/
+venv-cleanup/
+# 数据与密钥
+data/*
+!data/.gitkeep
+.env
+.env.*
+!/.env.example
+logs/
+tmp/
+runtime/
+dist/
+# 账号登录器本地状态
+launcher/account-login/config.json
+launcher/account-login/data/
+*.zip
+*.exe
+__pycache__/
+*.pyc

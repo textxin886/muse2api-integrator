@@ -1,0 +1,1 @@
+{"id":"muse-cli","name":"muse-cli 网关内核","source":"https://github.com/nikships/muse-cli","type":"pip","package":"muse-cli","path":"venv-cleanup","update":"pip-upgrade","description":"旁聊清理用的 VM 网关协议包，装在独立 venv-cleanup"}

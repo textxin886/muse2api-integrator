@@ -1,0 +1,828 @@
+// Muse 账号登录器（原生 Win32 单文件 exe）
+// 界面只有三项：服务地址、API Key、账号标签 + 一个按钮。
+// 流程：开隔离 Edge/Chrome 容器登录 muse.ai -> CDP 取 cookie -> 同步服务器账号池。
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#include <shellapi.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <string>
+#include <vector>
+#include <thread>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <random>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "shell32.lib")
+
+static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
+static std::atomic<int> g_state{0}; // 0 idle, 1 waiting login, 2 syncing
+static PROCESS_INFORMATION g_proc{};
+static int g_port = 0;
+static std::string g_curLabel;
+#define WM_SET_STATUS (WM_APP + 1)
+#define WM_SYNC_DONE  (WM_APP + 2)
+
+// ------------------------------------------------------------ 编码转换
+static std::wstring u8w(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(n - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+static std::string wu8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n - 1, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::string getText(HWND h) {
+    int n = GetWindowTextLengthW(h);
+    std::wstring w(n + 1, 0);
+    GetWindowTextW(h, &w[0], n + 1);
+    w.resize(n);
+    return wu8(w);
+}
+static void setStatus(const std::string& s) {
+    auto* p = new std::wstring(u8w(s));
+    PostMessageW(GetParent(g_status), WM_SET_STATUS, 0, (LPARAM)p);
+}
+
+// ------------------------------------------------------------ 工具
+static std::string exeDir() {
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring w(buf);
+    size_t pos = w.find_last_of(L"\\/");
+    return wu8(pos == std::wstring::npos ? L"." : w.substr(0, pos));
+}
+// 浏览器隔离容器放 %LOCALAPPDATA%\Muse账号登录器\profiles\<标签>，exe 同目录只留 exe+config.json
+static void ensureDir(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i <= path.size(); i++) {
+        if (i == path.size() || path[i] == '\\' || path[i] == '/') {
+            if (cur.size() > 2) CreateDirectoryW(u8w(cur).c_str(), nullptr);
+            if (i < path.size()) cur += '\\';
+        } else cur += path[i];
+    }
+}
+static std::string appDataDir() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        return wu8(std::wstring(buf)) + "\\Muse账号登录器";
+    return exeDir(); // 兜底：拿不到 LOCALAPPDATA 时才用 exe 同目录
+}
+static std::string profileDir(const std::string& label) {
+    std::string p = appDataDir() + "\\profiles\\" + label;
+    ensureDir(p);
+    return p;
+}
+static std::string safeLabel(std::string s) {
+    std::string out;
+    for (char c : s)
+        out += (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '_';
+    return (out.empty() || out == "." || out == "..") ? "" : out;
+}
+static int freePort() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(s, (sockaddr*)&a, sizeof(a));
+    int len = sizeof(a); getsockname(s, (sockaddr*)&a, &len);
+    int port = ntohs(a.sin_port);
+    closesocket(s);
+    return port;
+}
+static std::string findBrowser() {
+    const char* cands[] = {
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    };
+    for (auto c : cands)
+        if (GetFileAttributesW(u8w(c).c_str()) != INVALID_FILE_ATTRIBUTES) return c;
+    char local[MAX_PATH];
+    if (GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH)) {
+        std::string p = std::string(local) + "\\Google\\Chrome\\Application\\chrome.exe";
+        if (GetFileAttributesW(u8w(p).c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    return "";
+}
+
+// ------------------------------------------------------------ 本地 HTTP (CDP)
+static std::string httpGetLocal(int port, const std::string& path) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    DWORD to = 3000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+    if (connect(s, (sockaddr*)&a, sizeof(a)) != 0) { closesocket(s); return ""; }
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    send(s, req.c_str(), (int)req.size(), 0);
+    std::string resp; char buf[8192]; int n;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) resp.append(buf, n);
+    closesocket(s);
+    size_t pos = resp.find("\r\n\r\n");
+    return pos == std::string::npos ? "" : resp.substr(pos + 4);
+}
+
+// ------------------------------------------------------------ 最小 WebSocket 客户端
+struct WS {
+    SOCKET s = INVALID_SOCKET;
+    std::string buf;
+    bool connectTo(int port, const std::string& path) {
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        DWORD to = 15000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+        if (connect(s, (sockaddr*)&a, sizeof(a)) != 0) return false;
+        // Sec-WebSocket-Key: 16 随机字节 base64
+        unsigned char raw[16];
+        std::mt19937 rng((unsigned)GetTickCount() ^ (unsigned)GetCurrentProcessId());
+        for (auto& b : raw) b = (unsigned char)rng();
+        static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string key;
+        for (int i = 0; i < 16; i += 3) {
+            int v = raw[i] << 16 | (i + 1 < 16 ? raw[i + 1] << 8 : 0) | (i + 2 < 16 ? raw[i + 2] : 0);
+            key += B64[(v >> 18) & 63]; key += B64[(v >> 12) & 63];
+            key += i + 1 < 16 ? B64[(v >> 6) & 63] : '=';
+            key += i + 2 < 16 ? B64[v & 63] : '=';
+        }
+        std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" +
+            std::to_string(port) + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        send(s, req.c_str(), (int)req.size(), 0);
+        while (buf.find("\r\n\r\n") == std::string::npos) {
+            char tmp[4096]; int n = recv(s, tmp, sizeof(tmp), 0);
+            if (n <= 0) return false;
+            buf.append(tmp, n);
+        }
+        if (buf.find(" 101") == std::string::npos) return false;
+        buf = buf.substr(buf.find("\r\n\r\n") + 4);
+        return true;
+    }
+    bool recvExact(size_t n, std::string& out) {
+        while (buf.size() < n) {
+            char tmp[65536]; int r = recv(s, tmp, sizeof(tmp), 0);
+            if (r <= 0) return false;
+            buf.append(tmp, r);
+        }
+        out = buf.substr(0, n); buf.erase(0, n);
+        return true;
+    }
+    void sendFrame(int opcode, const std::string& data) {
+        unsigned char mask[4];
+        std::mt19937 rng((unsigned)GetTickCount() ^ (unsigned)data.size());
+        for (auto& b : mask) b = (unsigned char)rng();
+        std::string head;
+        head += (char)(0x80 | opcode);
+        size_t n = data.size();
+        if (n < 126) head += (char)(0x80 | n);
+        else if (n < 65536) { head += (char)(0x80 | 126); head += (char)(n >> 8); head += (char)n; }
+        else { head += (char)(0x80 | 127); for (int i = 7; i >= 0; i--) head += (char)(n >> (8 * i)); }
+        head.append((char*)mask, 4);
+        std::string masked = data;
+        for (size_t i = 0; i < n; i++) masked[i] ^= mask[i % 4];
+        send(s, head.c_str(), (int)head.size(), 0);
+        send(s, masked.c_str(), (int)masked.size(), 0);
+    }
+    bool recvText(std::string& out) {
+        out.clear();
+        while (true) {
+            std::string h;
+            if (!recvExact(2, h)) return false;
+            bool fin = h[0] & 0x80; int op = h[0] & 0x0F;
+            bool masked = h[1] & 0x80; uint64_t n = h[1] & 0x7F;
+            if (n == 126) { std::string e; if (!recvExact(2, e)) return false; n = ((unsigned char)e[0] << 8) | (unsigned char)e[1]; }
+            else if (n == 127) { std::string e; if (!recvExact(8, e)) return false; n = 0; for (char c : e) n = (n << 8) | (unsigned char)c; }
+            std::string mask;
+            if (masked && !recvExact(4, mask)) return false;
+            std::string payload;
+            if (n && !recvExact((size_t)n, payload)) return false;
+            if (masked) for (size_t i = 0; i < payload.size(); i++) payload[i] ^= mask[i % 4];
+            if (op == 0x9) { sendFrame(0xA, payload); continue; }
+            if (op == 0x8) return false;
+            if (op == 0x1 || op == 0x2 || op == 0x0) {
+                out += payload;
+                if (fin) return true;
+            }
+        }
+    }
+    void close() { if (s != INVALID_SOCKET) closesocket(s); s = INVALID_SOCKET; }
+};
+
+// ------------------------------------------------------------ JSON 小工具
+static std::string jsonUnescape(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '\\' || i + 1 >= s.size()) { out += s[i]; continue; }
+        char c = s[++i];
+        switch (c) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (i + 4 < s.size()) {
+                    unsigned cp = (unsigned)strtoul(s.substr(i + 1, 4).c_str(), nullptr, 16);
+                    i += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < s.size() &&
+                        s[i + 1] == '\\' && s[i + 2] == 'u') {
+                        unsigned lo = (unsigned)strtoul(s.substr(i + 3, 4).c_str(), nullptr, 16);
+                        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                    if (cp < 0x80) out += (char)cp;
+                    else if (cp < 0x800) { out += (char)(0xC0 | cp >> 6); out += (char)(0x80 | cp & 63); }
+                    else if (cp < 0x10000) { out += (char)(0xE0 | cp >> 12); out += (char)(0x80 | (cp >> 6) & 63); out += (char)(0x80 | cp & 63); }
+                    else { out += (char)(0xF0 | cp >> 18); out += (char)(0x80 | (cp >> 12) & 63); out += (char)(0x80 | (cp >> 6) & 63); out += (char)(0x80 | cp & 63); }
+                }
+                break;
+            }
+            default: out += c;
+        }
+    }
+    return out;
+}
+static std::string jsonEscape(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", c); out += b; }
+                else out += (char)c;
+        }
+    }
+    return out;
+}
+// 在 obj 里取 "key":"value"，找不到返回空且 found=false
+static std::string jsonStr(const std::string& obj, const std::string& key, bool& found) {
+    found = false;
+    std::string pat = "\"" + key + "\"";
+    size_t p = obj.find(pat);
+    if (p == std::string::npos) return "";
+    p = obj.find(':', p + pat.size());
+    if (p == std::string::npos) return "";
+    p = obj.find('"', p);
+    if (p == std::string::npos) return "";
+    std::string raw;
+    for (size_t i = p + 1; i < obj.size(); i++) {
+        if (obj[i] == '\\' && i + 1 < obj.size()) { raw += obj[i]; raw += obj[i + 1]; i++; }
+        else if (obj[i] == '"') break;
+        else raw += obj[i];
+    }
+    found = true;
+    return jsonUnescape(raw);
+}
+static double jsonNum(const std::string& obj, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = obj.find(pat);
+    if (p == std::string::npos) return -1;
+    p = obj.find(':', p + pat.size());
+    if (p == std::string::npos) return -1;
+    return strtod(obj.c_str() + p + 1, nullptr);
+}
+
+// ------------------------------------------------------------ config.json
+struct Config { std::string server, key, proxy; };
+static Config loadConfig() {
+    Config c; c.server = "http://127.0.0.1:18610";
+    FILE* f = _wfopen(u8w(exeDir() + "\\config.json").c_str(), L"rb");
+    if (!f) return c;
+    std::string content; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, n);
+    fclose(f);
+    bool found; std::string v;
+    v = jsonStr(content, "server", found); if (found && !v.empty()) c.server = v;
+    v = jsonStr(content, "api_key", found); if (found) c.key = v;
+    v = jsonStr(content, "proxy", found); if (found) c.proxy = v;
+    return c;
+}
+static void saveConfig(const std::string& server, const std::string& key,
+                       const std::string& proxy) {
+    FILE* f = _wfopen(u8w(exeDir() + "\\config.json").c_str(), L"wb");
+    if (!f) return;
+    std::string out = "{\n  \"server\": \"" + jsonEscape(server) +
+        "\",\n  \"api_key\": \"" + jsonEscape(key) +
+        "\",\n  \"proxy\": \"" + jsonEscape(proxy) + "\"\n}\n";
+    fwrite(out.c_str(), 1, out.size(), f);
+    fclose(f);
+}
+
+struct Cookie { std::string name, value; long long expires = -1; };
+
+// ------------------------------------------------------------ 取 cookie
+static bool extractCookies(int port, std::vector<Cookie>& out, std::string& err) {
+    std::string list;
+    for (int i = 0; i < 50; i++) {
+        list = httpGetLocal(port, "/json/list");
+        if (!list.empty()) break;
+        Sleep(400);
+    }
+    bool found;
+    std::string wsUrl = jsonStr(list, "webSocketDebuggerUrl", found);
+    if (!found) { err = "浏览器 CDP 未就绪"; return false; }
+    size_t p = wsUrl.find("/devtools/");
+    std::string path = p == std::string::npos ? "/" : wsUrl.substr(p);
+    WS ws;
+    if (!ws.connectTo(port, path)) { err = "CDP WebSocket 连接失败"; return false; }
+    ws.sendFrame(0x1, "{\"id\":1,\"method\":\"Network.getCookies\","
+                      "\"params\":{\"urls\":[\"https://muse.ai/\","
+                      "\"https://www.muse.ai/\"]}}");
+    std::string resp;
+    bool ok = false;
+    for (int i = 0; i < 20 && ws.recvText(resp); i++)
+        if (resp.find("\"id\":1") != std::string::npos) { ok = true; break; }
+    ws.close();
+    if (!ok) { err = "CDP 取 cookie 无响应"; return false; }
+    // 逐个 cookie 对象解析（字符串感知的大括号匹配）
+    size_t arr = resp.find("\"cookies\"");
+    if (arr == std::string::npos) { err = "响应里没有 cookies"; return false; }
+    for (size_t i = arr; i < resp.size(); i++) {
+        if (resp[i] != '{') continue;
+        int depth = 0; bool inStr = false; size_t j = i;
+        for (; j < resp.size(); j++) {
+            char c = resp[j];
+            if (inStr) { if (c == '\\') j++; else if (c == '"') inStr = false; }
+            else if (c == '"') inStr = true;
+            else if (c == '{') depth++;
+            else if (c == '}' && --depth == 0) break;
+        }
+        std::string obj = resp.substr(i, j - i + 1);
+        bool fn, fv, fd;
+        std::string name = jsonStr(obj, "name", fn);
+        std::string value = jsonStr(obj, "value", fv);
+        std::string domain = jsonStr(obj, "domain", fd);
+        if (fn && fv &&
+            (domain.find("muse.ai") != std::string::npos ||
+             name.rfind("hatch", 0) == 0)) {
+            Cookie c; c.name = name; c.value = value;
+            double e = jsonNum(obj, "expires");
+            if (e > 0) c.expires = (long long)e;
+            out.push_back(c);
+        }
+        i = j;
+    }
+    for (auto& c : out) if (c.name == "hatch_sess") return true;
+    err = "未读到核心 cookie hatch_sess：容器可能还没登录 muse.ai，或登录已失效";
+    return false;
+}
+
+// ------------------------------------------------------------ 同步服务器 (WinHTTP)
+// 通用请求：method + 路径后缀（拼在 server 后），返回 HTTP 状态码（0=连不上）
+static int httpRequest(const std::string& server, const std::string& key,
+                       const std::wstring& method, const std::string& suffix,
+                       const std::string& body, std::string& resp) {
+    resp.clear();
+    std::wstring wserver = u8w(server);
+    URL_COMPONENTSW uc{}; uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {}, path[1024] = {};
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
+    if (!WinHttpCrackUrl(wserver.c_str(), 0, 0, &uc)) return 0;
+    std::wstring wpath = path;
+    while (!wpath.empty() && wpath.back() == L'/') wpath.pop_back();
+    wpath += u8w(suffix);
+    HINTERNET ses = WinHttpOpen(L"MuseLogin/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return 0;
+    WinHttpSetTimeouts(ses, 10000, 10000, 30000, 30000);
+    HINTERNET conn = WinHttpConnect(ses, host, uc.nPort, 0);
+    DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET req = conn ? WinHttpOpenRequest(conn, method.c_str(), wpath.c_str(),
+                                              nullptr, WINHTTP_NO_REFERER,
+                                              WINHTTP_DEFAULT_ACCEPT_TYPES, flags)
+                         : nullptr;
+    int code = 0;
+    if (req) {
+        std::wstring hdr = L"Authorization: Bearer " + u8w(key) +
+                           L"\r\nContent-Type: application/json";
+        if (WinHttpSendRequest(req, hdr.c_str(), (DWORD)hdr.size(),
+                               body.empty() ? WINHTTP_NO_REQUEST_DATA
+                                            : (LPVOID)body.c_str(),
+                               (DWORD)body.size(), (DWORD)body.size(), 0) &&
+            WinHttpReceiveResponse(req, nullptr)) {
+            DWORD c = 0, sz = sizeof(c);
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE |
+                                WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &c, &sz,
+                                WINHTTP_NO_HEADER_INDEX);
+            code = (int)c;
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(req, &avail) && avail) {
+                std::string chunk(avail, 0); DWORD read = 0;
+                if (!WinHttpReadData(req, &chunk[0], avail, &read)) break;
+                resp.append(chunk.data(), read);
+            }
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(ses);
+    return code;
+}
+
+// 查同 label 账号 id（覆盖用）；没有返回空
+static std::string findAccountId(const std::string& server, const std::string& key,
+                                 const std::string& label) {
+    std::string resp;
+    if (httpRequest(server, key, L"GET", "/admin/accounts", "", resp) != 200)
+        return "";
+    for (size_t i = 0; i < resp.size(); i++) {
+        if (resp[i] != '{') continue;
+        int depth = 0; bool inStr = false; size_t j = i;
+        for (; j < resp.size(); j++) {
+            char c = resp[j];
+            if (inStr) { if (c == '\\') j++; else if (c == '"') inStr = false; }
+            else if (c == '"') inStr = true;
+            else if (c == '{') depth++;
+            else if (c == '}' && --depth == 0) break;
+        }
+        std::string obj = resp.substr(i, j - i + 1);
+        bool fl, fi;
+        if (jsonStr(obj, "label", fl) == label && fl) {
+            std::string id = jsonStr(obj, "id", fi);
+            if (fi && !id.empty()) return id;
+        }
+        i = j;
+    }
+    return "";
+}
+
+// 同步：同 label 已存在则更新其 cookie（保留代理等设置，不产生重复号），
+// 不存在才新增。note 返回「已覆盖更新」/「已新增」。
+static bool syncToServer(const std::string& server, const std::string& key,
+                         const std::string& label,
+                         const std::vector<Cookie>& cookies, std::string& err,
+                         std::string& note, const std::string& proxy = "") {
+    std::string ck = "\"cookies\":{";
+    for (size_t i = 0; i < cookies.size(); i++) {
+        if (i) ck += ",";
+        ck += "\"" + jsonEscape(cookies[i].name) + "\":\"" +
+              jsonEscape(cookies[i].value) + "\"";
+    }
+    ck += "},\"expires\":{";
+    bool first = true;
+    for (auto& c : cookies) if (c.expires > 0) {
+        if (!first) ck += ",";
+        first = false;
+        ck += "\"" + jsonEscape(c.name) + "\":" + std::to_string(c.expires);
+    }
+    ck += "}";
+    std::string id = findAccountId(server, key, label);
+    std::string resp; int code;
+    if (!id.empty()) {
+        code = httpRequest(server, key, L"POST",
+                           "/admin/accounts/" + id + "/cookies",
+                           "{" + ck + "}", resp);
+        note = "已覆盖更新同标签账号";
+    } else {
+        code = httpRequest(server, key, L"POST", "/admin/accounts",
+                           "{\"label\":\"" + jsonEscape(label) + "\"," + ck + "}",
+                           resp);
+        note = "已新增账号";
+    }
+    if (code >= 200 && code < 300) {
+        if (!proxy.empty()) {
+            std::string aid = !id.empty() ? id : findAccountId(server, key, label);
+            std::string presp;
+            int pcode = aid.empty() ? 0 : httpRequest(
+                server, key, L"PATCH", "/admin/accounts/" + aid,
+                "{\"proxy\":{\"server\":\"" + jsonEscape(proxy) + "\"}}", presp);
+            note += (pcode >= 200 && pcode < 300) ? "，代理已绑定"
+                                                  : "，代理绑定失败";
+        }
+        return true;
+    }
+    err = code == 0 ? "连不上服务器（检查服务地址）"
+                    : "同步失败 HTTP " + std::to_string(code) + "：" +
+                      resp.substr(0, 200);
+    return false;
+}
+
+// ------------------------------------------------------------ 流程
+static void syncWorker(std::string server, std::string key, std::string label, int port, std::string proxy) {
+    std::vector<Cookie> cookies; std::string err, note;
+    std::string msg;
+    if (!extractCookies(port, cookies, err))
+        msg = "✗ " + err;
+    else if (!syncToServer(server, key, label, cookies, err, note, proxy))
+        msg = "✗ " + err;
+    else
+        msg = "✓ " + label + " " + note + "（" +
+              std::to_string(cookies.size()) + " 条 cookie），登录态保存在本地容器。";
+    if (g_proc.hProcess) {
+        TerminateProcess(g_proc.hProcess, 0);
+        CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
+        g_proc = {};
+    }
+    setStatus(msg);
+    PostMessageW(GetParent(g_btn), WM_SYNC_DONE, 0, 0);
+}
+
+static void onButton(HWND hwnd) {
+    if (g_state == 0) {
+        std::string server = getText(g_server), key = getText(g_key);
+        std::string label = safeLabel(getText(g_label));
+        if (label.empty()) {
+            std::mt19937 rng((unsigned)GetTickCount() ^ (unsigned)GetCurrentProcessId());
+            label = "muse-" + std::to_string(1000 + rng() % 9000);
+            SetWindowTextW(g_label, u8w(label).c_str());
+        }
+        saveConfig(server, key, getText(g_proxy));
+        if (server.empty() || key.empty()) {
+            SetWindowTextW(g_status, u8w("服务地址和 API Key 都要填。").c_str());
+            return;
+        }
+        std::string browser = findBrowser();
+        if (browser.empty()) {
+            SetWindowTextW(g_status, u8w("未找到 Edge/Chrome，请先安装。").c_str());
+            return;
+        }
+        std::string profile = profileDir(label);
+        std::wstring wprofile = u8w(profile);
+        g_port = freePort();
+        g_curLabel = label;
+        std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" + wprofile +
+            L"\" --remote-debugging-port=" + std::to_wstring(g_port) +
+            L" --remote-allow-origins=* --no-first-run --no-default-browser-check "
+            L"https://muse.ai";
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
+                            nullptr, nullptr, &si, &g_proc)) {
+            SetWindowTextW(g_status, u8w("浏览器容器启动失败。").c_str());
+            return;
+        }
+        g_state = 1;
+        SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
+        SetWindowTextW(g_status, u8w("已打开隔离容器，请在窗口里登录 muse.ai，"
+            "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
+    } else if (g_state == 1) {
+        g_state = 2;
+        EnableWindow(g_btn, FALSE);
+        SetWindowTextW(g_btn, u8w("同步中…").c_str());
+        SetWindowTextW(g_status, u8w("正在取 cookie 并同步…").c_str());
+        saveConfig(getText(g_server), getText(g_key), getText(g_proxy));
+        std::thread(syncWorker, getText(g_server), getText(g_key),
+                    g_curLabel, g_port, getText(g_proxy)).detach();
+    }
+    (void)hwnd;
+}
+
+
+// ------------------------------------------------------------ 批量模式（命令行，无窗口）
+// 用法: Muse账号登录器.exe --batch accounts.txt --server <url> --key <key> [--timeout 秒]
+// txt 一行一个账号：
+//   标签|邮箱|密码        开隔离容器登录 muse.ai，自动填邮箱/密码，
+//                         验证码/Google 需人工时在弹出窗口里完成，
+//                         检测到 hatch_sess 即自动同步（覆盖同标签）
+//   标签|hatch_sess=...; 其他=...   cookie 行，不登录直接同步
+// 结果逐行输出 stdout 并写 %LOCALAPPDATA%\Muse账号登录器\batch.log；退出码=失败数。
+static FILE* g_log = nullptr;
+static void blog(const std::string& s) {
+    printf("%s\n", s.c_str()); fflush(stdout);
+    if (g_log) { fprintf(g_log, "%s\n", s.c_str()); fflush(g_log); }
+}
+static std::string trim(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+static std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out; size_t i = 0;
+    while (true) {
+        size_t j = s.find(sep, i);
+        out.push_back(s.substr(i, j == std::string::npos ? j : j - i));
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+// CDP 执行 JS（自动填表用，尽力而为）
+static void cdpEval(int port, const std::string& expr) {
+    std::string list = httpGetLocal(port, "/json/list");
+    bool found;
+    std::string wsUrl = jsonStr(list, "webSocketDebuggerUrl", found);
+    if (!found) return;
+    size_t p = wsUrl.find("/devtools/");
+    WS ws;
+    if (!ws.connectTo(port, p == std::string::npos ? "/" : wsUrl.substr(p))) return;
+    ws.sendFrame(0x1, "{\"id\":7,\"method\":\"Runtime.evaluate\",\"params\":"
+                      "{\"expression\":\"" + jsonEscape(expr) + "\"}}");
+    std::string resp;
+    for (int i = 0; i < 10 && ws.recvText(resp); i++)
+        if (resp.find("\"id\":7") != std::string::npos) break;
+    ws.close();
+}
+static bool batchOne(const std::string& server, const std::string& key,
+                     const std::string& label, const std::string& email,
+                     const std::string& password, int timeoutSec,
+                     std::string& msg, const std::string& proxy = "") {
+    std::string browser = findBrowser();
+    if (browser.empty()) { msg = "未找到 Edge/Chrome"; return false; }
+    std::string profile = profileDir(label);
+    int port = freePort();
+    std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
+        u8w(profile) + L"\" --remote-debugging-port=" + std::to_wstring(port) +
+        L" --remote-allow-origins=* --no-first-run --no-default-browser-check "
+        L"https://muse.ai";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION proc{};
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &proc)) {
+        msg = "浏览器容器启动失败"; return false;
+    }
+    bool ok = false;
+    std::string js =
+        "(function(){function set(el,v){if(!el||!v)return;"
+        "var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
+        "d.set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));"
+        "el.dispatchEvent(new Event('change',{bubbles:true}));}"
+        "set(document.querySelector('input[type=email],input[name*=email i],input[autocomplete*=email]'),'" +
+        jsonEscape(email) + "');"
+        "set(document.querySelector('input[type=password]'),'" +
+        jsonEscape(password) + "');})()";
+    DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
+    int tries = 0;
+    while (GetTickCount() < deadline) {
+        Sleep(3000);
+        if (tries < 6) { cdpEval(port, js); tries++; }
+        std::vector<Cookie> cookies; std::string err, note;
+        if (extractCookies(port, cookies, err)) {
+            ok = syncToServer(server, key, label, cookies, err, note, proxy);
+            msg = ok ? note + "（" + std::to_string(cookies.size()) + " 条 cookie）"
+                     : err;
+            break;
+        }
+        msg = "超时未检测到登录（" + std::to_string(timeoutSec) +
+              " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
+    }
+    TerminateProcess(proc.hProcess, 0);
+    CloseHandle(proc.hProcess); CloseHandle(proc.hThread);
+    return ok;
+}
+static int runBatch(const std::string& txtPath, const std::string& server,
+                    const std::string& key, int timeoutSec,
+                    const std::string& proxy = "") {
+    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+        FILE* f;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+    ensureDir(appDataDir());
+    g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
+    FILE* in = _wfopen(u8w(txtPath).c_str(), L"rb");
+    if (!in) { blog("✗ 打不开 txt：" + txtPath); return 1; }
+    std::string content; char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) content.append(buf, n);
+    fclose(in);
+    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF)
+        content.erase(0, 3); // BOM
+    int okN = 0, failN = 0;
+    for (auto& rawLine : split(content, '\n')) {
+        std::string line = trim(rawLine);
+        if (line.empty() || line[0] == '#') continue;
+        auto parts = split(line, '|');
+        std::string label = safeLabel(trim(parts[0]));
+        if (label.empty() || parts.size() < 2) {
+            blog("✗ " + line.substr(0, 40) + " 格式不对（应为 标签|邮箱|密码 或 标签|cookie）");
+            failN++; continue;
+        }
+        std::string second = trim(parts[1]);
+        std::string msg; bool ok;
+        if (second.find("hatch_sess=") != std::string::npos) {
+            std::vector<Cookie> cookies;
+            for (auto& kv : split(second, ';')) {
+                kv = trim(kv);
+                size_t eq = kv.find('=');
+                if (eq != std::string::npos)
+                    cookies.push_back({trim(kv.substr(0, eq)),
+                                       trim(kv.substr(eq + 1)), -1});
+            }
+            std::string err, note;
+            ok = syncToServer(server, key, label, cookies, err, note, proxy);
+            msg = ok ? note + "（cookie 行直同步）" : err;
+        } else {
+            blog("… " + label + " 打开容器登录 " + second +
+                 "（验证码/Google 需在窗口里人工完成）");
+            ok = batchOne(server, key, label, second,
+                          parts.size() > 2 ? trim(parts[2]) : "",
+                          timeoutSec, msg, proxy);
+        }
+        blog(std::string(ok ? "✓ " : "✗ ") + label + " " + msg);
+        ok ? okN++ : failN++;
+    }
+    blog("完成：成功 " + std::to_string(okN) + "，失败 " + std::to_string(failN));
+    if (g_log) fclose(g_log);
+    return failN;
+}
+
+// ------------------------------------------------------------ 窗口
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_COMMAND:
+            if (LOWORD(wp) == 100) onButton(hwnd);
+            return 0;
+        case WM_SET_STATUS: {
+            auto* p = (std::wstring*)lp;
+            SetWindowTextW(g_status, p->c_str());
+            delete p;
+            return 0;
+        }
+        case WM_SYNC_DONE:
+            g_state = 0;
+            EnableWindow(g_btn, TRUE);
+            SetWindowTextW(g_btn, u8w("登录并同步").c_str());
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    {   // 命令行批量模式
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        Config cfg = loadConfig();
+        std::string txt, server = cfg.server, key = cfg.key, proxy = cfg.proxy;
+        int timeoutSec = 300; bool batch = false;
+        for (int i = 1; argv && i < argc; i++) {
+            std::string a = wu8(argv[i]);
+            auto next = [&]() { return i + 1 < argc ? wu8(argv[++i]) : std::string(); };
+            if (a == "--batch") { batch = true; txt = next(); }
+            else if (a == "--server") server = next();
+            else if (a == "--key") key = next();
+            else if (a == "--timeout") timeoutSec = atoi(next().c_str());
+            else if (a == "--proxy") proxy = next();
+        }
+        if (batch) return runBatch(txt, server, key, timeoutSec > 0 ? timeoutSec : 300, proxy);
+    }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc; wc.hInstance = hi;
+    wc.lpszClassName = L"MuseLogin";
+    wc.hbrBackground = CreateSolidBrush(RGB(0x1b, 0x1e, 0x26));
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowExW(0, L"MuseLogin", u8w("Muse 账号登录器").c_str(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 460, 432, nullptr, nullptr, hi, nullptr);
+    HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    auto label = [&](const char* t, int y) {
+        HWND h = CreateWindowExW(0, L"STATIC", u8w(t).c_str(),
+            WS_CHILD | WS_VISIBLE, 24, y, 400, 22, hwnd, nullptr, hi, nullptr);
+        SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+        return h;
+    };
+    auto edit = [&](const char* t, int y, bool pwd) {
+        HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", u8w(t).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+            (pwd ? ES_PASSWORD : 0),
+            24, y, 400, 30, hwnd, nullptr, hi, nullptr);
+        SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+        return h;
+    };
+    Config cfg = loadConfig();
+    label("服务地址", 20);
+    g_server = edit(cfg.server.c_str(), 46, false);
+    label("API Key", 92);
+    g_key = edit(cfg.key.c_str(), 118, true);
+    label("账号标签（留空自动生成）", 164);
+    g_label = edit("", 190, false);
+    label("代理地址", 236);
+    g_proxy = edit(cfg.proxy.c_str(), 262, false);
+    g_btn = CreateWindowExW(0, L"BUTTON", u8w("登录并同步").c_str(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        24, 310, 400, 40, hwnd, (HMENU)100, hi, nullptr);
+    SendMessageW(g_btn, WM_SETFONT, (WPARAM)font, TRUE);
+    g_status = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        24, 360, 400, 44, hwnd, nullptr, hi, nullptr);
+    SendMessageW(g_status, WM_SETFONT, (WPARAM)font, TRUE);
+    ShowWindow(hwnd, show);
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(hwnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    }
+    return 0;
+}

@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""组装秋叶式绿色包：dist/muse2api-green-<platform>/ + 压缩包。
+
+仓库不带内核本体/data/.env/密钥/代理：组装时只复制 shell、launcher、
+kernels 清单、skills、文档；upstream 内核首次运行由启动器下载。
+Python 运行时进 runtime/python（Win embeddable / Linux standalone），
+依赖 pip install --target 进包内 site-packages，全程不写系统目录/变量。
+
+用法：
+  python packaging/build_green.py --platform linux|windows [--skip-python]
+  --skip-python  本地验证用：用当前 python 建 venv 到 runtime/python
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEPS = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "pydantic>=2.9",
+        "requests>=2.32", "websocket-client>=1.8", "python-multipart>=0.0.9",
+        "httpx"]
+PY_VER = "3.12.7"
+# python-build-standalone 固定版本（astral-sh），Linux x86_64
+PBS_URL = ("https://github.com/astral-sh/python-build-standalone/releases/download/"
+           "20241016/cpython-3.12.7+20241016-x86_64-unknown-linux-gnu-install_only.tar.gz")
+EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-amd64.zip"
+
+
+def copy_tree(src: Path, dst: Path):
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(
+        "__pycache__", "*.pyc", ".git", "data", "downloads", "*.zip", "*.exe"))
+
+
+def assemble(out: Path):
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    copy_tree(ROOT / "shell", out / "shell")
+    copy_tree(ROOT / "kernels", out / "kernels")          # 只带清单
+    copy_tree(ROOT / "skills", out / "skills")
+    (out / "launcher").mkdir()
+    for f in ("launcher.py", "cleanup_chats.py", "run.sh"):
+        if (ROOT / "launcher" / f).exists():
+            shutil.copy2(ROOT / "launcher" / f, out / "launcher" / f)
+    copy_tree(ROOT / "launcher" / "account-login", out / "launcher" / "account-login")
+    for f in ("README.md", "开发说明.md", "扩展说明.md"):
+        if (ROOT / f).exists():
+            shutil.copy2(ROOT / f, out / f)
+    for d in ("data", "logs", "tmp", "runtime"):
+        (out / d).mkdir(exist_ok=True)
+    (out / "data" / ".gitkeep").touch()
+    # 安全检查：绝不带密钥/代理/内核本体
+    for bad in (".env", "upstream", "data/account-proxy.txt", "data/accounts.json"):
+        assert not (out / bad).exists(), f"绿色包不应包含 {bad}"
+
+
+def install_python(out: Path, platform: str, skip: bool):
+    rt = out / "runtime" / "python"
+    if skip:  # 本地验证：venv 冒充包内运行时
+        subprocess.run([sys.executable, "-m", "venv", str(rt)], check=True)
+        py = rt / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        subprocess.run([str(py), "-m", "pip", "install", "-q", *DEPS], check=True)
+        return
+    if platform == "windows":
+        z = out / "tmp" / "embed.zip"
+        urllib.request.urlretrieve(EMBED_URL, z)
+        rt.mkdir(parents=True)
+        with zipfile.ZipFile(z) as f:
+            f.extractall(rt)
+        # 开 site-packages
+        for pth in rt.glob("python*._pth"):
+            t = pth.read_text()
+            pth.write_text(t.replace("#import site", "import site") + "Lib\\site-packages\n")
+        site = rt / "Lib" / "site-packages"
+        site.mkdir(parents=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q",
+                        "--target", str(site), "--platform", "win_amd64",
+                        "--python-version", "3.12", "--only-binary=:all:", *DEPS],
+                       check=True)
+    else:
+        t = out / "tmp" / "pbs.tar.gz"
+        urllib.request.urlretrieve(PBS_URL, t)
+        with tarfile.open(t) as f:
+            f.extractall(out / "tmp" / "pbs")
+        shutil.move(str(out / "tmp" / "pbs" / "python"), str(rt))
+        py = rt / "bin" / "python3"
+        subprocess.run([str(py), "-m", "pip", "install", "-q", *DEPS], check=True)
+
+
+def build_native(out: Path, platform: str):
+    src = ROOT / "launcher" / "native" / "main.cpp"
+    if platform == "windows":
+        dst = out / "Muse2API.exe"
+        zig = shutil.which("zig")
+        if zig:
+            subprocess.run([zig, "c++", "-target", "x86_64-windows-gnu", "-O2",
+                            "-std=c++17", "-o", str(dst), str(src), "-static"], check=True)
+        elif shutil.which("cl"):
+            subprocess.run(["cl", "/O2", "/EHsc", str(src), f"/Fe:{dst}"], check=True)
+        else:
+            print("[build] 无 zig/cl，跳过 exe（CI 上构建）")
+    else:
+        dst = out / "Muse2API"
+        cxx = shutil.which("g++") or shutil.which("c++")
+        if cxx:
+            subprocess.run([cxx, "-O2", "-std=c++17", "-o", str(dst), str(src)], check=True)
+        else:
+            print("[build] 无 g++，跳过原生启动器")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--platform", choices=["linux", "windows"],
+                    default="windows" if os.name == "nt" else "linux")
+    ap.add_argument("--skip-python", action="store_true")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    out = Path(a.out) if a.out else ROOT / "dist" / f"muse2api-green-{a.platform}"
+    assemble(out)
+    install_python(out, a.platform, a.skip_python)
+    build_native(out, a.platform)
+    shutil.rmtree(out / "tmp", ignore_errors=True)
+    (out / "tmp").mkdir(exist_ok=True)
+    if a.platform == "windows":
+        arc = shutil.make_archive(str(out), "zip", out.parent, out.name)
+    else:
+        arc = shutil.make_archive(str(out), "gztar", out.parent, out.name)
+    print(f"[build] 完成：{out}\n[build] 压缩包：{arc}")
+
+
+if __name__ == "__main__":
+    main()

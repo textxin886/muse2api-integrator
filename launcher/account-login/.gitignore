@@ -1,0 +1,4 @@
+# 真实配置含管理密钥，绝不进 git
+config.json
+# 账号 profile 含登录态 cookie，绝不进 git、绝不外传
+data/
