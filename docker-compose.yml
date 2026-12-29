@@ -1,0 +1,11 @@
+services:
+  muse2api:
+    image: ghcr.io/textxin886/muse2api-integrator:latest
+    container_name: muse2api-integrator
+    restart: unless-stopped
+    ports:
+      - "18610:18610"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai

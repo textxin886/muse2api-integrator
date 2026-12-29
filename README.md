@@ -190,3 +190,11 @@ data/       运行时数据与密钥（不进 git，更新永不覆盖）
 等同登录凭据，请妥善保管、勿公开分享；部署到公网时务必使用强管理
 密钥并开启 HTTPS。使用本项目产生的账号、额度与合规风险由使用者
 自行承担，请遵守相关服务条款。
+
+## Docker
+
+```bash
+docker compose up -d
+# 或 docker run -d -p 18610:18610 -v ./data:/app/data ghcr.io/textxin886/muse2api-integrator:latest
+```
+打开 http://127.0.0.1:18610 ，管理密钥首次运行日志打印（docker logs muse2api-integrator）。
