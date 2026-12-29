@@ -27,7 +27,7 @@ export default {
     badCount() { return this.accounts.filter(a => a.ok === false).length; },
     offCount() { return this.accounts.filter(a => a.enabled === false).length; },
     shellOk() { return this.health?.shell === "ok"; },
-    upOk() { return this.health?.upstream?.status === "ok"; },
+    upOk() { return this.health?.kernel === "protocol"; },
     avgWeekly() {
       const v = this.accounts.map(a => a.quota?.weekly_used_pct)
         .filter(x => typeof x === "number");
@@ -281,7 +281,7 @@ export default {
         <div class="bs-kpi-num" :data-count="okCount">0</div>
         <div class="bs-kpi-label">可用账号 / 共 {{ accounts.length }}</div>
         <div class="bs-kpi-foot"><span class="bs-dot" :class="shellOk&&upOk?'ok':'bad'"></span>
-          服务{{ shellOk&&upOk?'运行中':'异常' }} · shell {{ health?.shell||'…' }} · 上游 {{ health?.upstream?.status||'…' }}</div>
+          服务{{ shellOk&&upOk?'运行中':'异常' }} · shell {{ health?.shell||'…' }} · 内核 {{ health?.kernel||'…' }}</div>
       </div>
       <div class="bs-kpi">
         <div class="bs-kpi-num"><span :data-count="avgWeekly ?? 0">0</span><small>%</small></div>
@@ -355,7 +355,7 @@ export default {
         <div class="bs-row"><span>Shell</span>
           <span><span class="bs-dot" :class="shellOk?'ok':'bad'"></span>{{ health?.shell || '…' }}</span></div>
         <div class="bs-row"><span>上游内核</span>
-          <span><span class="bs-dot" :class="upOk?'ok':'bad'"></span>{{ health?.upstream?.status || '…' }}</span></div>
+          <span><span class="bs-dot" :class="upOk?'ok':'bad'"></span>{{ health?.kernel || '…' }}</span></div>
         <div class="bs-row"><span>对话模型</span><span class="bs-dim">muse-spark</span></div>
         <div class="bs-row"><span>生图 / 视频</span><span class="bs-dim">muse-image / muse-video-2.0</span></div>
       </section>

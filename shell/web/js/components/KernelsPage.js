@@ -27,7 +27,7 @@ export default {
     async act(kind, k) {
       if (kind === "update") {
         await ElementPlus.ElMessageBox.confirm(
-          `更新内核 ${k.name}？更新前自动备份 data/.env，upstream 只 git pull 不改文件。`,
+          `更新内核 ${k.name}？更新前自动备份 data/.env。`,
           "确认更新");
       }
       this.busy[k.id] = kind;

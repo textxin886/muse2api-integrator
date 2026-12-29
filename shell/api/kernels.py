@@ -4,7 +4,7 @@
 - git 内核：download=git clone 到 path，update=备份 data/.env 后 git pull --ff-only
 - pip 内核：download/update=在 path 的 venv 里 pip install (-U) package
 - local 内核：只展示版本，不下载不更新
-upstream 只 git pull，永不改其文件。
+协议内核自研随包，不在此下载。
 """
 from __future__ import annotations
 

@@ -3,7 +3,7 @@
 规则（主人 2026-12-29 定）：删 is_thread 且非 primary 且超过 7 天
 未更新的旁聊。实际删除走 launcher/cleanup_chats.py 子进程
 （依赖 venv-cleanup 里的 muse-cli，见该脚本说明），本模块只负责
-调度、限频与状态记录，不碰 upstream。
+调度、限频与状态记录，走协议通道。
 
 状态文件 data/cleanup-state.json：
   last_run     上次实际执行时间戳（限频依据）

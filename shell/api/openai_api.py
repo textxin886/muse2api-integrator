@@ -1,6 +1,6 @@
 """自有 /v1 接口层：OpenAI / Anthropic 兼容格式直映射协议内核。
 
-替代现状 main.py 把 /v1/* 反代 upstream/ 的做法（挂载方式见文件尾注）。
+shell 直映射协议内核，不经任何上游进程。
 只依赖协议内核约定，不碰上游：
 
 - protocol_kernel.protocol_chat(account, messages) -> str   （已实现，真会话）

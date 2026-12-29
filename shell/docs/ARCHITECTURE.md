@@ -1,41 +1,32 @@
-# 架构：插槽与封装
+# 架构：全自研单进程
 
-原则：上游是发动机，我们是整车。页面、群聊、台账、技能全是我们的，
-上游只通过适配层被调用，换上游/升级上游不动我们的代码。
+原则：从协议内核到页面全部自己的。协议直连真会话，不开无头浏览器，
+不依赖任何上游内核进程。致谢思路参考见 README。
 
 ## 分层
 
 ```
-web/        我们的页面（群聊/单聊/指挥舱/台账）  只调 shell/api
-api/        我们的后端接口（对页面）             只调 adapter 接口
-adapter/    适配层接口定义 + 上游实现            唯一碰 upstream 的地方
-upstream/   czg muse2api 原版（只读，git 更新）
+web/        工作台页面（控制台/群聊/画布/账号池）  只调 shell/api
+api/        后端接口 + 协议直连内核 + /v1 映射 + 账号池管理
 skills/     技能插槽（独立装卸）
 launcher/   启动器（启停/更新/装依赖/装技能）
-runtime/    内置 python/chromium/ffmpeg
-data/       密钥/账号/台账/资产（不进 git）
+runtime/    内置 python
+data/       密钥/账号/群聊/资产（不进 git，更新永不覆盖）
 ```
 
-## 适配层接口（adapter/interfaces.py）
+## 协议内核（api/protocol_kernel.py + api/muse_protocol.py）
 
-- AccountPool：list_accounts / bind_proxy / test_account / refresh_quota / import_account
-- Chat：chat(messages, stream) —— 群成员/单聊统一走这
-- Media：generate_image / generate_video / poll_task
-- Health：healthz / version
-
-实现：adapter/upstream_muse2api.py 调 upstream 的 OpenAI 兼容接口 + 管理接口。
-以后换 www222fff 或自研引擎，只写新实现，api/web 不动。
-
-已知限制：上游不能指定具体账号，接口预留 account_id 参数，上游不支持时忽略；
-将来 fork 加指定账号，只改适配层实现。
+- 每账号长连接 + 旁聊 session，真上下文；SOCKS5/HTTP 代理出口，断线重连
+- 对话/生图/生视频走同一协议通道，媒体回流解析 + history 兜底
+- /v1 接口在 shell 直映射协议内核，工具调用走提示词协议适配
+- 账号池管理（导入/导出/验活/额度/保活/代理）在 api/accounts.py
 
 ## 技能插槽（skills/）
 
 每个技能一个文件夹：skill.json（名称/版本/入口/依赖）+ SKILL.md + 代码。
 启动器扫描 skills/*/skill.json 注册，装卸技能不碰 shell 主工程。
-模板见 skills/_template/。
 
 ## 页面插槽（web/）
 
-页面与后端只用 api/ 的接口通信，不直连 upstream、不带管理密钥到前端。
-管理密钥只存在 data/.env 与 adapter 进程里。
+页面与后端只用 api/ 的接口通信，不带管理密钥到前端。
+管理密钥只存在 .env 与 shell 进程里。

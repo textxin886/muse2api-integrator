@@ -1,7 +1,7 @@
 """一键更新本体：下载 GitHub Release 绿色包覆盖程序文件。
 
 保留不动：data/（账号/媒体/密码哈希）、.env、config.json（上号器配置）、
-upstream/ 内核、runtime/ 包内 Python、venv*、logs/、profiles/。
+runtime/ 包内 Python、venv*、logs/、profiles/。
 runtime 不覆盖：正在运行的 Python/DLL 在 Windows 上被锁定，硬覆盖必失败；
 依赖大版本变化时请下载新版绿色包。exe 同理不硬覆盖运行中的文件，
 写成 <名字>.exe.new，launcher 下次启动时自动换上（见 launcher.py）。
@@ -22,7 +22,7 @@ import httpx
 from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[2]
-KEEP = {"data", ".env", "config.json", "upstream", "runtime", "logs",
+KEEP = {"data", ".env", "config.json", "runtime", "logs",
         "profiles", "dist", "tmp", "venv", "venv-cleanup", ".git",
         "__pycache__"}
 REPO = "textxin886/muse2api-integrator"
@@ -150,7 +150,7 @@ async def apply_update() -> dict:
 
 
 def restart_shell():
-    """以原启动参数重启当前 shell 进程（upstream 不动）。"""
+    """以原启动参数重启当前 shell 进程。"""
     import sys
     os.chdir(ROOT / "shell")
     os.execv(sys.executable, [sys.executable] + sys.argv)

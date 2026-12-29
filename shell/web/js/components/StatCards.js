@@ -7,13 +7,13 @@ export default {
       return this.accounts.map(a => a.quota?.extra_left).filter(Boolean).join(" / ") || "—";
     },
     shellOk() { return this.health?.shell === "ok"; },
-    upOk() { return this.health?.upstream?.status === "ok"; },
+    upOk() { return this.health?.kernel === "protocol"; },
   },
   template: `
   <div class="wb-grid" style="margin-bottom:16px">
     <div class="wb-card col-3">
       <div class="stat-num"><span class="dot" :class="shellOk&&upOk?'ok':'bad'"></span>{{ shellOk&&upOk?'运行中':'异常' }}</div>
-      <div class="stat-label">服务状态（shell {{ health?.shell||'…' }} · 上游 {{ health?.upstream?.status||'…' }}）</div>
+      <div class="stat-label">服务状态（shell {{ health?.shell||'…' }} · 内核 {{ health?.kernel||'…' }}）</div>
     </div>
     <div class="wb-card col-3">
       <div class="stat-num">{{ okCount }}<span class="muted"> / {{ accounts.length }}</span></div>

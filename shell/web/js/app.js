@@ -109,7 +109,7 @@ const App = {
            :class="{active: page===k}" @click="go(k)">
           <img class="wb-icon" :src="'assets/icons/'+icon+'.png'" alt="">{{ label }}</a>
       </nav>
-      <div class="wb-side-foot muted">Vue 3 + Element Plus<br>upstream 未改动<br v-if="update">本体 v{{ update?.current }}</div>
+      <div class="wb-side-foot muted">Vue 3 + Element Plus<br>协议直连 · 全自研<br v-if="update">本体 v{{ update?.current }}</div>
     </aside>
     <main class="wb-main">
       <header class="wb-header">
