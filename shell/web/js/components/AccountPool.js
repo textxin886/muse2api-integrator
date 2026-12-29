@@ -328,6 +328,7 @@ export default {
           <template #default="{row}">
             <template v-if="row.video_cooldown_until">
               <el-tag type="warning" size="small">冷却至 {{ fmtTime(row.video_cooldown_until) }}</el-tag>
+              <div v-if="row.video_cooldown_reason" class="muted">{{ row.video_cooldown_reason }}</div>
               <el-button size="small" text @click="act('cooldown',row)">清除</el-button>
             </template>
             <span v-else class="muted">24h 已跑 {{ row.video_24h_count ?? 0 }} 条</span>

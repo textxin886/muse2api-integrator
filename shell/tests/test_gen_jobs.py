@@ -59,8 +59,11 @@ class GenJobApiTest(unittest.TestCase):
             await asyncio.sleep(0.3)
             return {"url": "/media/abc.mp4"}
 
-        with mock.patch.object(self.main, "_pick_account",
-                               return_value={"id": "a1"}), \
+        with mock.patch.object(self.main.pool, "list_accounts",
+                               return_value=[{"id": "a1", "label": "甲",
+                                              "enabled": True, "ok": True}]), \
+                mock.patch.object(self.main.pool, "update_account",
+                                  return_value={}), \
                 mock.patch.object(self.main.protocol_kernel,
                                   "protocol_video", slow_video):
             t0 = time.time()
@@ -83,8 +86,11 @@ class GenJobApiTest(unittest.TestCase):
         async def boom(account, prompt, refs=None):
             raise RuntimeError("视频额度已达上限")
 
-        with mock.patch.object(self.main, "_pick_account",
-                               return_value={"id": "a1"}), \
+        with mock.patch.object(self.main.pool, "list_accounts",
+                               return_value=[{"id": "a1", "label": "甲",
+                                              "enabled": True, "ok": True}]), \
+                mock.patch.object(self.main.pool, "update_account",
+                                  return_value={}), \
                 mock.patch.object(self.main.protocol_kernel,
                                   "protocol_image", boom):
             r = self.client.post("/api/canvas/image",

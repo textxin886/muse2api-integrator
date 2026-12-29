@@ -304,6 +304,12 @@ def public_account(account: dict, now: Optional[int] = None) -> dict:
     until = int(account.get("video_cooldown_until") or 0)
     item["video_cooldown_until"] = until if until > now else None
     item["video_cooldown_left"] = max(0, until - now)
+    if until <= now:
+        item["video_cooldown_reason"] = ""
+        item["video_cooldown_kind"] = ""
+    for f in ("image_cooldown_until", "quota_cooldown_until"):
+        u = int(account.get(f) or 0)
+        item[f] = u if u > now else None
     return item
 
 
@@ -737,7 +743,10 @@ class AccountPool:
     def clear_cooldown(self, aid: str) -> dict:
         return self.update_account(aid, {
             "video_cooldown_until": 0, "video_cooldown_reason": "",
-            "video_quota_streak": 0,
+            "video_cooldown_kind": "", "video_quota_streak": 0,
+            "image_cooldown_until": 0, "image_cooldown_reason": "",
+            "quota_cooldown_until": 0, "quota_cooldown_reason": "",
+            "quota_streak": 0,
             "video_cooldown_cleared_at": int(self._now())})
 
     # ---- 导入 / 导出 ----

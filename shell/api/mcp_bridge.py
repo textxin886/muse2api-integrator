@@ -29,7 +29,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from api import agnes, protocol_kernel
+from api import agnes, protocol_kernel, scheduler
 
 ROOT = Path(__file__).resolve().parents[2]
 CANVAS = ROOT / "data" / "canvas.json"
@@ -378,15 +378,21 @@ async def _canvas_generate(doc, w, n, account_id):
     if n.get("neg") and mode in ("image", "video"):
         prompt += f"\n避免：{n['neg']}"
     if mode == "image":
-        r = await protocol_kernel.protocol_image(acct, prompt, refs=refs or None)
+        r, acct = await scheduler.run_with_fallback(
+            _pool(), "image",
+            lambda a: protocol_kernel.protocol_image(a, prompt, refs=refs or None),
+            pinned_id=account_id)
     elif mode == "video" and use_agnes:
         r = await agnes.agnes_video(n.get("text") or prompt, refs=refs,
                                     ratio=n.get("ratio") or "16:9",
                                     dur=n.get("dur") or 10)
     elif mode == "video":
-        r = await protocol_kernel.protocol_video(
-            acct, prompt, first_frame=refs[0] if refs else None,
-            refs=refs[1:] or None)
+        r, acct = await scheduler.run_with_fallback(
+            _pool(), "video",
+            lambda a: protocol_kernel.protocol_video(
+                a, prompt, first_frame=refs[0] if refs else None,
+                refs=refs[1:] or None),
+            pinned_id=account_id)
     elif mode in ("text", "audio"):
         reply = await protocol_kernel.protocol_chat(
             acct, [{"role": "user", "content": prompt}])
@@ -435,8 +441,13 @@ async def _call_tool(name: str, args: dict):
         return {"total": len(accts),
                 "usable": sum(1 for a in accts
                               if a.get("enabled", True) and a.get("ok") is not False),
+                "cooling": scheduler.cooling_accounts(accts, "video"),
                 "accounts": [{"id": a.get("id"), "label": a.get("label"),
-                              "quota_text": a.get("quota_text"),
+                              "quota": a.get("quota"),
+                              "video_cooldown_until":
+                                  a.get("video_cooldown_until"),
+                              "video_cooldown_reason":
+                                  a.get("video_cooldown_reason"),
                               "ok": a.get("ok")} for a in accts]}
     if name == "chat":
         acct = _pick(args.get("account_id"))
@@ -451,11 +462,12 @@ async def _call_tool(name: str, args: dict):
             raise ValueError("账号不存在")
         return await protocol_kernel.protocol_sessions(acct)
     if name == "image_generate":
-        acct = _pick(args.get("account_id"))
-        if not acct:
-            raise ValueError("没有可用账号")
-        return await protocol_kernel.protocol_image(
-            acct, args["prompt"], refs=args.get("refs") or None)
+        r, _a = await scheduler.run_with_fallback(
+            _pool(), "image",
+            lambda a: protocol_kernel.protocol_image(
+                a, args["prompt"], refs=args.get("refs") or None),
+            pinned_id=args.get("account_id"))
+        return r
     if name == "video_generate":
         if agnes.is_agnes_model(args.get("model")):
             refs = ([args["first_frame"]] if args.get("first_frame") else []) \
@@ -463,12 +475,13 @@ async def _call_tool(name: str, args: dict):
             return await agnes.agnes_video(args["prompt"], refs=refs,
                                            ratio=args.get("ratio") or "16:9",
                                            dur=args.get("dur") or 10)
-        acct = _pick(args.get("account_id"))
-        if not acct:
-            raise ValueError("没有可用账号")
-        return await protocol_kernel.protocol_video(
-            acct, args["prompt"], first_frame=args.get("first_frame"),
-            refs=args.get("refs") or None)
+        r, _a = await scheduler.run_with_fallback(
+            _pool(), "video",
+            lambda a: protocol_kernel.protocol_video(
+                a, args["prompt"], first_frame=args.get("first_frame"),
+                refs=args.get("refs") or None),
+            pinned_id=args.get("account_id"))
+        return r
 
     doc = _load_canvas()
     w = _ws(doc, args.get("workspace_id"))

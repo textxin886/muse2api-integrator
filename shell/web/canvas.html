@@ -286,7 +286,8 @@ async function postGen(path,body,onTick){
   const sec=Math.round((Date.now()-t0)/1000);
   if(onTick)onTick(sec,t);
   if(t.status==="done")return t.result;
-  if(t.status==="failed")throw new Error(t.error||"生成失败，请重试");
+  if(t.status==="failed"){const e=new Error(t.error||"生成失败，请重试");
+   e.detail=t.error_detail||null;throw e}
  }
  throw new Error("生成超时（已等 20 分钟），请稍后在历史结果查看或重试")}
 const isVideo=u=>/\.(mp4|webm|mov)(\?|$)/i.test(u||"")||/^data:video/.test(u||"");
@@ -1032,7 +1033,7 @@ async function renderPool(){const p=$("pool");
  const accts=await refreshPool();
  if(!p.classList.contains("open"))return;
  const ok=accts.filter(a=>a.enabled!==false&&a.ok!==false).length;
- const cool=accts.filter(a=>a.cooldown_until&&a.cooldown_until>Date.now()/1000).length;
+ const cool=accts.filter(a=>a.video_cooldown_until&&a.video_cooldown_until>Date.now()/1000).length;
  p.innerHTML=`<b style="font-size:16px">Muse 账号池</b>
   <span class="meta">协议直连 · 轮转调度与冷却切换</span>
   <button style="float:right" onclick="document.getElementById('pool').classList.remove('open')">✕</button>
@@ -1040,18 +1041,19 @@ async function renderPool(){const p=$("pool");
   <span class="pill">可用 <b>${ok}</b></span>
   <span class="pill">冷却 ${cool}</span>
   <button onclick="renderPool()">刷新</button></div>
-  ${accts.map((a,i)=>`<div class="acct"><div class="row">
+  ${accts.slice(0,50).map((a,i)=>`<div class="acct"><div class="row">
     <b>#${i+1} ${esc(a.label||a.id||"账号")}</b>
     <span class="${(a.ok===false||a.enabled===false)?"bad":"ok"}">${a.enabled===false?"已停用":a.ok===false?"异常":"可用 · 已登录"}</span>
-    ${a.cooldown_until&&a.cooldown_until>Date.now()/1000?'<span class="bad">冷却中</span>':""}
+    ${a.video_cooldown_until&&a.video_cooldown_until>Date.now()/1000?'<span class="bad">冷却中</span>':""}
     ${a.proxy_masked?`<span class="meta">出口 ${esc(a.proxy_masked)}</span>`:""}
     <span style="flex:1"></span>
     <button data-test="${esc(a.id)}">检测登录</button>
     <button data-cool="${esc(a.id)}">清冷却</button></div>
-   <div class="sub">成功 ${a.success??a.ok_count??"-"} / 失败 ${a.fail??a.fail_count??"-"}
+   <div class="sub">成功 ${a.gen_ok??"-"} / 失败 ${a.gen_fail??"-"}
    ${a.last_used_at?" · 最近使用 "+esc(fmtTime(a.last_used_at)):""}
    ${a.quota_text?" · "+esc(a.quota_text):""}</div></div>`).join("")
-   ||'<p class="meta">号池为空，去工作台账号池添加</p>'}`;
+   ||'<p class="meta">号池为空，去工作台账号池添加</p>'}
+  ${accts.length>50?`<p class="meta">仅显示前 50 个，共 ${accts.length} 个，完整列表去工作台账号池（分页）</p>`:""}`;
  p.querySelectorAll("[data-test]").forEach(b=>b.onclick=async()=>{
   b.disabled=true;b.textContent="检测中…";
   try{await post("/api/accounts/"+encodeURIComponent(b.dataset.test)+"/test",{});

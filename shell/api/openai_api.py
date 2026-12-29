@@ -49,7 +49,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 try:  # cd shell && uvicorn api.main:app（与 main.py / console.py 同约定）
-    from api import auth, protocol_kernel
+    from api import accounts as _account_pool, auth, protocol_kernel, scheduler
 except ImportError:  # 包内相对导入 / 直接单文件导入兜底
     try:
         from . import auth, protocol_kernel  # type: ignore
@@ -196,7 +196,8 @@ def usable_accounts(kind: str = "chat") -> list[dict]:
             continue
         if not a.get("cookies"):
             continue
-        if kind == "video" and float(a.get("video_cooldown_until") or 0) > now:
+        if scheduler._cooling(a, kind if kind in ("video", "image")
+                              else "all", now):
             continue
         out.append(a)
     return out
@@ -204,12 +205,9 @@ def usable_accounts(kind: str = "chat") -> list[dict]:
 
 def _pick_accounts(kind: str = "chat") -> list[dict]:
     """轮转起点排序的可用号列表（首个为本次主选，其余作故障切换顺序）。"""
-    accts = usable_accounts(kind)
-    if not accts:
-        return []
-    with _rr_lock:
-        start = next(_rr_counter) % len(accts)
-    return accts[start:] + accts[:start]
+    return scheduler.candidates(usable_accounts(kind),
+                                kind if kind in ("video", "image")
+                                else "all")
 
 
 def _no_account_err(kind: str = "chat") -> JSONResponse:
@@ -233,16 +231,35 @@ async def _call_kernel(kind: str, fn_name: str, *args):
     if not candidates:
         return None, None, _no_account_err(kind)
     errors = []
-    for account in candidates[:3]:
+    quota_infos = []
+    pool = _account_pool.get_default_pool()
+    for account in candidates[:5]:
         try:
             result = fn(account, *args)
             if asyncio.iscoroutine(result):
                 result = await result
+            scheduler.mark_success(pool, account)
             return result, account, None
         except TimeoutError as e:
+            scheduler.mark_failure(pool, account)
             errors.append(f"{account.get('id')}: 超时 {e}")
         except Exception as e:  # 内核错误不含凭据（其约定不打印 cookie）
+            cls = scheduler.classify_quota(str(e))
+            if cls:
+                quota_infos.append(
+                    scheduler.mark_cooldown(pool, account, cls))
+            else:
+                scheduler.mark_failure(pool, account)
             errors.append(f"{account.get('id')}: {str(e)[:200]}")
+    if quota_infos and len(quota_infos) == len(errors):
+        soon = min(quota_infos, key=lambda t: t["cooldown_until"])
+        return None, None, _err(
+            429,
+            f"{soon['quota_label']}：已自动切换 {len(quota_infos)} 个账号"
+            f"均额度不足并标记冷却，最早恢复 {soon['label']} "
+            f"{scheduler.fmt_until(soon['cooldown_until'])}"
+            f"（约 {scheduler.fmt_left(soon['cooldown_left_s'])}后）",
+            "rate_limit_error", "quota_exhausted")
     timed_out = all("超时" in e for e in errors)
     return None, None, _err(
         504 if timed_out else 502,

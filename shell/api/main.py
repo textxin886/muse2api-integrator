@@ -23,7 +23,7 @@ from starlette.background import BackgroundTask
 from api import accounts as account_pool, agnes, auth, cleanup, console, proxy_test, self_update
 from api.openai_api import router as openai_router
 from api.mcp_bridge import router as mcp_router, localize_media
-from api import perf, protocol_kernel
+from api import perf, protocol_kernel, scheduler
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
 LEDGER = ROOT / "data" / "ledger.json"
@@ -240,6 +240,10 @@ def _start_gen_job(kind: str, coro_factory) -> dict:
         try:
             job["result"] = await coro_factory()
             job["status"] = "done"
+        except scheduler.QuotaExhausted as e:
+            job["status"] = "failed"
+            job["error"] = e.detail.get("message") or str(e)
+            job["error_detail"] = e.detail
         except HTTPException as e:
             job["status"] = "failed"
             job["error"] = str(e.detail)[:300]
@@ -262,7 +266,8 @@ def _gen_job_view(tid: str) -> dict | None:
            "status": job.get("status"),
            "elapsed_s": (job.get("finished_at") or int(time.time()))
            - job.get("created_at", int(time.time())),
-           "error": job.get("error") or ""}
+           "error": job.get("error") or "",
+           "error_detail": job.get("error_detail")}
     if job.get("status") == "done":
         out["result"] = job.get("result")
     return out
@@ -788,13 +793,11 @@ async def _localize_result(o):
 async def canvas_image(body: CanvasImage):
     if not body.prompt.strip():
         raise HTTPException(400, "提示词为空")
-    account = _pick_account()
-    if not account:
-        raise HTTPException(503, "没有可用账号")
-
     async def run():
-        r = await protocol_kernel.protocol_image(
-            account, body.prompt, refs=body.refs or None)
+        r, _acct = await scheduler.run_with_fallback(
+            pool, "image",
+            lambda account: protocol_kernel.protocol_image(
+                account, body.prompt, refs=body.refs or None))
         return await _localize_result(r)
     return _start_gen_job("canvas_image", run)
 
@@ -814,14 +817,12 @@ async def canvas_video(body: CanvasVideo):
             except agnes.AgnesError as e:
                 raise HTTPException(502, str(e)[:300])
         return _start_gen_job("canvas_video", run_agnes)
-    account = _pick_account()
-    if not account:
-        raise HTTPException(503, "没有可用账号")
-
     async def run():
-        r = await protocol_kernel.protocol_video(
-            account, body.prompt, first_frame=body.first_frame,
-            refs=body.refs or None)
+        r, _acct = await scheduler.run_with_fallback(
+            pool, "video",
+            lambda account: protocol_kernel.protocol_video(
+                account, body.prompt, first_frame=body.first_frame,
+                refs=body.refs or None))
         return await _localize_result(r)
     return _start_gen_job("canvas_video", run)
 
@@ -1069,17 +1070,31 @@ async def home_summary():
     return data
 
 
+_QUOTA_SEM = asyncio.Semaphore(4)  # 100 号批量刷额度限速，不打爆上游
+
+
 @app.post("/api/console/quota/refresh")
-async def console_quota_refresh():
+async def console_quota_refresh(body: dict | None = None):
     accts = await _accounts_enriched()
-    started = []
+    force = bool((body or {}).get("force"))
+    now = int(time.time())
+    started, skipped = [], 0
     for a in accts:
-        if a.get("id"):
-            _start_job("quota", a["id"],
-                       lambda aid=a["id"]: pool.arefresh_quota(aid))
-            started.append(a["id"])
-    return {"ok": True, "started": started,
-            "note": "后台刷新，查 /api/accounts/jobs，完成后重新拉看板"}
+        if not a.get("id"):
+            continue
+        checked = (a.get("quota") or {}).get("checked_at") or 0
+        if not force and now - int(checked) < 600:
+            skipped += 1
+            continue
+
+        async def one(aid=a["id"]):
+            async with _QUOTA_SEM:
+                return await pool.arefresh_quota(aid)
+        _start_job("quota", a["id"], one)
+        started.append(a["id"])
+    return {"ok": True, "started": started, "skipped_fresh": skipped,
+            "note": "后台限速刷新（并发4，10分钟内刷过的跳过），"
+                    "查 /api/accounts/jobs，完成后重新拉看板"}
 
 
 def _clean_attachments(body: dict) -> list[str]:

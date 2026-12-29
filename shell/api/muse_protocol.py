@@ -1121,7 +1121,14 @@ def message_done_has_pending_work(payload: dict) -> bool:
 
 
 def detect_media_quota_exhausted(text: str) -> Optional[str]:
-    """额度/地区限制文案识别，命中返回可读原因。"""
+    """额度/地区限制文案识别，命中返回可读原因（中英文，见 scheduler）。"""
+    try:
+        from api.scheduler import classify_quota
+        cls = classify_quota(text or "")
+        if cls:
+            return cls["label"]
+    except Exception:
+        pass
     low = (text or "").lower()
     if any(k in low for k in ("video_weekly_budget_exhausted",
                               "media_weekly_budget_exhausted",

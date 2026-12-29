@@ -254,9 +254,16 @@ async def chat_via_channel(adapter, account: dict | None,
     cmd = parse_media_command(last)
     if cmd and PROTOCOL_MEDIA is not None:
         kind, prompt = cmd
-        r = await PROTOCOL_MEDIA(account, kind, prompt,
-                                 refs=list(attachments or []) or None,
-                                 scope=scope)
+        # 私聊指定号不换号（串上下文），但额度失败标记冷却+结构化返回；
+        # 群聊成员同样按成员号走。调度在 scheduler。
+        from api import accounts as _ap, scheduler as _sched
+        r, _acct = await _sched.run_with_fallback(
+            _ap.get_default_pool(), kind,
+            lambda acct: PROTOCOL_MEDIA(
+                acct, kind, prompt,
+                refs=list(attachments or []) or None, scope=scope),
+            pinned_id=(account or {}).get("id"),
+            pinned_account=account)
         media = [{"kind": m.get("kind") or kind, "url": m.get("url") or "",
                    "mime_type": m.get("mime_type") or "",
                    "name": m.get("name") or ""}
