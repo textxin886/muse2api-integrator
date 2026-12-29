@@ -16,7 +16,7 @@ button:hover{border-color:#409eff;color:#409eff}
 button.run{background:#409eff;border-color:#409eff;color:#fff}
 button.run:hover{background:#66b1ff;color:#fff}
 #status{color:#909399;font-size:12px;margin-left:auto}
-#view{position:fixed;left:0;right:0;bottom:0;overflow:hidden;cursor:grab;
+#view{position:fixed;left:0;right:0;bottom:0;overflow:hidden;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
   background:radial-gradient(#d8dee9 1.1px,transparent 1.1px);background-size:24px 24px;background-color:#fbfcfe}
 #world{position:absolute;left:0;top:0;width:6000px;height:4000px;transform-origin:0 0}
 #wires{position:absolute;left:0;top:0;width:6000px;height:4000px}
@@ -25,7 +25,7 @@ button.run:hover{background:#66b1ff;color:#fff}
   box-shadow:0 4px 16px rgba(31,45,90,.08)}
 .node.sel{border-color:#409eff;box-shadow:0 0 0 2px #c6e2ff}
 .node.running{border-color:#e6a23c}
-.head{padding:8px 11px;cursor:move;display:flex;justify-content:space-between;align-items:center;
+.node{touch-action:none}.head{padding:8px 11px;cursor:move;user-select:none;-webkit-user-select:none;display:flex;justify-content:space-between;align-items:center;
   border-bottom:1px solid #ebeef5;font-weight:700;border-radius:12px 12px 0 0}
 .head.prompt{background:#ecf5ff}.head.image{background:#f0f9eb}
 .head.video{background:#fdf6ec}.head.preview{background:#f5efff}.head.upload{background:#fef0f0}
@@ -52,7 +52,7 @@ button.run:hover{background:#66b1ff;color:#fff}
     <button onclick="addNode('preview')">+ 预览</button>
     <button class="run" onclick="runAll()">▶ 运行本工作区</button>
     <button onclick="save(true)">保存</button>
-    <span id="status">拖背景平移 · 滚轮缩放 · 点输出口再点输入口连线 · 点连线删除 · 自动保存</span>
+    <span id="status">拖节点移动 · 拖背景平移 · 滚轮缩放 · 点输出口再点输入口连线 · 点连线删除 · 自动保存</span>
   </div>
 </div>
 <div id="view"><div id="world"><svg id="wires"></svg><div id="nodes"></div></div></div>
@@ -174,13 +174,21 @@ function nodeEl(n){
     }
     pending=null;render()};
   if(pending===n.id)d.querySelector(".port.out").classList.add("hot");
-  d.querySelector(".head").addEventListener("mousedown",e=>{
-    if(e.target.classList.contains("del"))return;
-    selected=n.id;const w=ws(),sx=e.clientX,sy=e.clientY,ox=n.x,oy=n.y;
-    const mv=ev=>{n.x=ox+(ev.clientX-sx)/w.zoom;n.y=oy+(ev.clientY-sy)/w.zoom;
+  d.addEventListener("pointerdown",e=>{
+    if(e.target.closest("button,textarea,input,video,.port,a,select"))return;
+    if(e.button!==undefined&&e.button!==0)return;
+    e.preventDefault();e.stopPropagation();
+    selected=n.id;renderSel();
+    const w=ws(),sx=e.clientX,sy=e.clientY,ox=n.x,oy=n.y,pid=e.pointerId;
+    try{d.setPointerCapture(pid)}catch(_){}
+    const mv=ev=>{if(ev.pointerId!==pid)return;
+      n.x=ox+(ev.clientX-sx)/w.zoom;n.y=oy+(ev.clientY-sy)/w.zoom;
       d.style.left=n.x+"px";d.style.top=n.y+"px";wires()};
-    const up=()=>{removeEventListener("mousemove",mv);removeEventListener("mouseup",up);scheduleSave()};
-    addEventListener("mousemove",mv);addEventListener("mouseup",up);renderSel()});
+    const up=ev=>{if(ev.pointerId!==pid)return;
+      d.removeEventListener("pointermove",mv);d.removeEventListener("pointerup",up);
+      d.removeEventListener("pointercancel",up);scheduleSave()};
+    d.addEventListener("pointermove",mv);d.addEventListener("pointerup",up);
+    d.addEventListener("pointercancel",up)});
   return d;
 }
 function renderSel(){document.querySelectorAll(".node").forEach(d=>
@@ -208,15 +216,27 @@ function layout(){
   $("view").style.top=h+"px";
 }
 addEventListener("resize",layout);
-$("view").addEventListener("mousedown",e=>{
-  if(e.target!==$("view")&&e.target!==$("world")&&e.target!==$("nodes")&&e.target!==$("wires"))return;
-  const w=ws();if(!w)return;
-  const sx=e.clientX,sy=e.clientY,ox=w.pan.x,oy=w.pan.y;
-  const mv=ev=>{w.pan.x=ox+ev.clientX-sx;w.pan.y=oy+ev.clientY-sy;applyView()};
-  const up=()=>{removeEventListener("mousemove",mv);removeEventListener("mouseup",up);scheduleSave()};
-  addEventListener("mousemove",mv);addEventListener("mouseup",up)});
+$("view").addEventListener("pointerdown",e=>{
+  if(e.target.closest(".node,button,textarea,input,video,path"))return;
+  if(e.button!==undefined&&e.button!==0)return;
+  const w=ws();if(!w)return;e.preventDefault();
+  const view=$("view"),sx=e.clientX,sy=e.clientY,ox=w.pan.x,oy=w.pan.y,pid=e.pointerId;
+  view.style.cursor="grabbing";
+  try{view.setPointerCapture(pid)}catch(_){}
+  const mv=ev=>{if(ev.pointerId!==pid)return;
+    w.pan.x=ox+ev.clientX-sx;w.pan.y=oy+ev.clientY-sy;applyView()};
+  const up=ev=>{if(ev.pointerId!==pid)return;view.style.cursor="grab";
+    view.removeEventListener("pointermove",mv);view.removeEventListener("pointerup",up);
+    view.removeEventListener("pointercancel",up);scheduleSave()};
+  view.addEventListener("pointermove",mv);view.addEventListener("pointerup",up);
+  view.addEventListener("pointercancel",up)});
 $("view").addEventListener("wheel",e=>{e.preventDefault();const w=ws();if(!w)return;
-  w.zoom=Math.min(2,Math.max(.3,w.zoom*(e.deltaY<0?1.1:.9)));applyView();scheduleSave()},{passive:false});
+  const r=$("view").getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top;
+  const old=w.zoom,nz=Math.min(2,Math.max(.3,old*(e.deltaY<0?1.1:.9)));
+  // 以鼠标位置为中心缩放，鼠标下画布点不动
+  w.pan.x=mx-(mx-w.pan.x)*nz/old;w.pan.y=my-(my-w.pan.y)*nz/old;w.zoom=nz;
+  applyView();scheduleSave()},{passive:false});
+document.addEventListener("dragstart",e=>e.preventDefault());
 
 function findUrl(o){
   if(!o||typeof o!=="object")return "";
