@@ -166,14 +166,10 @@ background:rgba(27,28,32,.9);border:1px solid var(--line);border-radius:999px;pa
 <div id="view"><div id="world"><svg id="wires"></svg><div id="groups"></div><div id="nodes"></div></div></div>
 <div id="status">拖背景平移 · 滚轮缩放 · 点输出口再点输入口连线 · 右键加节点 · G 分组 · T 便签</div>
 <div id="zoomctl"><button onclick="zoomBy(.85)">−</button><span id="zoomPct" class="pill">100%</span>
-<button onclick="zoomBy(1.18)">＋</button><button onclick="fitAll()">Fit</button></div>
+<button onclick="zoomBy(1.18)">＋</button></div>
 <div id="dock">
   <button onclick="helpModal()">新手</button>
   <button onclick="uploadNode()">上传</button>
-  <button onclick="arrange()">自动整理</button>
-  <button onclick="fitAll()">全景</button>
-  <button onclick="toggleWires()">连线</button>
-  <button onclick="toggleBatch()">批量</button>
   <span class="sep"></span>
   <button class="primary" onclick="addNode('gen')">＋ 生成配置</button>
   <button onclick="addNode('prompt')">T 文本</button>
@@ -224,8 +220,18 @@ async function api(path,opt){const r=await fetch(path,{credentials:"same-origin"
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
 const isVideo=u=>/\.(mp4|webm|mov)(\?|$)/i.test(u||"")||/^data:video/.test(u||"");
 function mediaHtml(u,cls="media"){return isVideo(u)
-  ?`<video class="${cls}" src="${esc(u)}" controls playsinline></video>`
-  :`<img class="${cls}" src="${esc(u)}">`}
+  ?`<video class="${cls}" src="${esc(u)}" controls playsinline preload="metadata"
+     onerror="mediaErr(this)"></video>`
+  :`<img class="${cls}" src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer"
+     onerror="mediaErr(this)">`}
+function mediaErr(el){const u=el.getAttribute("src")||"";
+ const d=document.createElement("div");d.className="out";
+ d.innerHTML="媒体加载失败（链接可能已过期）<br><a href=\""+esc(u)+"\" target=\"_blank\">打开原链接</a>";
+ el.replaceWith(d)}
+function thumbHtml(u){return isVideo(u)
+  ?`<video src="${esc(u)}" muted playsinline preload="metadata"
+     style="width:62px;height:46px;object-fit:cover;border-radius:7px;display:block;background:#000"></video>`
+  :`<img src="${esc(u)}" loading="lazy" referrerpolicy="no-referrer" onerror="mediaErr(this)">`}
 function findUrl(o){if(!o||typeof o!=="object")return"";
   for(const k of["url","image_url","video_url","content_url"])if(typeof o[k]==="string"&&o[k])return o[k];
   if(typeof o.b64_json==="string")return"data:image/png;base64,"+o.b64_json;
@@ -242,8 +248,10 @@ const TYPES={
  preview:{label:"预览",tag:"result",w:300}};
 function mkNode(type,x,y,extra={}){return{id:uid("n"),type,x:x??160,y:y??160,
  title:extra.title||TYPES[type].label,text:"",neg:"",media:"",result:"",history:[],
- mode:type==="image"?"image":type==="audio"?"audio":"video",
- ratio:"16:9",res:"720p",dur:15,model:"muse-video",count:1,...extra}}
+ mode:type==="video"?"video":type==="audio"?"audio":"image",
+ ratio:"16:9",res:"720p",dur:15,
+ model:type==="video"?"muse-video":type==="audio"?"muse-spark":"muse-image",
+ count:1,...extra}}
 function newWorkspace(name,copy){
  const id=uid("ws");const c=copy?JSON.parse(JSON.stringify(copy)):null;
  const w={id,name:name||("工作区 "+(doc.workspaces.length+1)),
@@ -256,9 +264,14 @@ function newWorkspace(name,copy){
   w.nodes=[s,r,g,o];w.edges=[{from:s.id,to:g.id},{from:r.id,to:g.id},{from:g.id,to:o.id}]}
  doc.workspaces.push(w);doc.active=id;sel.clear();render();scheduleSave();return w}
 function addNode(type,at){pushUndo();const w=ws();if(!w)return;
- const c=at||viewCenter();const n=mkNode(type,c.x-TYPES[type].w/2,c.y-70);
+ const c=at||viewCenter();let px=c.x-TYPES[type].w/2,py=c.y-70;
+ if(!at){const spot=freeSpot(type,px,py);px=spot.x;py=spot.y}
+ const n=mkNode(type,px,py);
  w.nodes.push(n);sel=new Set([n.id]);render();scheduleSave();return n}
-function delNodes(ids){pushUndo();const w=ws(),s=new Set(ids);
+function delNodes(ids){const w=ws();if(!w||!ids.length)return;
+ const names=ids.map(id=>node(id)?.title||id).join("、");
+ if(!confirm("删除节点「"+names+"」？连线一并删除，可 Ctrl+Z 撤销。"))return;
+ pushUndo();const s=new Set(ids);
  w.nodes=w.nodes.filter(n=>!s.has(n.id));
  w.edges=w.edges.filter(e=>!s.has(e.from)&&!s.has(e.to));sel.clear();render();scheduleSave()}
 function upstream(n){const w=ws();return w.edges.filter(e=>e.to===n.id)
@@ -299,7 +312,7 @@ function refsOf(n){return upstream(n).filter(u=>u.media)}
 function genBody(n){const refs=refsOf(n);
  const modes=[["image","生图"],["text","文本"],["video","视频"],["audio","音频"]];
  return `<div class="meta">参考素材 ${refs.length} 项 · 连线可增删</div>
- <div class="refs">${refs.map((u,i)=>`<figure><img src="${esc(u.media)}">
+ <div class="refs">${refs.map((u,i)=>`<figure>${thumbHtml(u.media)}
    <figcaption>@图片${i+1} ${esc(u.title||"")}</figcaption></figure>`).join("")}
   <button class="add" data-act="uploadRef" title="上传素材并连入">＋</button></div>
  <div class="row" style="margin:0"><select data-f="model">
@@ -337,7 +350,7 @@ function nodeBody(n){const ups=upstream(n),upMedia=ups.map(u=>u.media).filter(Bo
    ${n.result?`<div class="out">${esc(n.result)}</div>`:""}`;
  if(n.type==="image"||n.type==="video")return `
    <div class="meta">匹配素材</div>
-   <div class="refs">${refsOf(n).map((u,i)=>`<figure><img src="${esc(u.media)}">
+   <div class="refs">${refsOf(n).map((u,i)=>`<figure>${thumbHtml(u.media)}
      <figcaption>参考${i+1}</figcaption></figure>`).join("")||'<span class="meta">连参考图进来</span>'}</div>
    <textarea data-f="text" style="height:74px" placeholder="提示词">${esc(n.text)}</textarea>
    ${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"}])}
@@ -509,22 +522,39 @@ document.addEventListener("keydown",e=>{
  else if(e.key.toLowerCase()==="h"){fitAll()}});
 document.addEventListener("keyup",e=>{if(e.code==="Space")spaceDown=false});
 function zoomBy(f){const w=ws();w.zoom=Math.min(2.2,Math.max(.12,w.zoom*f));applyView();scheduleSave()}
+function nodeH(n){const el=document.querySelector(`.node[data-id="${n.id}"]`);
+ return el?el.offsetHeight:340}
 function fitAll(){const w=ws();if(!w||!w.nodes.length)return;
  const r=$("view").getBoundingClientRect();
+ const topH=($("top")?.offsetHeight||52)+16;
+ const dockH=($("dock")?.offsetHeight||56)+28;
+ const agentW=$("agent").classList.contains("open")?372:0;
+ const availW=Math.max(200,r.width-agentW-32),availH=Math.max(200,r.height-topH-dockH);
  const xs=w.nodes.map(n=>n.x),ys=w.nodes.map(n=>n.y);
- const xe=w.nodes.map(n=>n.x+TYPES[n.type].w),ye=w.nodes.map(n=>n.y+340);
+ const xe=w.nodes.map(n=>n.x+TYPES[n.type].w),ye=w.nodes.map(n=>n.y+nodeH(n));
  const minx=Math.min(...xs),miny=Math.min(...ys);
  const bw=Math.max(...xe)-minx,bh=Math.max(...ye)-miny;
- w.zoom=Math.min(1.4,Math.max(.12,Math.min(r.width/(bw+120),r.height/(bh+180))));
- w.pan.x=(r.width-bw*w.zoom)/2-minx*w.zoom;
- w.pan.y=(r.height-bh*w.zoom)/2-miny*w.zoom+30;applyView();scheduleSave()}
+ w.zoom=Math.min(1.2,Math.max(.1,Math.min(availW/bw,availH/bh)));
+ w.pan.x=16+(availW-bw*w.zoom)/2-minx*w.zoom;
+ w.pan.y=topH+(availH-bh*w.zoom)/2-miny*w.zoom;applyView();scheduleSave()}
 function arrange(){pushUndo();const w=ws();if(!w)return;
- const rows={scene:90,ref:330,upload:330,prompt:90,neg:330,merge:330,note:90,
-  gen:620,image:620,video:620,audio:620,result:1080,preview:1080};
- const col={};const sorted=[...w.nodes].sort((a,b)=>(rows[a.type]-rows[b.type])||a.x-b.x);
- for(const n of sorted){const y=rows[n.type]??620;col[y]=(col[y]||0);
-  n.x=60+col[y]*(TYPES[n.type].w+70);n.y=y;col[y]++}
- render();fitAll();scheduleSave();status("已按 场景/参考 → 生成配置 → 结果 自动整理")}
+ const heights={};for(const n of w.nodes)heights[n.id]=nodeH(n);
+ const depth={};for(const n of w.nodes)depth[n.id]=0;
+ for(let i=0;i<=w.nodes.length;i++){let ch=false;
+  for(const e of w.edges)if(depth[e.from]!==undefined&&depth[e.to]!==undefined){
+   const d=depth[e.from]+1;
+   if(d>depth[e.to]&&d<=w.nodes.length){depth[e.to]=d;ch=true}}
+  if(!ch)break}
+ const cols={};
+ for(const n of [...w.nodes].sort((a,b)=>depth[a.id]-depth[b.id]||a.y-b.y||a.x-b.x))
+  (cols[depth[n.id]]=cols[depth[n.id]]||[]).push(n);
+ let x=60;
+ for(const d of Object.keys(cols).sort((a,b)=>a-b)){
+  const colW=Math.max(...cols[d].map(n=>TYPES[n.type].w));let y=90;
+  for(const n of cols[d]){n.x=x;n.y=y;y+=heights[n.id]+70}
+  x+=colW+130}
+ render();fitAll();scheduleSave();
+ status("已自动整理：上游在左、下游在右，节点不重叠")}
 function toggleWires(){hideWires=!hideWires;
  $("wireBtn").textContent=hideWires?"显示连线":"隐藏连线";wires()}
 function toggleBatch(){batchMode=!batchMode;
@@ -619,7 +649,14 @@ async function runNode(n){
   n.result=n.media?"素材就绪":"就绪";render();return}
  if(n.type==="merge"){n.result=mergedText(n);render();return}
  if(n.type==="preview"||n.type==="result"){render();return}
- const prompt=promptOf(n);if(!prompt.trim())throw new Error("没有提示词");
+ const prompt=promptOf(n);
+ const base=(n.text||"").trim()||upstream(n)
+   .filter(u=>["prompt","note","merge"].includes(u.type))
+   .map(u=>u.type==="merge"?mergedText(u):u.text).join("").trim();
+ if(!base){n.result="提示词为空：先填写分镜提示词再开始生成";render();
+  status("提示词为空，已阻止生成："+n.title);
+  document.querySelector(`.node[data-id="${n.id}"] textarea`)?.focus();
+  throw new Error("提示词为空")}
  const refs=refsOf(n).map(u=>u.media);
  n.running=true;n.result="生成中（号池轮转调度）…";render();
  try{
@@ -646,12 +683,20 @@ async function runNode(n){
    n.result=(mode==="video"?"视频":"图片")+"已生成";
    const outs=downstream(n).filter(o=>o.type==="result"||o.type==="preview");
    if(outs.length)for(const o of outs){o.media=url;o.result=n.result}
-   else if(n.type==="gen"){const o=mkNode("result",n.x+520,n.y+40);
+   else if(n.type==="gen"){const spot=freeSpot("result",n.x+TYPES[n.type].w+130,n.y);
+     const o=mkNode("result",spot.x,spot.y);
      o.media=url;o.result=n.result;ws().nodes.push(o);
      ws().edges.push({from:n.id,to:o.id})}
   }else if(mode==="image"||mode==="video")n.result="未拿到结果，请重试";
   status("完成："+n.title);refreshPool();
  }finally{n.running=false;render();scheduleSave()}}
+function freeSpot(type,x0,y0){const w=ws(),nw=TYPES[type].w,nh=340;
+ const rects=w.nodes.map(n=>({x:n.x,y:n.y,w:TYPES[n.type].w,h:nodeH(n)}));
+ let x=x0,y=y0;
+ for(let i=0;i<400;i++){
+  if(!rects.some(r=>!(x+nw<=r.x||r.x+r.w<=x||y+nh<=r.y||r.y+r.h<=y)))return{x,y};
+  y+=60;if(y>y0+2400){x+=nw+90;y=y0}}
+ return{x,y}}
 async function runSelected(){for(const id of[...sel]){const n=node(id);
   if(n)try{await runNode(n)}catch(e){n.result="出错："+e.message;render()}}}
 async function runAll(){const w=ws();if(!w)return;
@@ -880,7 +925,7 @@ function normalize(){for(const w of doc.workspaces){
   w.groups=w.groups||[];w.clips=w.clips||[];
   w.nodes=(w.nodes||[]).map(n=>({text:"",neg:"",media:"",result:"",history:[],
    title:TYPES[n.type]?.label||n.type,ratio:"16:9",res:"720p",dur:15,
-   model:"muse-video",mode:n.type==="image"?"image":"video",count:1,...n,
+   model:"muse-image",mode:n.type==="video"?"video":"image",count:1,...n,
    type:TYPES[n.type]?n.type:"note"}));
   migrateLegacy(w)}
  if(!ws()&&doc.workspaces.length)doc.active=doc.workspaces[0].id}
@@ -914,6 +959,7 @@ function migrateLegacy(w){
 async function load(){refreshPool();
  try{const d=await api("/api/canvas/workflow");
   if(d.workspaces?.length){doc=d;normalize();render();
+   requestAnimationFrame(()=>fitAll());
    status("已加载 "+doc.workspaces.length+" 个工作区");return}
  }catch(e){status("加载失败："+e.message)}
  newWorkspace("工作区 1")}

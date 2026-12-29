@@ -126,3 +126,65 @@ class CanvasPageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanvasFixTest(unittest.TestCase):
+    """真实使用问题回归：config 嵌套、默认生图、排布避让、空提示词。"""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig = mcp_bridge.CANVAS
+        mcp_bridge.CANVAS = Path(self.tmp.name) / "canvas.json"
+        app = FastAPI()
+        app.include_router(mcp_bridge.router)
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        mcp_bridge.CANVAS = self.orig
+        self.tmp.cleanup()
+
+    def call(self, name, args=None, ok=True):
+        import json as _j
+        r = rpc(self.client, "tools/call",
+                {"name": name, "arguments": args or {}}).json()
+        if ok:
+            self.assertFalse(r["result"].get("isError"), r)
+            return _j.loads(r["result"]["content"][0]["text"])
+        return r
+
+    def test_config_nested_and_default_image(self):
+        n = self.call("canvas_node_create", {
+            "type": "gen", "title": "1 提示词生图",
+            "config": {"mode": "image", "prompt": "清晨早点铺",
+                       "ratio": "16:9"}})["node"]
+        self.assertEqual(n["mode"], "image")
+        self.assertEqual(n["model"], "muse-image")
+        self.assertEqual(n["text"], "清晨早点铺")
+        v = self.call("canvas_node_create",
+                      {"type": "gen", "title": "3 图片生成视频",
+                       "config": {"mode": "video", "prompt": "缓推",
+                                  "duration": 5}})["node"]
+        self.assertEqual((v["mode"], v["dur"]), ("video", 5))
+        d = self.call("canvas_node_create",
+                      {"type": "gen", "title": "新卡"})["node"]
+        self.assertEqual(d["mode"], "image")
+
+    def test_arrange_no_overlap_chain(self):
+        ids = [self.call("canvas_node_create",
+                         {"type": "gen", "title": f"卡{i}",
+                          "x": 0, "y": 0})["node"]["id"] for i in range(3)]
+        self.call("canvas_connect", {"from_id": ids[0], "to_id": ids[1]})
+        self.call("canvas_connect", {"from_id": ids[1], "to_id": ids[2]})
+        self.call("canvas_arrange")
+        nodes = {n["id"]: n for n in self.call("canvas_get")["nodes"]}
+        xs = [nodes[i]["x"] for i in ids]
+        self.assertEqual(xs, sorted(xs))
+        self.assertEqual(len(set(xs)), 3)
+
+    def test_empty_prompt_blocked(self):
+        n = self.call("canvas_node_create",
+                      {"type": "gen", "title": "空卡"})["node"]
+        r = self.call("canvas_generate", {"node_id": n["id"]}, ok=False)
+        self.assertTrue(r["result"].get("isError"))
+        self.assertIn("提示词为空", r["result"]["content"][0]["text"])

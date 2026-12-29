@@ -22,7 +22,7 @@ from starlette.background import BackgroundTask
 
 from api import accounts as account_pool, auth, cleanup, console, proxy_test, self_update
 from api.openai_api import router as openai_router
-from api.mcp_bridge import router as mcp_router
+from api.mcp_bridge import router as mcp_router, localize_media
 from api import perf, protocol_kernel
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
@@ -421,6 +421,15 @@ async def media():
     return {"media": items}
 
 
+@app.get("/media/{name}")
+async def media_file(name: str):
+    """本地转存媒体直出（画布视频/图片播放），防目录穿越，支持 Range 拖进度。"""
+    f = ROOT / "data" / "media" / Path(name).name
+    if not f.is_file():
+        raise HTTPException(404, "媒体不存在")
+    return FileResponse(f)
+
+
 @app.post("/api/media/delete")
 async def media_delete(body: dict):
     d = ROOT / "data" / "media"
@@ -610,12 +619,28 @@ class CanvasVideo(BaseModel):
     refs: list[str] = []  # 多首帧/参考图：第一张作首帧，其余作参考
 
 
+async def _localize_result(o):
+    """生成结果里的远程媒体 URL 转存本地，前端直接可播不黑屏。"""
+    if isinstance(o, dict):
+        out = {}
+        for k, v in o.items():
+            if k in ("url", "image_url", "video_url", "content_url") and isinstance(v, str):
+                out[k] = await localize_media(v)
+            else:
+                out[k] = await _localize_result(v)
+        return out
+    if isinstance(o, list):
+        return [await _localize_result(v) for v in o]
+    return o
+
+
 @app.post("/api/canvas/image")
 async def canvas_image(body: CanvasImage):
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
-    return await _wrap(protocol_kernel.protocol_image(account, body.prompt, refs=body.refs or None))
+    r = await _wrap(protocol_kernel.protocol_image(account, body.prompt, refs=body.refs or None))
+    return await _localize_result(r)
 
 
 @app.post("/api/canvas/video")
@@ -623,7 +648,8 @@ async def canvas_video(body: CanvasVideo):
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
-    return await _wrap(protocol_kernel.protocol_video(account, body.prompt, first_frame=body.first_frame, refs=body.refs or None))
+    r = await _wrap(protocol_kernel.protocol_video(account, body.prompt, first_frame=body.first_frame, refs=body.refs or None))
+    return await _localize_result(r)
 
 
 @app.get("/api/canvas/task/{task_id}")

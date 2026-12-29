@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import os
@@ -39,6 +41,131 @@ ROW_Y = {"scene": 90, "ref": 330, "upload": 330, "prompt": 90, "neg": 330,
          "merge": 330, "note": 90, "gen": 620, "image": 620, "video": 620,
          "audio": 620, "result": 1080, "preview": 1080}
 NODE_W = {"gen": 430, "video": 300, "preview": 300}
+NODE_H = {"gen": 660, "scene": 300, "ref": 300, "upload": 300,
+          "result": 340, "preview": 340, "image": 420, "video": 420,
+          "prompt": 180, "neg": 180, "merge": 180, "note": 200, "audio": 240}
+MEDIA_DIR = ROOT / "data" / "media"
+MODES = ("image", "video", "text", "audio")
+
+
+def _cfg(args):
+    """兼容扁平参数与 config:{mode,prompt,...} 嵌套（MCP 客户端两种都传）。"""
+    c = dict(args.get("config") or {}) if isinstance(args.get("config"), dict) else {}
+    for k, v in args.items():
+        if k != "config" and v is not None:
+            c[k] = v
+    if c.get("prompt") is not None and not c.get("text"):
+        c["text"] = c["prompt"]
+    if c.get("duration") is not None and c.get("dur") is None:
+        c["dur"] = c["duration"]
+    return c
+
+
+def _infer_mode(t, title, given):
+    if given in MODES:
+        return given
+    if t in MODES:
+        return t
+    title = title or ""
+    if "视频" in title:
+        return "video"
+    return "image"  # 生成卡默认生图，不再默认 muse-video
+
+
+def _model_for(mode, given=None):
+    return given or {"video": "muse-video", "image": "muse-image"}.get(mode, "muse-spark")
+
+
+def _rects_overlap(a, b):
+    return not (a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0]
+                or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1])
+
+
+def _free_spot(w, t, x0=60, y0=90):
+    """找不与现有节点重叠的位置：从 (x0,y0) 向下扫，满列右移。"""
+    nw, nh = NODE_W.get(t, 280), NODE_H.get(t, 300)
+    rects = [(n.get("x") or 0, n.get("y") or 0, NODE_W.get(n.get("type"), 280),
+              NODE_H.get(n.get("type"), 300)) for n in w.get("nodes", [])]
+    x, y = x0, y0
+    for _ in range(400):
+        if not any(_rects_overlap((x, y, nw, nh), r) for r in rects):
+            return x, y
+        y += 60
+        if y > y0 + 2400:
+            x += nw + 90; y = y0
+    return x, y
+
+
+def _arrange(w):
+    """按连线深度分列（上游左、下游右），列内按估算高度堆叠避让，
+    连线不回绕、节点不重叠。无连线节点按类型排首列。"""
+    nodes = w.get("nodes", [])
+    by_id = {n["id"]: n for n in nodes}
+    depth = {n["id"]: 0 for n in nodes}
+    for _ in range(len(nodes) + 1):
+        changed = False
+        for e in w.get("edges", []):
+            if e.get("from") in depth and e.get("to") in depth:
+                d = depth[e["from"]] + 1
+                if d > depth[e["to"]] and d <= len(nodes):
+                    depth[e["to"]] = d; changed = True
+        if not changed:
+            break
+    cols = {}
+    for n in sorted(nodes, key=lambda n: (depth[n["id"]],
+                                          ROW_Y.get(n.get("type"), 620),
+                                          n.get("y") or 0, n.get("x") or 0)):
+        cols.setdefault(depth[n["id"]], []).append(n)
+    x = 60
+    for d in sorted(cols):
+        col_w = max(NODE_W.get(n.get("type"), 280) for n in cols[d])
+        y = 90
+        for n in cols[d]:
+            n["x"], n["y"] = x, y
+            y += NODE_H.get(n.get("type"), 300) + 70
+        x += col_w + 130
+    return len(nodes)
+
+
+async def localize_media(url: str) -> str:
+    """远程媒体转存本地 data/media，返回 /media/...；失败原样返回。
+    上游媒体 URL 带签名会过期、跨域黑屏，转存后本地直出可播。"""
+    if not url or url.startswith("/media/"):
+        return url
+    try:
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        if url.startswith("data:"):
+            head, b64 = url.split(",", 1)
+            mime = head[5:].split(";")[0]
+            ext = {"image/png": ".png", "image/jpeg": ".jpg",
+                   "video/mp4": ".mp4", "video/webm": ".webm"}.get(mime, ".bin")
+            data = base64.b64decode(b64)
+        elif url.startswith("https://"):
+            from urllib.parse import urlparse
+            host = urlparse(url).hostname or ""
+            if not host.endswith((".metaaivm.com", ".meta.ai", ".muse.ai")):
+                return url
+            import httpx
+            async with httpx.AsyncClient(follow_redirects=True, timeout=180) as c:
+                r = await c.get(url)
+                r.raise_for_status()
+                data = r.content
+            ct = r.headers.get("content-type", "")
+            ext = (".mp4" if "mp4" in ct or ".mp4" in url else
+                   ".webm" if "webm" in ct else
+                   ".png" if "png" in ct else ".jpg" if "jpeg" in ct else ".bin")
+        else:
+            return url
+        if not data or len(data) > 300 * 1024 * 1024:
+            return url
+        name = hashlib.sha256(data).hexdigest()[:24] + ext
+        f = MEDIA_DIR / name
+        if not f.is_file():
+            f.write_bytes(data)
+        return "/media/" + name
+    except Exception:
+        return url
+
 
 
 def _tool(name, desc, props=None, required=None):
@@ -70,7 +197,11 @@ TOOLS = [
            "text": {"type": "string"}, "x": {"type": "number"},
            "y": {"type": "number"}, "workspace_id": {"type": "string"},
            "mode": {"type": "string"}, "ratio": {"type": "string"},
-           "res": {"type": "string"}, "dur": {"type": "number"}},
+           "res": {"type": "string"}, "dur": {"type": "number"},
+           "prompt": {"type": "string"}, "neg": {"type": "string"},
+           "model": {"type": "string"},
+           "config": {"type": "object",
+                      "description": "嵌套配置 {mode,prompt,ratio,res,dur,model}，与扁平参数等价"}},
           ["type"]),
     _tool("canvas_node_update", "改节点标题/提示词/生成配置（mode/ratio/res/dur/model）/位置",
           {"node_id": {"type": "string"}, "title": {"type": "string"},
@@ -78,7 +209,8 @@ TOOLS = [
            "mode": {"type": "string"}, "ratio": {"type": "string"},
            "res": {"type": "string"}, "dur": {"type": "number"},
            "model": {"type": "string"}, "x": {"type": "number"},
-           "y": {"type": "number"}, "workspace_id": {"type": "string"}},
+           "y": {"type": "number"}, "workspace_id": {"type": "string"},
+           "prompt": {"type": "string"}, "config": {"type": "object"}},
           ["node_id"]),
     _tool("canvas_node_delete", "删除节点及其连线",
           {"node_id": {"type": "string"},
@@ -212,9 +344,7 @@ def _find_url(o) -> str:
 
 
 async def _canvas_generate(doc, w, n, account_id):
-    acct = _pick(account_id)
-    if not acct:
-        raise ValueError("没有可用账号")
+    acct = None  # 提示词校验后再选账号，空卡不占号池
     ups = [x for x in w.get("nodes", [])
            if any(e.get("from") == x.get("id") and e.get("to") == n.get("id")
                   for e in w.get("edges", []))]
@@ -222,6 +352,11 @@ async def _canvas_generate(doc, w, n, account_id):
     up_text = "\n".join(u.get("text") or "" for u in ups
                         if u.get("type") in ("prompt", "note")).strip()
     prompt = (n.get("text") or "").strip() or up_text
+    if not prompt:
+        raise ValueError("提示词为空：先在生成卡填写分镜提示词再开始生成")
+    acct = _pick(account_id)
+    if not acct:
+        raise ValueError("没有可用账号")
     spec = "，".join(x for x in [
         f"画面比例 {n['ratio']}" if n.get("ratio") else "",
         f"清晰度 {n['res']}" if n.get("res") else "",
@@ -230,8 +365,6 @@ async def _canvas_generate(doc, w, n, account_id):
         prompt += f"\n（{spec}）"
     if n.get("neg"):
         prompt += f"\n避免：{n['neg']}"
-    if not prompt.strip():
-        raise ValueError("节点没有提示词")
     mode = n.get("mode") if n.get("type") == "gen" else n.get("type")
     if mode == "image":
         r = await protocol_kernel.protocol_image(acct, prompt, refs=refs or None)
@@ -247,7 +380,7 @@ async def _canvas_generate(doc, w, n, account_id):
         return {"node_id": n["id"], "mode": mode, "result": reply[:2000]}
     else:
         raise ValueError(f"节点类型 {n.get('type')} 不能触发生成")
-    url = _find_url(r)
+    url = await localize_media(_find_url(r))
     if not url:
         raise ValueError("未拿到生成结果，请重试")
     n["media"] = url if len(url) < 400000 else ""
@@ -261,8 +394,10 @@ async def _canvas_generate(doc, w, n, account_id):
         for o in outs:
             o["media"], o["result"] = n["media"], n["result"]
     elif n.get("type") == "gen":
+        ox, oy = _free_spot(w, "result", (n.get("x") or 0) + NODE_W.get(n.get("type"), 280) + 130,
+                            n.get("y") or 90)
         o = {"id": _uid("n"), "type": "result", "title": "生成结果",
-             "x": (n.get("x") or 0) + 520, "y": (n.get("y") or 0) + 40,
+             "x": ox, "y": oy,
              "text": "", "media": n["media"], "result": n["result"],
              "history": []}
         w["nodes"].append(o)
@@ -322,25 +457,33 @@ async def _call_tool(name: str, args: dict):
         t = args.get("type")
         if t not in NODE_TYPES:
             raise ValueError(f"未知节点类型 {t}，可选 {NODE_TYPES}")
+        c = _cfg(args)
+        mode = _infer_mode(t, c.get("title"), c.get("mode"))
+        fx, fy = _free_spot(w, t)
         n = {"id": _uid("n"), "type": t,
-             "title": args.get("title") or t,
-             "x": args.get("x", 160), "y": args.get("y", ROW_Y.get(t, 300)),
-             "text": args.get("text") or "", "neg": "", "media": "",
+             "title": c.get("title") or t,
+             "x": c.get("x", fx), "y": c.get("y", fy),
+             "text": c.get("text") or "", "neg": c.get("neg") or "",
+             "media": c.get("media") or "",
              "result": "", "history": [],
-             "mode": args.get("mode") or ("image" if t == "image" else "video"),
-             "ratio": args.get("ratio") or "16:9",
-             "res": args.get("res") or "720p",
-             "dur": args.get("dur") or 15,
-             "model": "muse-video", "count": 1}
+             "mode": mode,
+             "ratio": c.get("ratio") or "16:9",
+             "res": c.get("res") or "720p",
+             "dur": c.get("dur") or 15,
+             "model": _model_for(mode, c.get("model")),
+             "count": c.get("count") or 1}
         w.setdefault("nodes", []).append(n)
         _save_canvas(doc)
-        return {"node": {k: n[k] for k in ("id", "type", "title", "x", "y")}}
+        return {"node": {k: n[k] for k in ("id", "type", "title", "x", "y", "mode", "model", "text", "ratio", "res", "dur")}}
     if name == "canvas_node_update":
         n = _node(w, args["node_id"])
+        c = _cfg(args)
         for f in ("title", "text", "neg", "mode", "ratio", "res", "dur",
                   "model", "x", "y"):
-            if args.get(f) is not None:
-                n[f] = args[f]
+            if c.get(f) is not None:
+                n[f] = c[f]
+        if c.get("mode") in MODES and not c.get("model"):
+            n["model"] = _model_for(c["mode"])
         _save_canvas(doc)
         return {"ok": True, "node_id": n["id"]}
     if name == "canvas_node_delete":
@@ -372,24 +515,19 @@ async def _call_tool(name: str, args: dict):
                 continue
             if not ids and n.get("type") != "gen":
                 continue
+            cfg = _cfg(args)
             for f in ("ratio", "res", "dur", "mode"):
-                if args.get(f) is not None:
-                    n[f] = args[f]
+                if cfg.get(f) is not None:
+                    n[f] = cfg[f]
+            if cfg.get("mode") in MODES:
+                n["model"] = _model_for(cfg["mode"])
             c += 1
         _save_canvas(doc)
         return {"ok": True, "updated": c}
     if name == "canvas_arrange":
-        col: dict[int, int] = {}
-        for n in sorted(w.get("nodes", []),
-                        key=lambda x: (ROW_Y.get(x.get("type"), 620),
-                                       x.get("x") or 0)):
-            y = ROW_Y.get(n.get("type"), 620)
-            i = col.get(y, 0)
-            n["x"] = 60 + i * (NODE_W.get(n.get("type"), 280) + 70)
-            n["y"] = y
-            col[y] = i + 1
+        count = _arrange(w)
         _save_canvas(doc)
-        return {"ok": True, "nodes": len(w.get("nodes", []))}
+        return {"ok": True, "nodes": count}
     if name == "canvas_generate":
         return await _canvas_generate(doc, w, _node(w, args["node_id"]),
                                       args.get("account_id"))
