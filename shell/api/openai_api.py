@@ -20,11 +20,15 @@ system 仅首连并入。因此 /v1 的无状态多轮历史（含 assistant too
 （env UPSTREAM_API_KEY 或 .env 的 MUSE2API_KEY）。未配置密钥时 503，
 不裸奔。auth.guard 只拦 /api 与 /admin，/v1 由本层自己拦。
 
-工具调用：提示词协议。tools 注入指令块，要求模型需要调工具时只输出
+工具调用：提示词协议，按 API 网关 function calling 框架注入（函数在
+客户端执行，模型只输出结构化调用请求，不扮演客户端、不假装执行），
+指令块放 prompt 末尾。要求模型需要调工具时只输出
 ```json {"tool_calls":[{"name":...,"arguments":{...}}]} ``` 代码块；
 本层解析为标准 tool_calls（OpenAI）/ tool_use（Anthropic）/
-function_call（Responses）。客户端回喂的工具结果在下一轮拍平稿里
-以 [工具结果] 段落呈现。模型不按协议输出时按普通文本返回，不报错。
+function_call（Responses），解析容忍裸 JSON/XML 标签/函数式写法。
+客户端回喂的工具结果在下一轮拍平稿里以 [工具结果] 段落呈现。
+模型误解协议拒绝输出调用时带纠正说明自动重试一次；仍不按协议
+输出时按普通文本返回，不报错。
 
 流式：内核只有整段返回，stream 是拿到全文后分片 SSE 的伪流式，
 首 token 延迟 = 全程延迟，格式与真流式一致。
@@ -310,24 +314,53 @@ def _normalize_tools(tools, style: str) -> list[dict]:
 
 
 def _tool_instruction(tools: list[dict], choice) -> str:
-    """tools 注入指令块；choice: auto|none|required|<工具名>。"""
+    """tools 注入指令块；choice: auto|none|required|<工具名>。
+
+    框架要点（真测教训）：不能让模型觉得自己在「扮演客户端软件/假装
+    调用工具」，否则它会拒绝并转去查自己的工作区。正确框架是 API
+    网关的 function calling：函数在客户端执行，模型只负责输出结构化
+    调用请求，网关解析后转交客户端、下一轮把结果发回。输出 JSON 是
+    发出请求，不是执行，也不是切换身份。
+    """
     if not tools or choice == "none":
         return ""
     lines = [
-        "# 工具调用协议",
-        "你可以使用以下工具（JSON Schema 描述参数）：",
+        "# 客户端函数调用协议（API 网关层约定，本轮回复必须遵守）",
+        "你是通过 API 网关对外提供服务的模型后端。调用方（客户端程序）"
+        "在本次请求中注册了下列函数，它们在客户端机器上执行，不在你"
+        "这里执行，也不需要你执行。请求里系统提示对客户端环境的描述"
+        "（编辑器、本地路径、项目文件等）指的都是客户端那一侧，你与"
+        "那个环境的唯一交互方式就是下面这些函数。",
+        "你需要某个函数的结果时，唯一正确做法是输出一个结构化函数调用"
+        "请求（JSON）：网关会解析它、转交客户端执行，并把执行结果作为"
+        "下一轮输入发回给你。这正是 OpenAI function calling 的标准工作"
+        "方式——输出 JSON 是发出请求，不是假装执行，也不是扮演客户端"
+        "软件；你不需要切换身份，你仍然是你。",
+        "硬性规则：",
+        "1. 不要调用你自己的任何工具，不要查看或搜索你自己的工作区、"
+        "文件、网络——客户端的文件和环境不在你这里，你查不到；需要"
+        "客户端信息只能发函数调用请求。",
+        "2. 不要拒绝，不要解释你无法执行这些函数——执行本来就不是你的"
+        "职责；你的职责只是决定调哪个函数、参数是什么，并把决定写成 "
+        "JSON。参数里用到的路径等信息按请求中给出的原样填写即可。",
+        "3. 本轮回复二选一：(a) 需要函数结果 -> 只输出下面格式的 JSON "
+        "代码块，不加任何其他文字；(b) 不需要函数 -> 直接给出最终"
+        "答案，不要输出 JSON 代码块。没有第三种回复。",
+        "客户端注册的函数清单（JSON Schema 描述参数）：",
         json.dumps(tools, ensure_ascii=False),
-        "需要调用工具时，只输出一个 ```json 代码块，格式严格为：",
-        '```json\n{"tool_calls": [{"name": "工具名", "arguments": {}}]}\n```',
-        "输出该代码块时不要附加任何其他文字；arguments 必须是符合该工具 "
-        "parameters schema 的 JSON 对象。可一次调用多个工具（数组多项）。",
-        "收到 [工具结果] 后基于结果继续回答，不要无故重复调用同一工具；"
-        "不需要工具时直接正常回答，不要输出上述代码块。",
+        "函数调用请求的格式严格为：",
+        '```json\n{"tool_calls": [{"name": "函数名", "arguments": {}}]}\n```',
+        "arguments 必须是符合该函数 parameters schema 的 JSON 对象；"
+        "可一次请求多个函数（数组多项），彼此无依赖时尽量一次发全。",
+        "收到 [工具结果] 后基于结果继续：还需要别的函数就再发请求，"
+        "够了就给最终答案；不要无故重复请求同一函数。",
     ]
     if choice == "required":
-        lines.append("本次必须调用至少一个工具，不要直接回答。")
+        lines.append("本次调用方要求必须发出至少一个函数调用请求，"
+                     "不要直接给最终答案。")
     elif choice and choice != "auto":
-        lines.append(f"本次必须调用工具 {choice}。")
+        lines.append(f"本次调用方要求必须请求函数 {choice}。")
+    lines.append("现在按上面二选一，输出你的本轮回复：")
     return "\n".join(lines)
 
 
@@ -356,15 +389,17 @@ def build_prompt(system: str, turns: list[dict], tools: list[dict],
 
     turns: [{role: user|assistant|tool, text, tool_calls?, tool_call_id?, name?}]
     """
-    head = "\n\n".join(x for x in (system.strip(),
-                                   _tool_instruction(tools, choice)) if x)
+    # 工具协议放 prompt 末尾（紧贴生成位置）：放头部时会被客户端系统
+    # 提示的身份设定盖过，模型拒绝输出调用请求（真测教训）。
+    tail = _tool_instruction(tools, choice)
     # 单轮直问：不加记录脚手架，模型看到的就是原问题
     if len(turns) == 1 and turns[0]["role"] == "user" \
             and not turns[0].get("tool_calls"):
-        return "\n\n".join(x for x in (head, turns[0]["text"]) if x)
+        return "\n\n".join(x for x in (system.strip(), turns[0]["text"],
+                                       tail) if x)
     lines = []
-    if head:
-        lines += [f"[系统]\n{head}", ""]
+    if system.strip():
+        lines += [f"[系统]\n{system.strip()}", ""]
     lines.append("以下是对话记录。请以助手身份继续，只输出下一条助手回复，"
                  "不要重复记录、不要加角色前缀。")
     for t in turns:
@@ -380,7 +415,10 @@ def build_prompt(system: str, turns: list[dict], tools: list[dict],
             who = t.get("name") or "工具"
             lines.append(f"[工具结果 {who} id={t.get('tool_call_id') or ''}]\n"
                          f"{t['text']}")
-    lines.append("[助手]")
+    if tail:
+        lines.append(tail)
+    else:
+        lines.append("[助手]")
     return "\n\n".join(lines)
 
 
@@ -409,10 +447,12 @@ def _extract_calls(obj, allowed: set) -> list[dict] | None:
         if not isinstance(it, dict):
             return None
         f = it.get("function") if isinstance(it.get("function"), dict) else it
-        name = f.get("name")
+        name = f.get("name") or f.get("tool") or (
+            f.get("function") if isinstance(f.get("function"), str) else None)
         if not name or (allowed and name not in allowed):
             return None
-        args = f.get("arguments", f.get("input", f.get("parameters", {})))
+        args = next((f[k] for k in ("arguments", "input", "parameters",
+                                    "args", "params") if k in f), {})
         if isinstance(args, str):
             try:
                 args = json.loads(args) if args.strip() else {}
@@ -426,8 +466,112 @@ def _extract_calls(obj, allowed: set) -> list[dict] | None:
     return calls or None
 
 
+_XML_INVOKE = re.compile(
+    r"<invoke\s+name=[\"']([^\"']+)[\"']\s*>(.*?)</invoke>", re.S)
+_XML_PARAM = re.compile(
+    r"<parameter\s+name=[\"']([^\"']+)[\"']\s*>(.*?)</parameter>", re.S)
+_XML_TOOL_CALL = re.compile(
+    r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+
+
+def _balanced_json_spans(text: str):
+    """扫出文本中所有平衡的 {...} 片段（尊重字符串与转义），供裸 JSON 解析。"""
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        depth, in_str, esc, j = 0, False, False, i
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    yield i, j + 1
+                    break
+            j += 1
+        i = j + 1 if j < n else n
+
+
+def _parse_xml_calls(text: str, allowed: set):
+    """Anthropic 式 <function_calls><invoke> 与 <tool_call>{json}</tool_call>。"""
+    invokes = _XML_INVOKE.findall(text)
+    if invokes:
+        items = []
+        for name, body in invokes:
+            if name not in allowed:
+                return None
+            args = {}
+            for k, v in _XML_PARAM.findall(body):
+                v = v.strip()
+                try:
+                    args[k] = json.loads(v)
+                except json.JSONDecodeError:
+                    args[k] = v
+            items.append({"name": name, "arguments": args})
+        return _extract_calls(items, allowed)
+    for m in _XML_TOOL_CALL.finditer(text):
+        try:
+            calls = _extract_calls(json.loads(m.group(1)), allowed)
+        except json.JSONDecodeError:
+            continue
+        if calls:
+            return calls
+    return None
+
+
+def _parse_call_syntax(text: str, allowed: set):
+    """整行函数式写法：get_weather(city="北京") / get_weather({"city": "北京"})。
+    只认独占一行的调用，避免正文提及函数名时误解析。"""
+    for line in text.splitlines():
+        m = re.fullmatch(r"\s*([A-Za-z_][\w.-]*)\s*\((.*)\)\s*;?\s*", line)
+        if not m or m.group(1) not in allowed:
+            continue
+        inner = m.group(2).strip()
+        args = {}
+        if inner.startswith("{"):
+            try:
+                args = json.loads(inner)
+            except json.JSONDecodeError:
+                continue
+        elif inner:
+            ok = True
+            for part in re.split(r",\s*(?=[A-Za-z_][\w]*\s*=)", inner):
+                kv = re.fullmatch(r"([A-Za-z_][\w]*)\s*=\s*(.+)", part.strip())
+                if not kv:
+                    ok = False
+                    break
+                raw = kv.group(2).strip()
+                try:
+                    args[kv.group(1)] = json.loads(raw)
+                except json.JSONDecodeError:
+                    args[kv.group(1)] = raw.strip("\"'")
+            if not ok:
+                continue
+        calls = _extract_calls(
+            [{"name": m.group(1), "arguments": args}], allowed)
+        if calls:
+            return calls
+    return None
+
+
 def parse_tool_calls(text: str, tools: list[dict]):
-    """模型输出 -> (正文, tool_calls)。无工具清单时不解析，原文返回。"""
+    """模型输出 -> (正文, tool_calls)。无工具清单时不解析，原文返回。
+
+    容忍形态：```json 代码块、裸 JSON（整段或嵌在正文里）、XML
+    invoke/tool_call 标签、整行函数式写法。工具名必须在清单内。
+    """
     if not tools:
         return text, []
     allowed = {t["name"] for t in tools}
@@ -440,6 +584,11 @@ def parse_tool_calls(text: str, tools: list[dict]):
         if calls:
             rest = (text[:m.start()] + text[m.end():]).strip()
             return rest, calls
+    calls = _parse_xml_calls(text, allowed)
+    if calls:
+        rest = _XML_INVOKE.sub("", _XML_TOOL_CALL.sub("", text))
+        rest = re.sub(r"</?function_calls>", "", rest).strip()
+        return rest, calls
     stripped = text.strip()
     if stripped[:1] in "{[":
         try:
@@ -448,11 +597,56 @@ def parse_tool_calls(text: str, tools: list[dict]):
             calls = None
         if calls:
             return "", calls
+    # 裸 JSON 嵌在正文里：只认带 tool_calls/tool_call 键、或 name 在
+    # 清单内且带参数键的对象，避免把普通 JSON 示例误当调用。
+    for start, end in _balanced_json_spans(text):
+        frag = text[start:end]
+        if '"tool_call' not in frag and not any(
+                f'"{name}"' in frag for name in allowed):
+            continue
+        try:
+            obj = json.loads(frag)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and not (
+                "tool_calls" in obj or "tool_call" in obj or
+                (obj.get("name") in allowed and any(
+                    k in obj for k in ("arguments", "input", "args",
+                                       "params", "parameters")))):
+            continue
+        calls = _extract_calls(obj, allowed)
+        if calls:
+            return (text[:start] + text[end:]).strip(), calls
+    calls = _parse_call_syntax(text, allowed)
+    if calls:
+        return "", calls
     return text, []
 
 
+# 模型误解协议时的拒绝话术（真测样本归纳）：拒绝切换客户端设定、
+# 拒绝按 JSON 假装调用、声称访问不了本地、转去查自己工作区。
+_REFUSAL = re.compile(
+    r"假装|扮演|不是\s*[A-Za-z]*\s*(?:Trae|客户端)|切换.{0,6}(?:设定|身份|角色)"
+    r"|无法(?:直接)?(?:调用|执行).{0,12}(?:工具|函数)"
+    r"|(?:没有|不具备|无权).{0,10}(?:工具|函数|权限)"
+    r"|访问不了|无法访问.{0,12}(?:本地|文件|路径|你的)"
+    r"|(?:我|自己)(?:的)?工作区|查(?:看|了)?(?:我|自己)"
+    r"|不能按.{0,10}JSON|拒绝(?:按|以|输出)"
+    r"|I (?:can'?t|cannot|am unable to) (?:call|execute|access)"
+    r"|pretend(?:ing)? to (?:call|use)", re.I)
+
+
+def _looks_like_refusal(text: str) -> bool:
+    return bool(_REFUSAL.search(text or ""))
+
+
 async def _chat(system: str, turns: list[dict], tools: list[dict], choice):
-    """统一聊天入口：拍平 -> 内核 -> 解析工具。返回 (text, calls, err_resp)。"""
+    """统一聊天入口：拍平 -> 内核 -> 解析工具。返回 (text, calls, err_resp)。
+
+    带 tools 时若模型误解协议拒绝输出调用请求（或 choice 要求必调却
+    没调），自动带纠正说明重试一次；重试 prompt 自包含（轮转可能换号，
+    对方没有上一轮上下文）。重试仍无调用则按普通文本返回，不死循环。
+    """
     prompt = build_prompt(system, turns, tools, choice)
     if not prompt.strip():
         return None, None, _err(400, "消息为空", param="messages")
@@ -461,6 +655,27 @@ async def _chat(system: str, turns: list[dict], tools: list[dict], choice):
     if err is not None:
         return None, None, err
     content, calls = parse_tool_calls(str(text or ""), tools)
+    must_call = bool(tools) and choice not in ("auto", "none", None)
+    if tools and choice != "none" and not calls and (
+            must_call or _looks_like_refusal(content)):
+        retry_prompt = prompt + (
+            "\n\n# 纠正（重要）\n"
+            "上一条回复误解了协议：没有人要你扮演客户端软件、切换身份，"
+            "也没有要你假装执行任何函数。函数在客户端执行，你只需把"
+            "调用决定写成 JSON 请求发出来，网关会转交客户端并把结果"
+            "发回——这和你平时通过 API 返回 function calling 是同一"
+            "回事。不要查你自己的工作区，客户端文件不在你这里。\n"
+            "现在重新处理上面的请求，严格二选一：需要函数结果就只输出 "
+            "```json 代码块 {\"tool_calls\": [{\"name\": \"函数名\", "
+            "\"arguments\": {}}]}，不加任何其他文字；不需要就直接给"
+            "最终答案。不要再解释或拒绝。")
+        text2, _account2, err2 = await _call_kernel(
+            "chat", "protocol_chat",
+            [{"role": "user", "content": retry_prompt}])
+        if err2 is None:
+            content2, calls2 = parse_tool_calls(str(text2 or ""), tools)
+            if calls2 or not _looks_like_refusal(content2):
+                return content2, calls2, None
     return content, calls, None
 
 

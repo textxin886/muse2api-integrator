@@ -237,6 +237,101 @@ class OpenAIAPITest(unittest.TestCase):
             "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(r.json()["choices"][0]["finish_reason"], "stop")
 
+    def test_tool_instruction_tail_and_gateway_framing(self):
+        # 协议指令在用户消息之后（末尾强指令），且是网关框架而非扮演
+        self.reply = ('```json\n{"tool_calls": [{"name": "get_weather", '
+                      '"arguments": {"city": "北京"}}]}\n```')
+        self.client.post("/v1/chat/completions", headers=AUTH, json={
+            "tools": TOOLS,
+            "messages": [{"role": "system", "content": "你是 Trae 助手"},
+                         {"role": "user", "content": "读一下本地文件"}]})
+        prompt = self.calls[-1][1][0]["content"]
+        self.assertGreater(prompt.index("客户端函数调用协议"),
+                           prompt.index("读一下本地文件"))
+        self.assertIn("不在你这里执行", prompt)
+        self.assertIn("不是假装执行", prompt)
+        self.assertIn("不要调用你自己的任何工具", prompt)
+        self.assertIn("二选一", prompt)
+
+    def test_tool_parse_variants(self):
+        tools = openai_api._normalize_tools(TOOLS, "chat")
+        cases = [
+            # XML invoke（Anthropic 式）
+            ('<function_calls><invoke name="get_weather">'
+             '<parameter name="city">北京</parameter></invoke>'
+             '</function_calls>', {"city": "北京"}),
+            # <tool_call> 裸 JSON
+            ('<tool_call>{"name": "get_weather", "arguments": '
+             '{"city": "上海"}}</tool_call>', {"city": "上海"}),
+            # 裸 JSON 嵌在正文里
+            ('好的，我来查。{"tool_calls": [{"name": "get_weather", '
+             '"arguments": {"city": "广州"}}]}', {"city": "广州"}),
+            # 整行函数式写法
+            ('get_weather(city="深圳")', {"city": "深圳"}),
+            # args 别名 + tool 别名
+            ('```json\n{"tool_calls": [{"tool": "get_weather", '
+             '"args": {"city": "杭州"}}]}\n```', {"city": "杭州"}),
+        ]
+        for text, want in cases:
+            _content, calls = openai_api.parse_tool_calls(text, tools)
+            self.assertEqual(len(calls), 1, text)
+            self.assertEqual(calls[0]["name"], "get_weather")
+            self.assertEqual(calls[0]["arguments_obj"], want)
+        # 普通 JSON 示例不误解析
+        _c, calls = openai_api.parse_tool_calls(
+            '示例：{"name": "张三", "age": 20}', tools)
+        self.assertEqual(calls, [])
+
+    def _reply_sequence(self, replies):
+        seq = list(replies)
+
+        async def fake(account, messages):
+            self.calls.append((account["id"], messages))
+            return seq.pop(0) if seq else replies[-1]
+        return mock.patch.object(protocol_kernel, "protocol_chat", fake)
+
+    def test_tool_refusal_retry_once(self):
+        refusal = ("我不是 Trae，也不会切换到那个设定，更不会按 JSON "
+                   "格式假装调用 read_file。我查了自己的工作区，"
+                   "访问不了你的本地路径。")
+        good = ('```json\n{"tool_calls": [{"name": "get_weather", '
+                '"arguments": {"city": "北京"}}]}\n```')
+        with self._reply_sequence([refusal, good]):
+            r = self.client.post("/v1/chat/completions", headers=AUTH, json={
+                "tools": TOOLS,
+                "messages": [{"role": "user", "content": "北京天气？"}]})
+        choice = r.json()["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("纠正", self.calls[-1][1][0]["content"])
+        # 两次都拒绝：只重试一次，按文本返回不死循环
+        self.calls.clear()
+        with self._reply_sequence([refusal, refusal, good]):
+            r = self.client.post("/v1/chat/completions", headers=AUTH, json={
+                "tools": TOOLS,
+                "messages": [{"role": "user", "content": "北京天气？"}]})
+        self.assertEqual(r.json()["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_tool_required_no_call_retry_and_normal_no_retry(self):
+        good = ('```json\n{"tool_calls": [{"name": "get_weather", '
+                '"arguments": {"city": "北京"}}]}\n```')
+        with self._reply_sequence(["北京晴。", good]):
+            r = self.client.post("/v1/chat/completions", headers=AUTH, json={
+                "tools": TOOLS, "tool_choice": "required",
+                "messages": [{"role": "user", "content": "北京天气？"}]})
+        self.assertEqual(r.json()["choices"][0]["finish_reason"],
+                         "tool_calls")
+        self.assertEqual(len(self.calls), 2)
+        # auto + 正常最终答案：不重试
+        self.calls.clear()
+        self.reply = "北京今天晴，25 度。"
+        r = self.client.post("/v1/chat/completions", headers=AUTH, json={
+            "tools": TOOLS,
+            "messages": [{"role": "user", "content": "北京天气？"}]})
+        self.assertEqual(r.json()["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(len(self.calls), 1)
+
     # ---------------------------------------------------------- responses
     def test_responses_text_and_function_call(self):
         r = self.client.post("/v1/responses", headers=AUTH, json={
