@@ -202,7 +202,15 @@ def _reply_text(resp: dict) -> str:
         return json.dumps(resp, ensure_ascii=False)[:2000]
 
 
-# ---- 群聊派活：后台任务，成员并行/指挥官两种模式 ----
+# ---- 群聊派活：后台任务，四种协作模式 ----
+# parallel 并行：被 @ 的成员（没 @ 则全员）同时作答，互不可见。
+# review   评审流：成员按顺序接力，后一位能看到前面所有回复，负责评审补漏并给出改进版。
+# relay    A2A 接力：首轮被 @ 成员作答，回复正文里 @ 到的其他成员自动成为下一跳，
+#          最多 relay_limit 跳（1~3），没人被 @ 就停。
+# commander 指挥官：第一个被 @ 的成员（没 @ 则第一个成员）先拆解分工，
+#          其余成员并行执行，最后指挥官汇总成结论。
+# kind="conclude" 沉淀本轮结论：指挥官只读上一轮各成员回复，汇总成一条结论消息。
+GROUP_MODES = ("parallel", "review", "relay", "commander")
 _TASKS: dict[str, dict] = {}
 
 
@@ -214,15 +222,32 @@ def get_task(tid: str) -> dict | None:
     return _TASKS.get(tid)
 
 
+def clear_group_tasks(gid: str) -> int:
+    """清空某群的任务记录（内存），返回删掉的条数。"""
+    ids = [tid for tid, t in _TASKS.items() if t.get("group_id") == gid]
+    for tid in ids:
+        del _TASKS[tid]
+    return len(ids)
+
+
 def _mentioned(message: str, members: list[dict]) -> list[dict]:
     hit = [m for m in members
            if f"@{m.get('label')}" in message or f"@{m.get('account_id')}" in message]
     return hit or members
 
 
+def _mentioned_in_reply(text: str, members: list[dict],
+                        exclude_ids: set) -> list[dict]:
+    """回复正文里 @ 到的成员（排除本跳刚答完的人，避免自己 @ 自己打转）。"""
+    return [m for m in members
+            if m.get("account_id") not in exclude_ids
+            and (f"@{m.get('label')}" in text
+                 or f"@{m.get('account_id')}" in text)]
+
+
 async def _member_reply(adapter, member: dict, accounts_by_id: dict,
                         history: list[dict], message: str,
-                        channel: str) -> dict:
+                        channel: str, kind: str = "") -> dict:
     account = accounts_by_id.get(member.get("account_id"))
     msgs = [{"role": "system",
              "content": f"你是群成员「{member.get('label')}」。"
@@ -230,27 +255,37 @@ async def _member_reply(adapter, member: dict, accounts_by_id: dict,
     msgs += history
     msgs.append({"role": "user", "content": message})
     t0 = time.time()
+    base = {"account_id": member.get("account_id"),
+            "label": member.get("label"),
+            "role_label": (member.get("role") or "").strip(),
+            "kind": kind, "at": int(time.time())}
     try:
         r = await chat_via_channel(adapter, account, msgs, channel)
-        return {"account_id": member.get("account_id"),
-                "label": member.get("label"), "status": "done",
-                "reply": r["reply"], "channel_used": r["channel_used"],
+        return {**base, "status": "done", "reply": r["reply"],
+                "channel_used": r["channel_used"],
                 "fallback": r["fallback"],
                 "elapsed_s": round(time.time() - t0, 1)}
     except Exception as e:
-        return {"account_id": member.get("account_id"),
-                "label": member.get("label"), "status": "failed",
-                "error": str(e)[:300],
+        return {**base, "status": "failed", "error": str(e)[:300],
                 "elapsed_s": round(time.time() - t0, 1)}
+
+
+def _done_count(replies: list[dict]) -> int:
+    return sum(1 for r in replies if r["status"] == "done")
 
 
 def start_group_task(adapter, group: dict, accounts: list[dict],
                      message: str, mode: str = "parallel",
-                     channel: str = "protocol") -> dict:
+                     channel: str = "protocol", relay_limit: int = 2,
+                     kind: str = "", source_task_id: str = "") -> dict:
+    if mode not in GROUP_MODES:
+        mode = "parallel"
+    relay_limit = max(1, min(3, int(relay_limit or 2)))
     members = group.get("members") or []
     targets = _mentioned(message, members)
     task = {"id": uuid.uuid4().hex[:12], "group_id": group.get("id"),
-            "group_name": group.get("name"), "mode": mode,
+            "group_name": group.get("name"), "mode": mode, "kind": kind,
+            "relay_limit": relay_limit if mode == "relay" else None,
             "channel": channel, "message": message,
             "status": "running", "created_at": int(time.time()),
             "finished_at": None, "replies": [], "summary": ""}
@@ -259,47 +294,159 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
     history = [{"role": "user", "content": h.get("message", "")}
                for h in (group.get("history") or [])[-10:]]
 
+    async def run_parallel():
+        rs = await asyncio.gather(*(
+            _member_reply(adapter, m, by_id, history, message, channel)
+            for m in targets))
+        task["replies"] = list(rs)
+        task["summary"] = f"并行 {_done_count(rs)}/{len(rs)} 完成"
+
+    async def run_review():
+        chain: list[dict] = []
+        for i, m in enumerate(targets):
+            if i == 0:
+                prompt = f"评审流任务（你是第一棒，先给出你的方案）：{message}"
+            else:
+                prior = "\n\n".join(
+                    f"【{r.get('label')}】{r.get('reply') or ('失败：' + r.get('error', ''))}"
+                    for r in chain)
+                prompt = (f"评审流任务（你是第 {i + 1} 棒）：{message}\n\n"
+                          f"前面成员的回复：\n{prior}\n\n"
+                          f"请评审上面的方案：指出问题与遗漏，"
+                          f"然后给出你改进后的完整版本，不要只重复前文。")
+            r = await _member_reply(adapter, m, by_id, history, prompt,
+                                    channel, kind="review")
+            r["hop"] = i + 1
+            chain.append(r)
+            task["replies"] = list(chain)  # 边跑边露，前端轮询能看到进度
+        task["summary"] = (f"评审流 {_done_count(chain)}/{len(chain)} 完成，"
+                           f"最后一棒为改进版")
+
+    async def run_relay():
+        current = list(targets)
+        hops = 0
+        while current and hops <= relay_limit:
+            prompt = message if hops == 0 else (
+                f"接力任务（第 {hops} 跳，上一跳在回复里 @ 了你）：{message}\n\n"
+                f"到目前为止的讨论：\n" + "\n\n".join(
+                    f"【{r.get('label')}】{r.get('reply') or ('失败：' + r.get('error', ''))}"
+                    for r in task["replies"]) +
+                f"\n\n请接着往下推进；如果需要某位成员继续，"
+                f"在回复里写 @成员名 点名（成员："
+                f"{'、'.join(str(m.get('label')) for m in members)}），"
+                f"不需要就不要 @ 任何人。")
+            rs = await asyncio.gather(*(
+                _member_reply(adapter, m, by_id, history, prompt, channel,
+                              kind="relay")
+                for m in current))
+            for r in rs:
+                r["hop"] = hops
+            task["replies"].extend(rs)
+            hops += 1
+            if hops > relay_limit:
+                break
+            just = {r.get("account_id") for r in rs}
+            nxt: list[dict] = []
+            for r in rs:
+                if r["status"] != "done":
+                    continue
+                for m in _mentioned_in_reply(r.get("reply") or "", members, just):
+                    if m not in nxt:
+                        nxt.append(m)
+            current = nxt
+        task["summary"] = (f"A2A 接力 {hops - 1} 跳，"
+                           f"{_done_count(task['replies'])}/"
+                           f"{len(task['replies'])} 完成")
+
+    async def run_commander():
+        commander, workers = targets[0], targets[1:]
+        if not workers:  # 只 @ 了指挥官一人：他直接作答
+            r = await _member_reply(adapter, commander, by_id, history,
+                                    message, channel, kind="commander")
+            task["replies"] = [r]
+            task["summary"] = f"指挥官 {commander.get('label')} 直接作答"
+            return
+        plan = await _member_reply(
+            adapter, commander, by_id, history,
+            f"指挥官任务：{message}\n先拆解并给每位成员分工，"
+            f"成员：{[w.get('label') for w in workers]}", channel,
+            kind="commander")
+        task["replies"].append(plan)
+        rs = await asyncio.gather(*(
+            _member_reply(adapter, w, by_id, history,
+                          f"总任务：{message}\n指挥官分工："
+                          f"{plan.get('reply') or plan.get('error') or ''}\n"
+                          f"只完成分给你的部分并汇报结果。", channel)
+            for w in workers))
+        task["replies"].extend(rs)
+        done = [r for r in rs if r["status"] == "done"]
+        if done:
+            report = "\n\n".join(
+                f"【{r.get('label')}】{(r.get('reply') or '')[:2000]}"
+                for r in done)
+            final = await _member_reply(
+                adapter, commander, by_id, history,
+                f"你是指挥官。总任务：{message}\n\n成员汇报：\n{report}\n\n"
+                f"请汇总成最终结论：先给结论，再列关键依据与待办，"
+                f"不要复述分工过程。", channel, kind="conclusion")
+            task["replies"].append(final)
+        task["summary"] = (f"指挥官 {commander.get('label')} 派活，"
+                           f"{_done_count(task['replies'])}/"
+                           f"{len(task['replies'])} 完成")
+
+    async def run_conclude():
+        src = get_task(source_task_id) if source_task_id else None
+        if src is None:  # 没指定就取本群最近一轮有回复的任务
+            src = next((t for t in list_tasks()
+                        if t.get("group_id") == group.get("id")
+                        and t["id"] != task["id"] and t.get("replies")
+                        and t.get("kind") != "conclude"), None)
+        commander = targets[0] if targets else None
+        if commander is None:
+            raise RuntimeError("群里没有成员，无法沉淀结论")
+        if src is None:
+            raise RuntimeError("还没有可沉淀的本轮回复，先发一轮任务")
+        body = "\n\n".join(
+            f"【{r.get('label')}】{(r.get('reply') or ('失败：' + r.get('error', '')))[:2000]}"
+            for r in src.get("replies") or [])
+        r = await _member_reply(
+            adapter, commander, by_id, [],
+            f"你是本群指挥官，请把下面这一轮讨论沉淀成结论。\n"
+            f"本轮话题：{src.get('message') or ''}\n\n各成员回复：\n{body}\n\n"
+            f"输出格式：先一行「结论：…」，再列关键依据（注明是谁的观点），"
+            f"最后列分歧与待办。只汇总已有内容，不要引入新观点。",
+            channel, kind="conclusion")
+        task["replies"] = [r]
+        task["summary"] = f"已沉淀本轮结论（{commander.get('label')} 汇总）" \
+            if r["status"] == "done" else "沉淀结论失败"
+
     async def run():
         try:
-            if mode == "commander" and targets:
-                commander, workers = targets[0], targets[1:] or targets
-                plan = await _member_reply(
-                    adapter, commander, by_id, history,
-                    f"指挥官任务：{message}\n先拆解并给每位成员分工，"
-                    f"成员：{[w.get('label') for w in workers]}", channel)
-                task["replies"].append({**plan, "role": "commander"})
-                if workers != targets:
-                    rs = await asyncio.gather(*(
-                        _member_reply(adapter, w, by_id, history,
-                                      f"总任务：{message}\n指挥官分工："
-                                      f"{plan.get('reply') or plan.get('error') or ''}\n"
-                                      f"只完成分给你的部分并汇报结果。", channel)
-                        for w in workers))
-                    task["replies"].extend(rs)
-                done = [r for r in task["replies"] if r["status"] == "done"]
-                task["summary"] = (f"指挥官 {commander.get('label')} 派活，"
-                                   f"{len(done)}/{len(task['replies'])} 完成")
+            if kind == "conclude":
+                await run_conclude()
+            elif mode == "commander" and targets:
+                await run_commander()
+            elif mode == "review" and targets:
+                await run_review()
+            elif mode == "relay" and targets:
+                await run_relay()
             else:
-                rs = await asyncio.gather(*(
-                    _member_reply(adapter, m, by_id, history, message, channel)
-                    for m in targets))
-                task["replies"] = list(rs)
-                done = [r for r in rs if r["status"] == "done"]
-                task["summary"] = f"并行讨论 {len(done)}/{len(rs)} 完成"
+                await run_parallel()
             task["status"] = "done"
         except Exception as e:
             task["status"] = "failed"
             task["summary"] = str(e)[:300]
         task["finished_at"] = int(time.time())
-        group.setdefault("history", []).append(
-            {"message": message, "mode": mode, "task_id": task["id"],
-             "at": task["created_at"]})
-        group["history"] = group["history"][-50:]
-        groups = load_groups()
-        for i, g in enumerate(groups):
-            if g.get("id") == group.get("id"):
-                groups[i] = group
-        save_groups(groups)
+        if kind != "conclude":  # 结论不进话题上下文，避免下一轮被自己的汇总带偏
+            group.setdefault("history", []).append(
+                {"message": message, "mode": mode, "task_id": task["id"],
+                 "at": task["created_at"]})
+            group["history"] = group["history"][-50:]
+            groups = load_groups()
+            for i, g in enumerate(groups):
+                if g.get("id") == group.get("id"):
+                    groups[i] = group
+            save_groups(groups)
 
     asyncio.create_task(run())
     return task

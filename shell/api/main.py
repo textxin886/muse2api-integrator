@@ -22,6 +22,7 @@ from starlette.background import BackgroundTask
 
 from api import accounts as account_pool, auth, cleanup, console, kernels, proxy_test, self_update
 from api.openai_api import router as openai_router
+from api.mcp_bridge import router as mcp_router
 from api import protocol_kernel
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
@@ -69,6 +70,7 @@ async def _cleanup_daily():
     asyncio.get_running_loop().create_task(cleanup.daily_loop())
 pool = account_pool.get_default_pool()
 app.include_router(openai_router)
+app.include_router(mcp_router)  # 本地 MCP：POST /mcp（Bearer 管理密钥）
 
 
 async def _wrap(coro):
@@ -667,6 +669,38 @@ async def put_workflow(body: dict):
     os.replace(tmp, CANVAS)
     return {"ok": True}
 
+# ---- 协议通用端点：会话/文件/审批/空间（账号 VM 直连） ----
+@app.get("/api/protocol/{aid}/sessions")
+async def protocol_sessions(aid: str):
+    acct = next((a for a in pool.list_accounts() if a.get("id") == aid), None)
+    if not acct:
+        raise HTTPException(404, "账号不存在")
+    return await _wrap(protocol_kernel.protocol_sessions(acct))
+
+
+@app.get("/api/protocol/{aid}/fs")
+async def protocol_fs(aid: str, path: str = "/home/hatch/workspace"):
+    acct = next((a for a in pool.list_accounts() if a.get("id") == aid), None)
+    if not acct:
+        raise HTTPException(404, "账号不存在")
+    return await _wrap(protocol_kernel.protocol_fs_list(acct, path))
+
+
+@app.get("/api/protocol/{aid}/approvals")
+async def protocol_approvals(aid: str):
+    acct = next((a for a in pool.list_accounts() if a.get("id") == aid), None)
+    if not acct:
+        raise HTTPException(404, "账号不存在")
+    return await _wrap(protocol_kernel.protocol_approvals(acct))
+
+
+@app.get("/api/protocol/{aid}/spaces")
+async def protocol_spaces(aid: str):
+    acct = next((a for a in pool.list_accounts() if a.get("id") == aid), None)
+    if not acct:
+        raise HTTPException(404, "账号不存在")
+    return await _wrap(protocol_kernel.protocol_spaces(acct))
+
 
 
 # ---- 本体更新检测：查 GitHub 最新 Release 与本地 VERSION 比对（缓存1小时）----
@@ -885,7 +919,13 @@ async def console_group_update(gid: str, body: dict):
             if body.get("name"):
                 g["name"] = body["name"].strip()
             if body.get("members") is not None:
+                if not body["members"]:
+                    raise HTTPException(400, "至少留一个成员账号")
                 g["members"] = body["members"]
+            if body.get("history") is not None:
+                # 新话题：只清话题上下文，聊天记录保留
+                g["history"] = body["history"] if isinstance(
+                    body["history"], list) else []
             console.save_groups(groups)
             return g
     raise HTTPException(404, "群不存在")
@@ -898,18 +938,39 @@ async def console_group_delete(gid: str):
     return {"ok": True}
 
 
+@app.post("/api/console/groups/{gid}/clear")
+async def console_group_clear(gid: str):
+    """清空记录：话题上下文 + 本群任务记录一起清，群和成员保留。"""
+    groups = console.load_groups()
+    group = next((g for g in groups if g.get("id") == gid), None)
+    if not group:
+        raise HTTPException(404, "群不存在")
+    group["history"] = []
+    console.save_groups(groups)
+    return {"ok": True, "cleared_tasks": console.clear_group_tasks(gid)}
+
+
 @app.post("/api/console/groups/{gid}/task")
 async def console_group_task(gid: str, body: dict):
     group = next((g for g in console.load_groups() if g.get("id") == gid), None)
     if not group:
         raise HTTPException(404, "群不存在")
+    kind = body.get("kind") if body.get("kind") == "conclude" else ""
     message = (body.get("message") or "").strip()
+    if kind == "conclude" and not message:
+        message = "沉淀本轮结论"
     if not message:
         raise HTTPException(400, "任务内容为空")
-    mode = body.get("mode") if body.get("mode") in ("parallel", "commander") \
+    mode = body.get("mode") if body.get("mode") in console.GROUP_MODES \
         else "parallel"
+    try:
+        relay_limit = max(1, min(3, int(body.get("relay_limit") or 2)))
+    except (TypeError, ValueError):
+        relay_limit = 2
     accts = await _accounts_enriched()
-    task = console.start_group_task(None, group, accts, message, mode)
+    task = console.start_group_task(
+        None, group, accts, message, mode, relay_limit=relay_limit,
+        kind=kind, source_task_id=str(body.get("source_task_id") or ""))
     return task
 
 

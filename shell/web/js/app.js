@@ -12,32 +12,44 @@ import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
 import KernelsPage from "./components/KernelsPage.js";
 import LoginPage from "./components/LoginPage.js";
+import HomeGrid from "./components/HomeGrid.js";
+import ProxyPage from "./components/ProxyPage.js";
 
 const { createApp } = Vue;
+// 路由表：[内部key, 侧栏图标, 名称]。规范 hash 为 #/<key>（首页 #/），
+// 旧 hash #<key> 与旧别名（见 ALIAS）继续兼容，跳转时统一写规范形式。
 const NAV = [
-  ["home", "home", "大屏总览"],
-  ["canvas", "canvas", "节点画布"],
-  ["console", "accounts", "多账号控制台"],
-  ["quota", "receipt", "额度看板"],
-  ["groups", "tasks", "群聊派活"],
+  ["home", "home", "首页"],
   ["accounts", "accounts", "账号池"],
+  ["quota", "receipt", "额度看板"],
+  ["chat", "rocket", "私聊"],
+  ["groups", "tasks", "群聊"],
+  ["canvas", "canvas", "创作画布"],
+  ["docs", "docs", "接口文档"],
+  ["proxy", "health", "代理"],
+  ["kernels", "kernels", "内核 / 技能"],
   ["tasks", "tasks", "任务记录"],
   ["media", "media", "媒体库"],
-  ["docs", "docs", "接口文档"],
   ["cleanup", "cleanup", "清理任务"],
-  ["kernels", "kernels", "内核管理"],
-  ["settings", "settings", "系统设置"],
+  ["settings", "settings", "设置"],
 ];
-
+const ALIAS = {
+  console: "chat",        // 旧「多账号控制台」= 私聊
+  skills: "kernels", skill: "kernels",  // 技能已合并进内核管理分类
+  overview: "home", bigscreen: "home", dashboard: "home",
+  group: "groups", api: "docs", im: "chat", private: "chat",
+};
+const hashOf = (k) => (k === "home" ? "#/" : "#/" + k);
 const pageFromHash = () => {
-  const k = location.hash.replace(/^#\/?/, "");
-  if (k === "skills") return "kernels";  // 技能已合并进内核管理分类
-  return NAV.some(n => n[0] === k) ? k : "home";
+  const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
+  if (!k) return "home";
+  const key = ALIAS[k] || k;
+  return NAV.some(n => n[0] === key) ? key : "home";
 };
 
 const App = {
   components: { BigScreen, AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage, LoginPage },
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage, LoginPage, HomeGrid, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", sideOpen: false, update: null, updateDlg: false,
     authChecked: false, needSetup: false, authed: false, updating: false }),
@@ -82,8 +94,13 @@ const App = {
       this.authed = false; this.accounts = []; this.health = null;
     },
     go(k) {
-      this.page = k; this.sideOpen = false;
-      history.replaceState(null, "", "#" + k);
+      const key = ALIAS[k] || k;
+      this.page = NAV.some(n => n[0] === key) ? key : "home";
+      this.sideOpen = false;
+      // 用 location.hash 写入规范路由（#/xxx），可分享/可前进后退；
+      // hashchange 会再同步一次 page，结果一致。
+      if (location.hash !== hashOf(this.page)) location.hash = hashOf(this.page);
+      window.scrollTo({ top: 0 });
     },
     async refresh() {
       this.loading = true; this.err = "";
@@ -124,12 +141,23 @@ const App = {
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
 
-      <big-screen v-if="page==='home'" />
-      <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html?embed=1" title="节点画布"></iframe>
-      <account-console v-else-if="page==='console'" />
+      <nav v-if="page!=='home'" class="wb-crumb" aria-label="面包屑">
+        <a href="#/" @click.prevent="go('home')">首页</a>
+        <span class="sep">/</span>
+        <span class="cur">{{ nav.find(n=>n[0]===page)?.[2] }}</span>
+        <el-button class="back" size="small" @click="go('home')">← 返回首页</el-button>
+      </nav>
+
+      <template v-if="page==='home'">
+        <home-grid :accounts="accounts" :health="health" @go="go" />
+        <big-screen />
+      </template>
+      <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html?embed=1" title="创作画布"></iframe>
+      <account-console v-else-if="page==='chat'" />
       <quota-board v-else-if="page==='quota'" />
       <group-chat v-else-if="page==='groups'" />
       <account-pool v-else-if="page==='accounts'" :accounts="accounts" :loading="loading" @refresh="refresh" />
+      <proxy-page v-else-if="page==='proxy'" :accounts="accounts" @refresh="refresh" @go="go" />
       <tasks-page v-else-if="page==='tasks'" />
       <media-library v-else-if="page==='media'" />
       <api-docs v-else-if="page==='docs'" />

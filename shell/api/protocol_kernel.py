@@ -899,3 +899,45 @@ async def protocol_video(account, prompt: str,
     """生视频：protocol_video(account, prompt, first_frame=..., refs=[...])。"""
     return await protocol_media(account, "video", prompt, refs=refs,
                                 first_frame=first_frame, **kw)
+
+
+# ---------- 协议通用 unary（会话/文件/审批/空间） ----------
+async def protocol_unary(account, verb: str, path: str,
+                         body: dict | None = None, timeout=25) -> dict:
+    """任意协议端点 unary 调用，返回 {status, data}（data 尽量 JSON 化）。"""
+    if not account or not account.get("id"):
+        raise RuntimeError("协议通道需要指定账号")
+    conn, _ = await _get_conn(account["id"])
+    raw_body = json.dumps(body).encode() if body is not None else b""
+    async with conn.lock:
+        try:
+            st, raw = await conn.unary(verb, path, raw_body, timeout=timeout)
+        except Exception:
+            if getattr(conn, "dead", False):
+                _CONNS.pop(account["id"], None)
+            raise
+    try:
+        data = json.loads(raw) if raw else None
+    except Exception:
+        data = raw.decode("utf-8", "replace")[:4000]
+    return {"status": st, "data": data}
+
+
+async def protocol_sessions(account) -> dict:
+    """账号的旁聊会话列表（/api/session/list）。"""
+    return await protocol_unary(account, "POST", "/api/session/list", {})
+
+
+async def protocol_fs_list(account, path: str = "/home/hatch/workspace") -> dict:
+    """账号 VM 工作区目录列表（/fs/list）。"""
+    return await protocol_unary(account, "POST", "/fs/list", {"path": path})
+
+
+async def protocol_approvals(account) -> dict:
+    """待审批项（/approvals）：高危动作审批队列。"""
+    return await protocol_unary(account, "GET", "/approvals")
+
+
+async def protocol_spaces(account) -> dict:
+    """账号空间列表（/spaces）。"""
+    return await protocol_unary(account, "GET", "/spaces")

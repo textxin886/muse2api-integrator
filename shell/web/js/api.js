@@ -81,8 +81,9 @@ export const api = {
   consoleGroupUpdate: (id, body) => req(`/api/console/groups/${id}`,
     { method: "PUT", body: JSON.stringify(body) }),
   consoleGroupDelete: (id) => req(`/api/console/groups/${id}`, { method: "DELETE" }),
-  consoleGroupTask: (id, message, mode) =>
-    post(`/api/console/groups/${id}/task`, { message, mode }),
+  consoleGroupTask: (id, message, mode, extra = {}) =>
+    post(`/api/console/groups/${id}/task`, { message, mode, ...extra }),
+  consoleGroupClear: (id) => post(`/api/console/groups/${id}/clear`),
   consoleTasks: () => req("/api/console/tasks"),
   consoleTask: (id) => req(`/api/console/tasks/${id}`),
 };
