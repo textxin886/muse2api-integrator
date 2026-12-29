@@ -173,6 +173,11 @@ class _Conn:
         self.session_id: str | None = None
         self.lock = asyncio.Lock()
         self.reader_task = None
+        self.dead = False
+        self.dead_reason = ""
+
+    def is_open(self) -> bool:
+        return not self.dead and getattr(self.ws.state, 'name', '') == 'OPEN'
 
     async def send_req(self, stream_id, verb, path, body=b""):
         req = mp.build_service_request(stream_id, mp.SERVICE_DAEMON,
@@ -181,19 +186,25 @@ class _Conn:
             await self.ws.send(self.noise.encrypt(chunk))
 
     async def reader(self):
-        async for msg in self.ws:
-            if isinstance(msg, str):
-                continue
-            whole = self.asm.feed_plain_frame(self.noise.decrypt(msg))
-            if whole is None:
-                continue
-            ev = mp.parse_service_response(whole)
-            if ev is None:
-                continue
-            if ev.stream_id == 1:
-                await self.events.put(ev)
-            else:
-                self.responses.setdefault(ev.stream_id, []).append(ev)
+        try:
+            async for msg in self.ws:
+                if isinstance(msg, str):
+                    continue
+                whole = self.asm.feed_plain_frame(self.noise.decrypt(msg))
+                if whole is None:
+                    continue
+                ev = mp.parse_service_response(whole)
+                if ev is None:
+                    continue
+                if ev.stream_id == 1:
+                    await self.events.put(ev)
+                else:
+                    self.responses.setdefault(ev.stream_id, []).append(ev)
+        except Exception as e:  # noqa: BLE001 断线原因留给等待方判定重连
+            self.dead_reason = str(e) or type(e).__name__
+        finally:
+            self.dead = True
+            await self.events.put(None)  # 唤醒等待方，别静默挂到超时
 
     async def unary(self, verb, path, body=b"", timeout=20):
         sid = self.next_stream
@@ -261,7 +272,13 @@ class _Conn:
             try:
                 ev = await asyncio.wait_for(self.events.get(), timeout=15)
             except asyncio.TimeoutError:
+                if self.dead:
+                    raise ConnectionError(
+                        f"协议连接已断开: {self.dead_reason or 'closed'}")
                 continue
+            if ev is None:
+                raise ConnectionError(
+                    f"协议连接已断开: {self.dead_reason or 'closed'}")
             if ev.kind == "reset":
                 continue
             for line in lb.feed(ev.body, ev.end_body):
@@ -298,7 +315,8 @@ async def _connect(raw: dict) -> _Conn:
             q = urllib.parse.urlparse(url).query
             url = mp.DEFAULT_NOISE_WS + "?" + q
         try:
-            kw = {"max_size": 2 ** 24, "ping_interval": None}
+            kw = {"max_size": 2 ** 24, "ping_interval": 20,
+                  "ping_timeout": 60, "close_timeout": 10}  # 长等待保活，防代理/服务端空闲断连
             if proxy:
                 kw["proxy"] = proxy
             ws = await asyncio.wait_for(websockets.connect(url, **kw),
@@ -341,6 +359,24 @@ async def protocol_chat(account: dict | None, messages: list[dict]) -> str:
         except Exception:
             _CONNS.pop(account["id"], None)
             raise
+
+
+async def _reconnect(conn: _Conn, account_id: str) -> None:
+    """断线重连：换新 WS/Noise，保留 session 重新订阅（生成在服务端继续）。"""
+    raw = _load_raw_account(account_id)
+    if raw is None:
+        raise RuntimeError("账号池里找不到该账号的登录态")
+    new = await _connect(raw)
+    old_task = conn.reader_task
+    conn.ws, conn.noise, conn.asm = new.ws, new.noise, new.asm
+    conn.events, conn.responses = new.events, new.responses
+    conn.reader_task, conn.dead, conn.dead_reason = new.reader_task, False, ""
+    if old_task and not old_task.done():
+        old_task.cancel()
+    if conn.session_id:
+        await conn.send_req(1, "POST", "/chat/subscribe",
+                            mp.subscribe_body(conn.session_id))
+        await asyncio.sleep(0.8)
 
 
 async def _get_conn(account_id: str) -> tuple[_Conn, bool]:
@@ -631,9 +667,15 @@ async def _poll_history_media(conn: _Conn, node_id: str, bag) -> None:
         bag.add(cand)
 
 
+def ev_is_dead(conn) -> bool:
+    ws = getattr(conn, 'ws', None)
+    return ws is not None and getattr(ws.state, 'name', 'OPEN') != 'OPEN'
+
+
 async def _run_media(conn: _Conn, kind: str, prompt: str, refs: list,
                      timeout: float, inline: bool, max_bytes: int,
-                     allow_thumbnail: bool) -> dict:
+                     allow_thumbnail: bool,
+                     account_id: str | None = None) -> dict:
     sid = await conn.ensure_session()
     while not conn.events.empty():  # 清掉上一轮残留事件，防串话
         conn.events.get_nowait()
@@ -657,6 +699,7 @@ async def _run_media(conn: _Conn, kind: str, prompt: str, refs: list,
     deadline = t0 + timeout
     done_at = pending_at = media_at = approval_at = None
     last_hist_poll = 0.0
+    reconnects = 0
     grace = 120 if kind == "image" else 300
     pending_grace = 180 if kind == "image" else 360
 
@@ -674,10 +717,34 @@ async def _run_media(conn: _Conn, kind: str, prompt: str, refs: list,
             bag.add(cand)
 
     while time.time() < deadline:
+        # 长等待断线（视频常见）：重连重订阅同 session，服务端生成不中断，
+        # 再靠 history 兜底捞成品，而不是把 no close frame 抛给用户。
+        if getattr(conn, "dead", False) or ev_is_dead(conn):
+            if account_id and reconnects < 3:
+                reconnects += 1
+                try:
+                    await _reconnect(conn, account_id)
+                    last_event = time.time()
+                    await _poll_history_media(conn, node_id, bag)
+                    exp, _ = expected()
+                    if exp:
+                        break
+                    continue
+                except Exception:
+                    if reconnects >= 3:
+                        raise ConnectionError(
+                            "协议连接多次断开重连失败: "
+                            f"{getattr(conn, 'dead_reason', '') or 'closed'}")
+                    await asyncio.sleep(2)
+                    continue
+            raise ConnectionError(
+                f"协议连接已断开: {getattr(conn, 'dead_reason', '') or 'closed'}")
         try:
             ev = await asyncio.wait_for(conn.events.get(), timeout=2.5)
         except asyncio.TimeoutError:
             ev = None
+        if ev is None and getattr(conn, "dead", False):
+            continue  # 回到循环头走重连
         now = time.time()
         if ev is not None and ev.kind != "reset":
             for line in lb.feed(ev.body, ev.end_body):
@@ -724,8 +791,9 @@ async def _run_media(conn: _Conn, kind: str, prompt: str, refs: list,
         if pending_at and not done_at and not exp \
                 and now - pending_at > pending_grace and quiet > 60:
             break
-        if not exp and (done_at or pending_at or quiet > 45) \
-                and now - last_hist_poll > 15:
+        if not exp and (done_at or pending_at or quiet > 45
+                        or now - t0 > 30) \
+                and now - last_hist_poll > 20:
             last_hist_poll = now
             await _poll_history_media(conn, node_id, bag)
             exp, _ = expected()
@@ -738,7 +806,7 @@ async def _run_media(conn: _Conn, kind: str, prompt: str, refs: list,
     await asyncio.sleep(1.5)
     while not conn.events.empty():
         ev = conn.events.get_nowait()
-        if ev.kind == "reset":
+        if ev is None or ev.kind == "reset":
             continue
         for line in lb.feed(ev.body, ev.end_body):
             ce = mp.parse_event_line(line)
@@ -812,9 +880,9 @@ async def protocol_media(account, kind: str, prompt: str,
                 conn, kind, full_prompt, all_refs,
                 timeout or _MEDIA_DEFAULT_TIMEOUT[kind], inline,
                 max_bytes or _MEDIA_DEFAULT_MAX_BYTES[kind],
-                allow_thumbnail)
+                allow_thumbnail, account_id=account_id)
         except Exception:
-            if conn.ws.state.name != "OPEN":
+            if getattr(conn, "dead", False) or ev_is_dead(conn):
                 _CONNS.pop(account_id, None)
             raise
 

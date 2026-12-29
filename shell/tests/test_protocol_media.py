@@ -346,6 +346,51 @@ class KernelOffline(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_async(pk.protocol_image(None, "x"))
 
+    def test_run_media_video_disconnect_reconnect_history(self):
+        """视频长等待断线：重连重订阅后靠 history 捞成品，不抛 close frame。"""
+        def history(body):
+            return 200, json.dumps({"chat_events": [
+                {"event": "message.user",
+                 "payload": {"node_id": history.node_id}},
+                {"event": "message.assistant", "payload": {"media": [
+                    {"type": "video", "path": "workspace/clip.mp4"}]}},
+            ]}).encode()
+
+        conn = FakeConn(unary_routes={("GET", "/chat/history"): history,
+                                      ("GET", "/fs/raw/"): (200, MP4)})
+        conn.dead = True
+        conn.dead_reason = "no close frame received or sent"
+        orig_send = conn.send_req
+
+        async def send_req(stream_id, verb, path, body=b""):
+            if path == "/chat/stream":
+                history.node_id = json.loads(body)["node_id"]
+            await orig_send(stream_id, verb, path, body)
+        conn.send_req = send_req
+
+        reconnected = []
+
+        async def fake_reconnect(c, account_id):
+            reconnected.append(account_id)
+            c.dead = False
+            c.dead_reason = ""
+        orig = pk._reconnect
+        pk._reconnect = fake_reconnect
+        try:
+            out = self.run_async(pk._run_media(
+                conn, "video", "跑", [], timeout=60, inline=True,
+                max_bytes=10 * 1024 * 1024, allow_thumbnail=False,
+                account_id="acc-1"))
+        finally:
+            pk._reconnect = orig
+        self.assertEqual(reconnected, ["acc-1"])
+        self.assertTrue(out["url"].startswith("data:video/mp4;base64,"))
+
+    def test_ws_keepalive_enabled(self):
+        src = Path(pk.__file__).read_text(encoding="utf-8")
+        self.assertIn('"ping_interval": 20', src)
+        self.assertNotIn('"ping_interval": None', src)
+
 
 if __name__ == "__main__":
     unittest.main()
