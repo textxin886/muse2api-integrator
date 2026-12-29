@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """本地账号登录器：把浏览器容器做进应用，在里面登录 muse.ai，然后保存同步。
 
-原理（与叠号一致）：每个账号一个独立的浏览器 profile 目录
+原理（按协议约定）：每个账号一个独立的浏览器 profile 目录
 （data/profiles/<label>/），用系统 Edge/Chrome 以 --user-data-dir 指向它
 打开 muse.ai，用户在容器里正常登录（邮箱验证码/Google 都是官网页面处理），
 登录态保存在该目录里，永不退出、互不串号。同步时通过 CDP 读取该

@@ -67,7 +67,7 @@ export const api = {
   resetKey: (confirm) => post("/api/settings/reset-key", { confirm }),
   saveSettings: (settings, queue) => req("/api/settings",
     { method: "PUT", body: JSON.stringify({ settings, queue }) }),
-  // 叠号式控制台（协议直连唯一通道）
+  // 多账号控制台（协议直连唯一通道）
   consoleChannels: () => req("/api/console/channels"),
   consoleAccounts: (sort = "quota") => req(`/api/console/accounts?sort=${sort}`),
   consoleSwitch: (body) => post("/api/console/switch", body),

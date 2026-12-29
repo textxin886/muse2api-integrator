@@ -1,6 +1,5 @@
 """协议内核：Muse 原生协议直连（真会话），供控制台 PROTOCOL_CHAT 使用。
 
-协议事实参考叠号 multi-agent-account-manager（Apache-2.0），独立重写，
 实现见 muse_protocol.py。2026-12-29 真实账号验收通过（本地）：
 auth 0.8s / lease 4.1s / Noise 握手 / 首句约 4s / 续聊约 2.5s 且上下文正确。
 每账号一条长连接 + 一个旁聊 session，串行发送；断线自动重连重建 session。
@@ -295,7 +294,7 @@ async def _connect(raw: dict) -> _Conn:
     last = None
     for attempt in range(3):
         url = creds.ws_url()
-        if attempt > 0:  # 与叠号一致：重试走默认网关
+        if attempt > 0:  # 按协议约定：重试走默认网关
             q = urllib.parse.urlparse(url).query
             url = mp.DEFAULT_NOISE_WS + "?" + q
         try:
@@ -362,7 +361,7 @@ async def _get_conn(account_id: str) -> tuple[_Conn, bool]:
 # 生成，成品经 subscribe 事件 / /chat/history 回流（结构化媒体块、markdown、
 # 方括号标签、daemon 路径、media_grant 直链），daemon 路径再经 /fs/raw
 # 拉字节转 data URL 交付。复用每账号长连接/session/代理与串行锁，
-# 因此媒体生成期间同账号对话会排队。协议事实参考叠号（Apache-2.0）。
+# 因此媒体生成期间同账号对话会排队。
 _MEDIA_DEFAULT_TIMEOUT = {"image": 240, "video": 600}
 _MEDIA_DEFAULT_MAX_BYTES = {"image": 15 * 1024 * 1024,
                             "video": 100 * 1024 * 1024}

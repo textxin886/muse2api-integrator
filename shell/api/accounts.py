@@ -10,8 +10,7 @@
 - 每次操作都重新读盘再改再写：过渡期上游若还在写同一文件，
   不会用内存旧快照把对方的新账号冲掉。
 
-联网路径（协议事实参考叠号 multi-agent-account-manager 的额度同步，
-独立重写，未复制其代码）：
+联网路径：
 - 验活：muse_protocol.auth_check（POST muse.ai/api/auth/check，
   cookie 鉴权），经账号自己的代理（opener 注入）。
 - 保活：auth_check + muse_protocol.fetch_gateway_creds

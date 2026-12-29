@@ -772,7 +772,7 @@ async def kernels_update(kid: str):
         raise HTTPException(502, f"更新失败: {e}")
 
 
-# ---- 叠号式控制台：多账号隔离 / 额度看板 / 群聊派活（协议直连唯一通道） ----
+# ---- 多账号控制台：多账号隔离 / 额度看板 / 群聊派活（协议直连唯一通道） ----
 async def _accounts_enriched() -> list:
     accts = pool.list_accounts()
     st = _proxy_state()

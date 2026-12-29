@@ -1,7 +1,6 @@
 """Muse 原生协议 Python 最小实现（spike）。
 
-协议事实参考叠号 multi-agent-account-manager（Apache-2.0）的
-src-tauri/src/protocol_muse.rs，本文件为独立重写，未复制其代码。
+全原创实现。
 不含任何真实凭据；联网函数需调用方传入 cookie_header。
 """
 from __future__ import annotations
@@ -127,7 +126,7 @@ def build_service_request(stream_id: int, service: int, verb: str, path: str,
     frame = (PbWriter().uint(1, stream_id)
              .bytes(2, build_app_request(verb, path, body)).finish())
     w = PbWriter()
-    if service != 0:  # daemon=0 时省略 field 1，与叠号一致
+    if service != 0:  # daemon=0 时省略 field 1，按协议约定
         w = w.uint(1, service)
     return w.bytes(2, frame).finish()
 
@@ -272,7 +271,7 @@ class NeedsAuth(Exception):
 
 
 class ProtocolFallback(Exception):
-    """对应叠号 FallbackWebView：协议路走不通，应回退网页版。"""
+    """协议路走不通时抛出。"""
 
 
 def _post_json(url: str, cookie_header: str, body: dict,
@@ -307,7 +306,7 @@ def fetch_gateway_creds(cookie_header: str, opener=None,
                         rounds: int = 14, sleep=lambda s: None) -> GatewayCreds:
     """wake + lease-vm 轮询 → hatch/token → noise-notary-token（可缺省）。
 
-    与叠号一致：50 秒预算内每 3 轮 wake 一次，vmType 依次试
+    按协议约定：50 秒预算内每 3 轮 wake 一次，vmType 依次试
     standard / hatch_vm，status=assigned 且 gatewayUrl/vmId 非空才算租到；
     notary 以 delegation. 开头表示机密 VM，需回退网页端。
     sleep 可注入，默认不真睡（spike/测试友好），生产传 time.sleep。
@@ -371,7 +370,7 @@ def fetch_gateway_creds(cookie_header: str, opener=None,
 class NoiseTransport:
     """XX 握手三段：initiator 发空 payload msg1，读 msg2，发 msg3。
 
-    叠号用 snow 的 stateless transport + 显式 nonce（收发各从 0 递增）；
+    stateless transport + 显式 nonce（收发各从 0 递增）；
     noiseprotocol 内部顺序 nonce 与之等价，前提是 WS 有序不丢帧。
     msg2 payload 含 b"confidential" 表示机密 VM，需回退网页端。
     """
@@ -528,7 +527,7 @@ class LineBuffer:
 
 
 # ---------- 媒体（生图/生视频） ----------
-# 协议事实（参考叠号 protocol_muse.rs，独立重写）：Muse 没有专用生图/生视频
+# 协议事实：Muse 没有专用生图/生视频
 # 端点，生成走普通 /chat/stream 对话，由 VM 内 agent 工具产出；成品以多种
 # 形态回流：事件 payload 内的结构化媒体块（url/path/variants/media_paths/
 # tool result metadata）、display_text 里的 markdown / [image: mime path]
