@@ -113,6 +113,60 @@ def ensure_kernel(env: dict) -> bool:
         return False
 
 
+def _retry(label, fn, tries=3):
+    for i in range(1, tries+1):
+        try:
+            if fn(): return True
+        except Exception as e:
+            print(f"[launcher] {label} 第{i}次失败: {e}")
+        if i < tries: time.sleep(3*i)
+    print(f"[launcher] {label} 下载失败，请联网后重启重试（或在工作台内核管理页手动下载）")
+    return False
+
+def ensure_pip_kernel(env, manifest):
+    venv = ROOT / manifest.get("path", "venv-cleanup")
+    py = venv / ("Scripts/python.exe" if IS_WIN else "bin/python")
+    pkg = manifest.get("package") or manifest["id"]
+    if py.exists():
+        r = subprocess.run([str(py), "-c", f"import importlib.metadata as m; m.version({pkg!r})"], env=env, capture_output=True)
+        if r.returncode == 0: return True
+    def go():
+        if not py.exists():
+            subprocess.run([str(python_exe()), "-m", "venv", str(venv)], env=env, check=True)
+        subprocess.run([str(py), "-m", "pip", "install", "--upgrade", "pip", pkg], env=env, check=True)
+        return py.exists()
+    return _retry(manifest.get("name", pkg), go)
+
+def ensure_all_kernels(env) -> bool:
+    """首次运行自动下载全部内核与技能清单，逐个重试。upstream 必需，其余失败不阻断启动。"""
+    ok = True; results = {}
+    for mf in sorted((ROOT / "kernels").glob("*/kernel.json")):
+        m = json.loads(mf.read_text(encoding="utf-8"))
+        t = m.get("type")
+        if t == "git":
+            r = _retry(m.get("name", m["id"]), lambda: ensure_kernel(env))
+            ok = ok and r
+        elif t == "pip":
+            r = ensure_pip_kernel(env, m)
+        else:
+            r = (ROOT / m.get("path", "")).exists()
+            if not r: print(f"[launcher] 本地内核缺失: {m.get('name')}")
+        results[m["id"]] = r
+        print(f"[launcher] 内核 {m.get('name', m['id'])}: {'就绪' if r else '未就绪'}")
+    for sf in sorted((ROOT / "skills").glob("*/skill.json")):
+        if sf.parent.name.startswith("_"): continue
+        m = json.loads(sf.read_text(encoding="utf-8"))
+        deps = m.get("dependencies") or []
+        r = True
+        if deps:
+            r = _retry(f"技能 {m.get('name')} 依赖", lambda deps=deps: subprocess.run([str(python_exe()), "-m", "pip", "install", *deps], env=env).returncode == 0)
+        results["skill:" + m.get("name", sf.parent.name)] = r
+        print(f"[launcher] 技能 {m.get('name')}: {'就绪' if r else '依赖未装'}")
+    try:
+        (ROOT / "data" / ".kernels-ready.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
+    except OSError: pass
+    return ok
+
 def wait_health(url: str, timeout: int = 60) -> bool:
     end = time.time() + timeout
     while time.time() < end:
@@ -158,7 +212,7 @@ def main() -> int:
     env = portable_env()
     check_update_async()
     vals = ensure_env_file()
-    if not ensure_kernel(env):
+    if not ensure_all_kernels(env):
         return 1
     py = str(python_exe())
     env.update({

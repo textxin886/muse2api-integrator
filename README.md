@@ -210,3 +210,5 @@ docker compose up -d
 # 或 docker run -d -p 18610:18610 -v ./data:/app/data ghcr.io/textxin886/muse2api-integrator:latest
 ```
 打开 http://127.0.0.1:18610 ，管理密钥首次运行日志打印（docker logs muse2api-integrator）。
+
+> 首次运行自动下载全部内核与技能：upstream（git）、muse-cli（pip 装 venv-cleanup）、skills 清单依赖，逐个重试 3 次，失败有提示可重启重试或内核管理页手动下载。绿色包/Docker/源码启动器统一走此逻辑。
