@@ -185,6 +185,97 @@ async def account_jobs():
     return {"jobs": list(_JOBS.values())}
 
 
+# ---- 生成后台任务：生图/生视频/聊天生成耗时几十秒到几分钟，
+# 同步长请求会被 nginx 反代超时掐成 504、服务重启掐成 502。
+# 改后台任务：接口立刻返回 task_id，前端轮询 /api/gen/task/{id}。
+# 任务落盘，重启时还在跑的标记中断（不假装完成），结果保留最近 100 条。
+GEN_JOBS_FILE = ROOT / "data" / "gen_jobs.json"
+
+
+def _load_gen_jobs() -> dict[str, dict]:
+    try:
+        d = json.loads(GEN_JOBS_FILE.read_text(encoding="utf-8"))
+        out = {}
+        for t in d.get("tasks") or []:
+            if t.get("status") == "running":
+                t["status"] = "failed"
+                t["error"] = "服务重启，生成中断，请重试"
+                t["finished_at"] = int(time.time())
+            out[t["id"]] = t
+        return out
+    except Exception:
+        return {}
+
+
+_GEN_JOBS: dict[str, dict] = _load_gen_jobs()
+
+
+def _save_gen_jobs() -> None:
+    try:
+        GEN_JOBS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tasks = sorted(_GEN_JOBS.values(),
+                       key=lambda t: t["created_at"])[-100:]
+        tmp = GEN_JOBS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"tasks": tasks}, ensure_ascii=False),
+                       encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, GEN_JOBS_FILE)
+    except Exception:
+        pass
+
+
+def _start_gen_job(kind: str, coro_factory) -> dict:
+    """立刻返回任务号；coro_factory() 在后台跑，结果/错误落任务记录。"""
+    tid = uuid.uuid4().hex[:12]
+    job = {"id": tid, "task_id": tid, "kind": kind, "status": "running",
+           "created_at": int(time.time()), "finished_at": None,
+           "result": None, "error": ""}
+    _GEN_JOBS[tid] = job
+    _save_gen_jobs()
+
+    async def run():
+        try:
+            job["result"] = await coro_factory()
+            job["status"] = "done"
+        except HTTPException as e:
+            job["status"] = "failed"
+            job["error"] = str(e.detail)[:300]
+        except Exception as e:
+            job["status"] = "failed"
+            job["error"] = str(e)[:300] or "生成失败，请重试"
+        job["finished_at"] = int(time.time())
+        _save_gen_jobs()
+
+    asyncio.create_task(run())
+    return {"ok": True, "async": True, "id": tid, "task_id": tid,
+            "kind": kind, "status": "running"}
+
+
+def _gen_job_view(tid: str) -> dict | None:
+    job = _GEN_JOBS.get(tid)
+    if not job:
+        return None
+    out = {"id": tid, "task_id": tid, "kind": job.get("kind"),
+           "status": job.get("status"),
+           "elapsed_s": (job.get("finished_at") or int(time.time()))
+           - job.get("created_at", int(time.time())),
+           "error": job.get("error") or ""}
+    if job.get("status") == "done":
+        out["result"] = job.get("result")
+    return out
+
+
+@app.get("/api/gen/task/{task_id}")
+async def gen_task(task_id: str):
+    view = _gen_job_view(task_id)
+    if view is None:
+        raise HTTPException(404, "任务不存在（可能已过期清理）")
+    return view
+
+
 @app.post("/api/accounts/{aid}/test")
 async def account_test(aid: str):
     if not pool.get_account(aid):
@@ -599,7 +690,11 @@ async def group_chat(body: GroupChat):
             return {"name": m.name, "reply": reply}
         except Exception as e:
             return {"name": m.name, "error": str(e)[:300]}
-    return {"replies": await asyncio.gather(*(one(m) for m in body.members))}
+
+    async def run():
+        return {"replies": await asyncio.gather(
+            *(one(m) for m in body.members))}
+    return _start_gen_job("chat_group", run)
 
 
 @app.post("/api/chat/single")
@@ -610,9 +705,12 @@ async def single_chat(body: SingleChat):
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
-    reply = await _wrap(protocol_kernel.protocol_chat(
-        account, _member_messages(body.member, body.history, body.message)))
-    return {"name": body.member.name, "reply": reply}
+    async def run():
+        reply = await protocol_kernel.protocol_chat(
+            account, _member_messages(body.member, body.history,
+                                      body.message))
+        return {"name": body.member.name, "reply": reply}
+    return _start_gen_job("chat_single", run)
 
 
 @app.get("/api/ledger")
@@ -693,8 +791,12 @@ async def canvas_image(body: CanvasImage):
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
-    r = await _wrap(protocol_kernel.protocol_image(account, body.prompt, refs=body.refs or None))
-    return await _localize_result(r)
+
+    async def run():
+        r = await protocol_kernel.protocol_image(
+            account, body.prompt, refs=body.refs or None)
+        return await _localize_result(r)
+    return _start_gen_job("canvas_image", run)
 
 
 @app.post("/api/canvas/video")
@@ -703,29 +805,39 @@ async def canvas_video(body: CanvasVideo):
         raise HTTPException(400, "提示词为空")
     if agnes.is_agnes_model(body.model):
         refs = ([body.first_frame] if body.first_frame else []) + list(body.refs or [])
-        try:
-            return await agnes.agnes_video(body.prompt, refs=refs,
-                                           ratio=body.ratio or "16:9",
-                                           dur=body.dur or 10)
-        except agnes.AgnesError as e:
-            raise HTTPException(502, str(e)[:300])
+
+        async def run_agnes():
+            try:
+                return await agnes.agnes_video(
+                    body.prompt, refs=refs, ratio=body.ratio or "16:9",
+                    dur=body.dur or 10)
+            except agnes.AgnesError as e:
+                raise HTTPException(502, str(e)[:300])
+        return _start_gen_job("canvas_video", run_agnes)
     account = _pick_account()
     if not account:
         raise HTTPException(503, "没有可用账号")
-    r = await _wrap(protocol_kernel.protocol_video(account, body.prompt, first_frame=body.first_frame, refs=body.refs or None))
-    return await _localize_result(r)
+
+    async def run():
+        r = await protocol_kernel.protocol_video(
+            account, body.prompt, first_frame=body.first_frame,
+            refs=body.refs or None)
+        return await _localize_result(r)
+    return _start_gen_job("canvas_video", run)
 
 
 @app.get("/api/canvas/task/{task_id}")
 async def canvas_task(task_id: str):
-    # 画布生视频是同步接口，结果直接随响应返回，没有异步任务；
-    # 这里查不到就明确报 failed，前端轮询立即停，不假装 completed 空等。
+    # 画布生成是后台任务，前端轮询这里（同 /api/gen/task）。
+    view = _gen_job_view(task_id)
+    if view is not None:
+        return view
     t = console.get_task(task_id)
     if t:
         return {"id": task_id, "status": t.get("status") or "failed",
                 "result": t.get("summary") or ""}
     return {"id": task_id, "status": "failed",
-            "error": "任务不存在（生视频为同步生成，结果在生成响应里）"}
+            "error": "任务不存在（可能已过期清理）"}
 
 
 @app.get("/api/canvas/workflow")
@@ -1010,16 +1122,25 @@ async def console_chat(body: dict):
     now = int(time.time() * 1000)
     user_msg = {"role": "user", "content": message, "at": now,
                 "media": [{"kind": "image", "url": u} for u in attachments]}
-    try:
-        r = await console.chat_via_channel(
-            None, account, msgs, scope="private", attachments=attachments)
-    except console.ProtocolNotReady as e:
-        raise HTTPException(503, str(e))
-    console.append_private(account["id"], [
-        user_msg,
-        {"role": "assistant", "content": r["reply"],
-         "media": r.get("media") or [], "at": int(time.time() * 1000)}])
-    return {"account_id": account["id"], **r}
+    # 后台任务：生图/生视频/长对话都不占长连接，防网关 504。
+    # 用户消息先落盘，助手回复完成后再追加，刷新页面记录不丢。
+    console.append_private(account["id"], [user_msg])
+
+    async def run():
+        try:
+            r = await console.chat_via_channel(
+                None, account, msgs, scope="private",
+                attachments=attachments)
+        except console.ProtocolNotReady as e:
+            raise HTTPException(503, str(e))
+        for m in r.get("media") or []:  # 媒体转存本地，任务记录不塞 data URL
+            if m.get("url"):
+                m["url"] = await localize_media(m["url"])
+        console.append_private(account["id"], [
+            {"role": "assistant", "content": r["reply"],
+             "media": r.get("media") or [], "at": int(time.time() * 1000)}])
+        return {"account_id": account["id"], **r}
+    return _start_gen_job("console_chat", run)
 
 
 @app.get("/api/console/groups")

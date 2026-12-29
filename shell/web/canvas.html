@@ -271,6 +271,24 @@ async function api(path,opt){let r;
  if(!r.ok)throw new Error(friendlyErr(r.status,await r.text().catch(()=>"")));
  return r.json()}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});
+/* 生成走后台任务+轮询：长生成不占长连接，防网关 504/重启 502。
+   轮询瞬时失败（502/断网）容忍重试，任务真失败才报错。 */
+async function postGen(path,body,onTick){
+ const r=await post(path,body);
+ const tid=r&&(r.task_id||r.id);
+ if(!tid||r.status!=="running")return r;
+ const t0=Date.now();let fails=0;
+ for(let i=0;i<400;i++){
+  await new Promise(s=>setTimeout(s,3000));
+  let t;
+  try{t=await api("/api/gen/task/"+encodeURIComponent(tid));fails=0}
+  catch(e){if(++fails>20)throw e;continue}
+  const sec=Math.round((Date.now()-t0)/1000);
+  if(onTick)onTick(sec,t);
+  if(t.status==="done")return t.result;
+  if(t.status==="failed")throw new Error(t.error||"生成失败，请重试");
+ }
+ throw new Error("生成超时（已等 20 分钟），请稍后在历史结果查看或重试")}
 const isVideo=u=>/\.(mp4|webm|mov)(\?|$)/i.test(u||"")||/^data:video/.test(u||"");
 function mediaHtml(u,cls="media"){return isVideo(u)
   ?`<video class="${cls}" src="${esc(u)}" controls playsinline preload="metadata"
@@ -847,22 +865,18 @@ async function runNode(n){
  try{
   let url="";
   const mode=n.type==="gen"?n.mode:n.type;
+  const tick=sec=>{n.result="生成中…已等 "+sec+" 秒（后台任务，可离开页面）";render()};
   if(mode==="image"){
-   const r=await post("/api/canvas/image",{prompt,refs});url=findUrl(r);
+   const r=await postGen("/api/canvas/image",{prompt,refs},tick);url=findUrl(r);
   }else if(mode==="video"){
-   const r=await post("/api/canvas/video",
+   const r=await postGen("/api/canvas/video",
      {prompt,first_frame:refs[0]||null,refs:refs.slice(1),
-      model:n.model||null,ratio:n.ratio||null,dur:Number(n.dur)||null});
-   url=findUrl(r);const tid=r.id||r.task_id||r.data?.id;
-   if(!url&&tid)for(let i=0;i<160;i++){
-     await new Promise(s=>setTimeout(s,5000));
-     const t=await api("/api/canvas/task/"+encodeURIComponent(tid));
-     url=findUrl(t);n.result="任务 "+tid+" 状态："+(t.status||"处理中");render();
-     if(url||/fail|error|cancel/i.test(t.status||""))break}
-  }else{ /* text / audio：走协议对话 */
-   const r=await post("/api/chat/single",{member:{name:"画布助理",
+      model:n.model||null,ratio:n.ratio||null,dur:Number(n.dur)||null},tick);
+   url=findUrl(r);
+  }else{ /* text / audio：走协议对话（同样后台任务） */
+   const r=await postGen("/api/chat/single",{member:{name:"画布助理",
      role:mode==="audio"?"你是配音导演，输出配音脚本与声音设计。":"你是分镜编剧。"},
-     message:prompt,history:[]});
+     message:prompt,history:[]},tick);
    n.result=r.reply||"服务返回异常，请重试";
   }
   if(url){n.media=url;n.history=[...(n.history||[]),url];
@@ -1107,7 +1121,7 @@ async function agentSend(){const text=$("ainput").value.trim();
  if(agentLocalAction(text)){agentBusy=false;return}
  const wait=agentLog("ai","思考中…");
  try{const summary=ws().nodes.map(n=>`${n.title}(${n.type})`).join("、");
-  const r=await post("/api/chat/single",{member:{name:"画布小助理",
+  const r=await postGen("/api/chat/single",{member:{name:"画布小助理",
    role:"你是 Muse 专业画布的创作助理，帮用户做分镜、提示词与画布编排。当前画布节点："+summary},
    message:text,history:agentHist.slice(-8)});
   wait.textContent=r.reply||"（无回复）";

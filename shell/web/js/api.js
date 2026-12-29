@@ -43,6 +43,25 @@ const seg = (id) => encodeURIComponent(String(id));
 const post = (path, body = {}) =>
   req(path, { method: "POST", body: JSON.stringify(body) });
 
+// 生成/聊天走后台任务：接口立刻返回 task_id，这里轮询到完成再返回结果，
+// 长生成不占长连接，防网关 504。轮询瞬时失败容忍重试。
+async function postTask(path, body = {}) {
+  const r = await post(path, body);
+  const tid = r && (r.task_id || r.id);
+  if (!tid || r.status !== "running") return r;
+  let fails = 0;
+  for (let i = 0; i < 400; i++) {
+    await new Promise((s) => setTimeout(s, 3000));
+    let t;
+    try { t = await req(`/api/gen/task/${seg(tid)}`); fails = 0; }
+    catch (e) { if (++fails > 20) throw e; continue; }
+    if (t.status === "done") return t.result;
+    if (t.status === "failed")
+      throw new Error(t.error || "生成失败，请重试");
+  }
+  throw new Error("生成超时（已等 20 分钟），请稍后刷新查看记录");
+}
+
 export const api = {
   authStatus: () => req("/api/auth/status"),
   authSetup: (password, remember) => post("/api/auth/setup", { password, remember }),
@@ -56,9 +75,9 @@ export const api = {
   accountJobs: () => req("/api/accounts/jobs"),
   refreshQuota: (id) => post(`/api/accounts/${seg(id)}/quota`),
   chatGroup: (members, message, history) =>
-    post("/api/chat", { members, message, history }),
+    postTask("/api/chat", { members, message, history }),
   chatSingle: (member, message, history) =>
-    post("/api/chat/single", { member, message, history }),
+    postTask("/api/chat/single", { member, message, history }),
   ledger: () => req("/api/ledger"),
   saveLedger: (notes) =>
     req("/api/ledger", { method: "PUT", body: JSON.stringify({ notes }) }),
@@ -96,7 +115,7 @@ export const api = {
   consoleQuota: () => req("/api/console/quota"),
   consoleQuotaRefresh: () => post("/api/console/quota/refresh"),
   consoleChat: (account_id, message, history, attachments = []) =>
-    post("/api/console/chat", { account_id, message, history, attachments }),
+    postTask("/api/console/chat", { account_id, message, history, attachments }),
   consoleChatHistory: (id) => req(`/api/console/chat/${seg(id)}`),
   consoleChatClear: (id) => post(`/api/console/chat/${seg(id)}/clear`),
   consoleGroups: () => req("/api/console/groups"),
