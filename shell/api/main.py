@@ -861,6 +861,26 @@ async def console_quota_refresh():
             "note": "后台刷新，查 /api/accounts/jobs，完成后重新拉看板"}
 
 
+def _clean_attachments(body: dict) -> list[str]:
+    out = []
+    for u in (body.get("attachments") or [])[:4]:
+        if isinstance(u, str) and len(u) <= 3_000_000 and (
+                u.startswith("data:image/") or u.startswith("http")):
+            out.append(u)
+    return out
+
+
+@app.get("/api/console/chat/{aid}")
+async def console_chat_history(aid: str):
+    return {"account_id": aid, **console.get_private_chat(aid)}
+
+
+@app.post("/api/console/chat/{aid}/clear")
+async def console_chat_clear(aid: str):
+    console.clear_private(aid)
+    return {"ok": True}
+
+
 @app.post("/api/console/chat")
 async def console_chat(body: dict):
     accts = await _accounts_enriched()
@@ -868,12 +888,27 @@ async def console_chat(body: dict):
                    None)
     if not account:
         raise HTTPException(404, "账号不存在")
-    msgs = list(body.get("history") or [])
-    msgs.append({"role": "user", "content": body.get("message") or ""})
+    message = (body.get("message") or "").strip()
+    if not message:
+        raise HTTPException(400, "消息为空")
+    attachments = _clean_attachments(body)
+    stored = console.get_private_chat(account["id"]).get("messages") or []
+    msgs = [{"role": m["role"], "content": m.get("content") or ""}
+            for m in stored if m.get("role") in ("user", "assistant")
+            and not m.get("error")]
+    msgs.append({"role": "user", "content": message})
+    now = int(time.time() * 1000)
+    user_msg = {"role": "user", "content": message, "at": now,
+                "media": [{"kind": "image", "url": u} for u in attachments]}
     try:
-        r = await console.chat_via_channel(None, account, msgs)
+        r = await console.chat_via_channel(
+            None, account, msgs, scope="private", attachments=attachments)
     except console.ProtocolNotReady as e:
         raise HTTPException(503, str(e))
+    console.append_private(account["id"], [
+        user_msg,
+        {"role": "assistant", "content": r["reply"],
+         "media": r.get("media") or [], "at": int(time.time() * 1000)}])
     return {"account_id": account["id"], **r}
 
 
@@ -955,7 +990,8 @@ async def console_group_task(gid: str, body: dict):
     accts = await _accounts_enriched()
     task = console.start_group_task(
         None, group, accts, message, mode, relay_limit=relay_limit,
-        kind=kind, source_task_id=str(body.get("source_task_id") or ""))
+        kind=kind, source_task_id=str(body.get("source_task_id") or ""),
+        attachments=_clean_attachments(body))
     return task
 
 

@@ -68,8 +68,10 @@ export const api = {
   consoleSwitch: (body) => post("/api/console/switch", body),
   consoleQuota: () => req("/api/console/quota"),
   consoleQuotaRefresh: () => post("/api/console/quota/refresh"),
-  consoleChat: (account_id, message, history) =>
-    post("/api/console/chat", { account_id, message, history }),
+  consoleChat: (account_id, message, history, attachments = []) =>
+    post("/api/console/chat", { account_id, message, history, attachments }),
+  consoleChatHistory: (id) => req(`/api/console/chat/${id}`),
+  consoleChatClear: (id) => post(`/api/console/chat/${id}/clear`),
   consoleGroups: () => req("/api/console/groups"),
   consoleGroupCreate: (name, members) =>
     post("/api/console/groups", { name, members }),

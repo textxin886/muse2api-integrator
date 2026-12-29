@@ -26,7 +26,9 @@ class GroupModeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self._groups_file = console.GROUPS_FILE
+        self._tasks_file = console.TASKS_FILE
         console.GROUPS_FILE = Path(self.tmp.name) / "groups.json"
+        console.TASKS_FILE = Path(self.tmp.name) / "group_tasks.json"
         console._TASKS.clear()
         self.calls = []
         self._chat = console.PROTOCOL_CHAT
@@ -38,6 +40,7 @@ class GroupModeTest(unittest.TestCase):
     def tearDown(self):
         console.PROTOCOL_CHAT = self._chat
         console.GROUPS_FILE = self._groups_file
+        console.TASKS_FILE = self._tasks_file
         console._TASKS.clear()
         self.tmp.cleanup()
 

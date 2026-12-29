@@ -19,12 +19,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 GROUPS_FILE = ROOT / "data" / "groups.json"
 CONSOLE_FILE = ROOT / "data" / "console.json"
+CHATS_FILE = ROOT / "data" / "chats.json"
+TASKS_FILE = ROOT / "data" / "group_tasks.json"
 
 # 协议内核：2026-12-29 真实账号验收通过后接入（protocol_kernel）
 try:
     from api.protocol_kernel import protocol_chat as PROTOCOL_CHAT
+    from api.protocol_kernel import protocol_media as PROTOCOL_MEDIA
+    from api.protocol_kernel import reset_session as RESET_SESSION
 except Exception:  # 缺 noiseprotocol/websockets 时明确未接入，不回退无头
     PROTOCOL_CHAT = None
+    PROTOCOL_MEDIA = None
+    RESET_SESSION = None
 
 _MULT = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
 
@@ -168,6 +174,55 @@ def save_console_state(st: dict) -> None:
     _save(CONSOLE_FILE, st)
 
 
+# ---- 私聊记录落盘：刷新/重启恢复，session 由 protocol_kernel 落盘 ----
+def load_chats() -> dict:
+    d = _load(CHATS_FILE, {"accounts": {}})
+    return d.get("accounts") or {}
+
+
+def get_private_chat(account_id: str) -> dict:
+    return load_chats().get(account_id) or {"messages": []}
+
+
+def append_private(account_id: str, msgs: list[dict]) -> dict:
+    chats = load_chats()
+    cur = chats.get(account_id) or {"messages": []}
+    cur["messages"] = (cur.get("messages") or []) + msgs
+    cur["messages"] = cur["messages"][-200:]
+    cur["updated_at"] = int(time.time())
+    chats[account_id] = cur
+    _save(CHATS_FILE, {"accounts": chats})
+    return cur
+
+
+def clear_private(account_id: str) -> None:
+    chats = load_chats()
+    chats.pop(account_id, None)
+    _save(CHATS_FILE, {"accounts": chats})
+    if RESET_SESSION:
+        try:
+            RESET_SESSION(account_id, "private")
+        except Exception:
+            pass
+
+
+_MEDIA_RE = re.compile(
+    r"^\s*(?:/(?:生图|图片|image)|(?:生成图片|生图|画一张|画个))\s*[:：]?\s*(.+)$"
+    r"|^\s*(?:/(?:生视频|视频|video)|(?:生成视频|生视频))\s*[:：]?\s*(.+)$",
+    re.S)
+
+
+def parse_media_command(text: str) -> tuple[str, str] | None:
+    """聊天内生图/生视频指令：/生图 xxx、生成图片 xxx、/生视频 xxx。"""
+    text = re.sub(r"^\s*(?:@\S+\s+)+", "", text or "")  # 群聊 @成员 前缀
+    m = _MEDIA_RE.match(text)
+    if not m:
+        return None
+    if m.group(1):
+        return "image", m.group(1).strip()
+    return "video", (m.group(2) or "").strip()
+
+
 def channel_status() -> dict:
     return {
         "default_channel": "protocol",
@@ -187,12 +242,40 @@ class ProtocolNotReady(RuntimeError):
 
 async def chat_via_channel(adapter, account: dict | None,
                            messages: list[dict],
-                           channel: str = "protocol") -> dict:
-    """唯一对话通道：协议直连。未接入明确报错，不回退无头。"""
+                           channel: str = "protocol",
+                           scope: str = "private",
+                           attachments: list | None = None) -> dict:
+    """唯一对话通道：协议直连。生图/生视频指令走媒体通道，
+    结果 media 列表随回复返回，前端气泡内显示可下载。"""
     if PROTOCOL_CHAT is None:
         raise ProtocolNotReady("协议内核验收接入中，控制台对话待协议通道开通")
-    text = await PROTOCOL_CHAT(account, messages)
-    return {"reply": text, "channel_used": "protocol", "fallback": False}
+    last = next((m.get("content") or "" for m in reversed(messages)
+                 if m.get("role") == "user"), "")
+    cmd = parse_media_command(last)
+    if cmd and PROTOCOL_MEDIA is not None:
+        kind, prompt = cmd
+        r = await PROTOCOL_MEDIA(account, kind, prompt,
+                                 refs=list(attachments or []) or None,
+                                 scope=scope)
+        media = [{"kind": m.get("kind") or kind, "url": m.get("url") or "",
+                   "mime_type": m.get("mime_type") or "",
+                   "name": m.get("name") or ""}
+                  for m in (r.get("media") or []) if m.get("url")]
+        if not media and r.get("url"):
+            media = [{"kind": kind, "url": r["url"],
+                       "mime_type": r.get("mime_type") or "",
+                       "name": r.get("name") or ""}]
+        label = "图片" if kind == "image" else "视频"
+        return {"reply": r.get("text") or f"已生成{label}",
+                "media": media, "channel_used": "protocol",
+                "fallback": False}
+    try:
+        text = await PROTOCOL_CHAT(account, messages, scope=scope,
+                                   attachments=attachments)
+    except TypeError:  # 测试假通道旧签名
+        text = await PROTOCOL_CHAT(account, messages)
+    return {"reply": text, "media": [], "channel_used": "protocol",
+            "fallback": False}
 
 
 def _reply_text(resp: dict) -> str:
@@ -211,7 +294,25 @@ def _reply_text(resp: dict) -> str:
 #          其余成员并行执行，最后指挥官汇总成结论。
 # kind="conclude" 沉淀本轮结论：指挥官只读上一轮各成员回复，汇总成一条结论消息。
 GROUP_MODES = ("parallel", "review", "relay", "commander")
-_TASKS: dict[str, dict] = {}
+
+
+def _load_tasks() -> dict[str, dict]:
+    d = _load(TASKS_FILE, {"tasks": []})
+    out = {}
+    for t in d.get("tasks") or []:
+        if t.get("status") == "running":  # 重启时还在跑的标记中断
+            t["status"] = "failed"
+            t["summary"] = "服务重启，任务中断"
+        out[t["id"]] = t
+    return out
+
+
+_TASKS: dict[str, dict] = _load_tasks()
+
+
+def _save_tasks() -> None:
+    tasks = sorted(_TASKS.values(), key=lambda t: t["created_at"])[-200:]
+    _save(TASKS_FILE, {"tasks": tasks})
 
 
 def list_tasks() -> list[dict]:
@@ -227,6 +328,7 @@ def clear_group_tasks(gid: str) -> int:
     ids = [tid for tid, t in _TASKS.items() if t.get("group_id") == gid]
     for tid in ids:
         del _TASKS[tid]
+    _save_tasks()
     return len(ids)
 
 
@@ -247,7 +349,9 @@ def _mentioned_in_reply(text: str, members: list[dict],
 
 async def _member_reply(adapter, member: dict, accounts_by_id: dict,
                         history: list[dict], message: str,
-                        channel: str, kind: str = "") -> dict:
+                        channel: str, kind: str = "",
+                        scope: str = "private",
+                        attachments: list | None = None) -> dict:
     account = accounts_by_id.get(member.get("account_id"))
     msgs = [{"role": "system",
              "content": f"你是群成员「{member.get('label')}」。"
@@ -260,8 +364,10 @@ async def _member_reply(adapter, member: dict, accounts_by_id: dict,
             "role_label": (member.get("role") or "").strip(),
             "kind": kind, "at": int(time.time())}
     try:
-        r = await chat_via_channel(adapter, account, msgs, channel)
+        r = await chat_via_channel(adapter, account, msgs, channel,
+                                   scope=scope, attachments=attachments)
         return {**base, "status": "done", "reply": r["reply"],
+                "media": r.get("media") or [],
                 "channel_used": r["channel_used"],
                 "fallback": r["fallback"],
                 "elapsed_s": round(time.time() - t0, 1)}
@@ -277,7 +383,8 @@ def _done_count(replies: list[dict]) -> int:
 def start_group_task(adapter, group: dict, accounts: list[dict],
                      message: str, mode: str = "parallel",
                      channel: str = "protocol", relay_limit: int = 2,
-                     kind: str = "", source_task_id: str = "") -> dict:
+                     kind: str = "", source_task_id: str = "",
+                     attachments: list | None = None) -> dict:
     if mode not in GROUP_MODES:
         mode = "parallel"
     relay_limit = max(1, min(3, int(relay_limit or 2)))
@@ -288,15 +395,24 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
             "relay_limit": relay_limit if mode == "relay" else None,
             "channel": channel, "message": message,
             "status": "running", "created_at": int(time.time()),
-            "finished_at": None, "replies": [], "summary": ""}
+            "finished_at": None, "replies": [], "summary": "",
+            "attachments": [{"kind": "image", "url": u}
+                             for u in (attachments or [])]}
     _TASKS[task["id"]] = task
+    _save_tasks()
     by_id = {a.get("id"): a for a in accounts}
-    history = [{"role": "user", "content": h.get("message", "")}
-               for h in (group.get("history") or [])[-10:]]
+    scope = f"group:{group.get('id')}"
+    history = []
+    for h in (group.get("history") or [])[-10:]:
+        history.append({"role": "user", "content": h.get("message", "")})
+        for r in h.get("replies") or []:
+            if r.get("reply"):
+                history.append({"role": "assistant",
+                                "content": f"【{r.get('label')}】{r['reply']}"})
 
     async def run_parallel():
         rs = await asyncio.gather(*(
-            _member_reply(adapter, m, by_id, history, message, channel)
+            _member_reply(adapter, m, by_id, history, message, channel, scope=scope, attachments=attachments)
             for m in targets))
         task["replies"] = list(rs)
         task["summary"] = f"并行 {_done_count(rs)}/{len(rs)} 完成"
@@ -315,7 +431,8 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
                           f"请评审上面的方案：指出问题与遗漏，"
                           f"然后给出你改进后的完整版本，不要只重复前文。")
             r = await _member_reply(adapter, m, by_id, history, prompt,
-                                    channel, kind="review")
+                                    channel, kind="review", scope=scope,
+                                    attachments=attachments)
             r["hop"] = i + 1
             chain.append(r)
             task["replies"] = list(chain)  # 边跑边露，前端轮询能看到进度
@@ -337,7 +454,8 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
                 f"不需要就不要 @ 任何人。")
             rs = await asyncio.gather(*(
                 _member_reply(adapter, m, by_id, history, prompt, channel,
-                              kind="relay")
+                              kind="relay", scope=scope,
+                              attachments=attachments)
                 for m in current))
             for r in rs:
                 r["hop"] = hops
@@ -362,7 +480,8 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
         commander, workers = targets[0], targets[1:]
         if not workers:  # 只 @ 了指挥官一人：他直接作答
             r = await _member_reply(adapter, commander, by_id, history,
-                                    message, channel, kind="commander")
+                                    message, channel, kind="commander",
+                                    scope=scope, attachments=attachments)
             task["replies"] = [r]
             task["summary"] = f"指挥官 {commander.get('label')} 直接作答"
             return
@@ -370,13 +489,14 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
             adapter, commander, by_id, history,
             f"指挥官任务：{message}\n先拆解并给每位成员分工，"
             f"成员：{[w.get('label') for w in workers]}", channel,
-            kind="commander")
+            kind="commander", scope=scope, attachments=attachments)
         task["replies"].append(plan)
         rs = await asyncio.gather(*(
             _member_reply(adapter, w, by_id, history,
                           f"总任务：{message}\n指挥官分工："
                           f"{plan.get('reply') or plan.get('error') or ''}\n"
-                          f"只完成分给你的部分并汇报结果。", channel)
+                          f"只完成分给你的部分并汇报结果。", channel,
+                          scope=scope, attachments=attachments)
             for w in workers))
         task["replies"].extend(rs)
         done = [r for r in rs if r["status"] == "done"]
@@ -388,7 +508,8 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
                 adapter, commander, by_id, history,
                 f"你是指挥官。总任务：{message}\n\n成员汇报：\n{report}\n\n"
                 f"请汇总成最终结论：先给结论，再列关键依据与待办，"
-                f"不要复述分工过程。", channel, kind="conclusion")
+                f"不要复述分工过程。", channel, kind="conclusion",
+                scope=scope)
             task["replies"].append(final)
         task["summary"] = (f"指挥官 {commander.get('label')} 派活，"
                            f"{_done_count(task['replies'])}/"
@@ -415,7 +536,7 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
             f"本轮话题：{src.get('message') or ''}\n\n各成员回复：\n{body}\n\n"
             f"输出格式：先一行「结论：…」，再列关键依据（注明是谁的观点），"
             f"最后列分歧与待办。只汇总已有内容，不要引入新观点。",
-            channel, kind="conclusion")
+            channel, kind="conclusion", scope=scope)
         task["replies"] = [r]
         task["summary"] = f"已沉淀本轮结论（{commander.get('label')} 汇总）" \
             if r["status"] == "done" else "沉淀结论失败"
@@ -437,10 +558,15 @@ def start_group_task(adapter, group: dict, accounts: list[dict],
             task["status"] = "failed"
             task["summary"] = str(e)[:300]
         task["finished_at"] = int(time.time())
+        _save_tasks()
         if kind != "conclude":  # 结论不进话题上下文，避免下一轮被自己的汇总带偏
             group.setdefault("history", []).append(
                 {"message": message, "mode": mode, "task_id": task["id"],
-                 "at": task["created_at"]})
+                 "at": task["created_at"],
+                 "replies": [{"label": r.get("label"),
+                               "reply": (r.get("reply") or "")[:2000]}
+                              for r in task["replies"]
+                              if r.get("status") == "done"]})
             group["history"] = group["history"][-50:]
             groups = load_groups()
             for i, g in enumerate(groups):

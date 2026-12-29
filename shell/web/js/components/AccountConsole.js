@@ -12,7 +12,7 @@ export default {
   data: () => ({
     tab: "chat", accounts: [], activeId: null, channels: null,
     sort: "quota", query: "", loading: false, quotaRefreshing: false,
-    curId: null, histories: {}, drafts: {}, sending: false,
+    curId: null, histories: {}, drafts: {}, sending: false, attachments: [],
     globalProxy: null, keepaliveBusy: false,
   }),
   computed: {
@@ -67,6 +67,7 @@ export default {
         this.channels = r.channels;
         if (!this.curId || !this.accounts.some(a => a.id === this.curId))
           this.curId = this.activeId || this.accounts[0]?.id || null;
+        if (this.curId) await this.loadHistory(this.curId);
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.loading = false; }
     },
@@ -91,11 +92,40 @@ export default {
         ElementPlus.ElMessage.success(`当前账号：${a.label || a.id}`);
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
-    pick(a) { this.curId = a.id; this.scrollBottom(); },
-    openChat(a) { this.curId = a.id; this.tab = "chat"; this.scrollBottom(); },
-    newChat() {
-      if (this.curId) this.histories[this.curId] = [];
-      ElementPlus.ElMessage.info("已开新对话（本页上下文清空）");
+    async loadHistory(id) {
+      try {
+        const r = await api.consoleChatHistory(id);
+        this.histories[id] = r.messages || [];
+        this.scrollBottom();
+      } catch { /* 记录拉不到不挡聊天 */ }
+    },
+    pick(a) { this.curId = a.id; this.loadHistory(a.id); },
+    openChat(a) {
+      this.curId = a.id; this.tab = "chat"; this.loadHistory(a.id);
+    },
+    async newChat() {
+      if (!this.curId) return;
+      try {
+        await ElementPlus.ElMessageBox.confirm(
+          "开新对话？当前记录与上下文将清空。", "新对话");
+      } catch { return; }
+      await api.consoleChatClear(this.curId);
+      this.histories[this.curId] = [];
+      ElementPlus.ElMessage.info("已开新对话，上下文已清空");
+    },
+    onAttach(e) {
+      for (const f of [...e.target.files].slice(0, 4)) {
+        if (!f.type.startsWith("image/")) continue;
+        const rd = new FileReader();
+        rd.onload = () => this.attachments.push(rd.result);
+        rd.readAsDataURL(f);
+      }
+      e.target.value = "";
+    },
+    mediaCmd(kind) {
+      const t = this.draft.trim();
+      this.draft = (kind === "image" ? "/生图 " : "/生视频 ")
+        + t.replace(/^\/(生图|生视频|图片|视频)\s*/, "");
     },
     weeklyLeft(a) {
       const p = a?.quota?.weekly_used_pct;
@@ -167,15 +197,17 @@ export default {
       const id = this.cur.id;
       if (!this.histories[id]) this.histories[id] = [];
       const hist = this.histories[id];
-      const prior = hist.filter(m => !m.error)
-        .map(m => ({ role: m.role, content: m.content }));
-      hist.push({ role: "user", content: text, at: Date.now() });
+      const atts = [...this.attachments];
+      hist.push({ role: "user", content: text, at: Date.now(),
+        media: atts.map(u => ({ kind: "image", url: u })) });
       this.drafts[id] = "";
+      this.attachments = [];
       this.sending = true;
       this.scrollBottom();
       try {
-        const r = await api.consoleChat(id, text, prior);
-        hist.push({ role: "assistant", content: r.reply, at: Date.now() });
+        const r = await api.consoleChat(id, text, [], atts);
+        hist.push({ role: "assistant", content: r.reply,
+          media: r.media || [], at: Date.now() });
       } catch (e) {
         hist.push({ role: "assistant", content: "⚠ " + e.message,
           at: Date.now(), error: true });
@@ -274,7 +306,17 @@ export default {
               <div class="im-bubble-meta">
                 {{ m.role==='user' ? '我' : (cur.label || cur.id) }}
                 · {{ fmtBubbleTime(m.at) }}</div>
-              <div class="im-bubble" :class="{err: m.error}">{{ m.content }}</div>
+              <div class="im-bubble" :class="{err: m.error}">{{ m.content }}
+                <div v-if="m.media && m.media.length" class="im-media">
+                  <template v-for="(md,mi) in m.media" :key="mi">
+                    <video v-if="md.kind==='video'" :src="md.url" controls
+                      class="im-media-item"></video>
+                    <img v-else :src="md.url" class="im-media-item" alt="图片">
+                    <a :href="md.url" :download="md.name || (md.kind==='video' ? 'video.mp4' : 'image.png')"
+                       class="im-media-dl">下载</a>
+                  </template>
+                </div>
+              </div>
             </div>
             <div v-if="m.role==='user'" class="im-avatar sm me">我</div>
           </div>
@@ -284,11 +326,23 @@ export default {
             <div class="im-bubble typing"><i></i><i></i><i></i></div>
           </div>
         </div>
-        <footer class="im-composer">
+        <footer class="im-composer-col">
+          <div v-if="attachments.length" class="im-attach-row">
+            <span v-for="(u,i) in attachments" :key="i" class="im-attach">
+              <img :src="u" alt="附件">
+              <button @click="attachments.splice(i,1)">×</button></span>
+          </div>
+          <div class="im-composer bare">
+          <label class="im-tool-btn" title="发图片附件">＋图
+            <input type="file" accept="image/*" multiple hidden
+              @change="onAttach"></label>
+          <button class="im-tool-btn" @click="mediaCmd('image')">生图</button>
+          <button class="im-tool-btn" @click="mediaCmd('video')">生视频</button>
           <textarea v-model="draft" rows="2" @keydown="onEnter"
-            :placeholder="'给 ' + (cur.label || cur.id) + ' 发消息（Enter 发送，Shift+Enter 换行）'"></textarea>
+            :placeholder="'给 ' + (cur.label || cur.id) + ' 发消息，可发图附件，或 /生图 /生视频 生成（Enter 发送）'"></textarea>
           <button class="im-send green" :disabled="sending || !draft.trim()"
             @click="send">{{ sending ? '回复中' : '发送' }}</button>
+          </div>
         </footer>
       </template>
       <el-empty v-else description="先在左侧选一个账号" />

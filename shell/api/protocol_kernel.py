@@ -22,6 +22,33 @@ from api import muse_protocol as mp
 
 ROOT = Path(__file__).resolve().parents[2]
 SESSION_TITLE = "整合包控制台旁聊"
+SESSIONS_FILE = ROOT / "data" / "sessions.json"
+
+
+def _load_sessions() -> dict:
+    try:
+        d = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_session(key: str, session_id: str | None) -> None:
+    """session 映射落盘（600）：刷新/重启后恢复同一旁聊，真上下文不断。"""
+    import os
+    d = _load_sessions()
+    if session_id:
+        d[key] = session_id
+    else:
+        d.pop(key, None)
+    try:
+        SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SESSIONS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, SESSIONS_FILE)
+        os.chmod(SESSIONS_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def _load_raw_account(account_id: str) -> dict | None:
@@ -171,6 +198,10 @@ class _Conn:
         self.events: asyncio.Queue = asyncio.Queue()
         self.responses: dict[int, list] = {}
         self.session_id: str | None = None
+        self.account_id = ""
+        self.scope = "default"
+        self.subscribed = False
+        self.session_restored = False
         self.lock = asyncio.Lock()
         self.reader_task = None
         self.dead = False
@@ -222,7 +253,15 @@ class _Conn:
         raise TimeoutError(f"unary {path} timeout")
 
     async def ensure_session(self):
-        if self.session_id:
+        if self.session_id and self.subscribed:
+            return self.session_id
+        if self.session_id:  # 落盘恢复的 session：重新订阅同一旁聊
+            await self.send_req(1, "POST", "/chat/subscribe",
+                                mp.subscribe_body(self.session_id))
+            await asyncio.sleep(1.2)
+            while not self.events.empty():
+                self.events.get_nowait()
+            self.subscribed = True
             return self.session_id
         body = json.dumps({"method": "/api/session/start",
                            "params": {"origin": "fresh",
@@ -247,6 +286,9 @@ class _Conn:
         if not sid:
             raise RuntimeError("session/start 未返回 session_id")
         self.session_id = sid
+        self.session_restored = False
+        if self.account_id:
+            _save_session(f"{self.account_id}:{self.scope}", sid)
         try:
             await self.unary("POST", "/session/rename",
                              json.dumps({"session_id": sid,
@@ -256,16 +298,18 @@ class _Conn:
             pass
         await self.send_req(1, "POST", "/chat/subscribe",
                             mp.subscribe_body(sid))
+        self.subscribed = True
         await asyncio.sleep(1.2)
         while not self.events.empty():
             self.events.get_nowait()
         return sid
 
-    async def ask(self, prompt: str, timeout=300) -> str:
+    async def ask(self, prompt: str, timeout=300, items=None) -> str:
         sid = await self.ensure_session()
         stream = self.next_stream
         self.next_stream += 1
-        body, _ = mp.chat_stream_body(prompt, session_id=sid)
+        body, _ = mp.chat_stream_body(prompt, session_id=sid,
+                                      items=items or [])
         await self.send_req(stream, "POST", "/chat/stream", body)
         text, lb, t0 = [], mp.LineBuffer(), time.time()
         while time.time() - t0 < timeout:
@@ -298,6 +342,22 @@ class _Conn:
 
 
 _CONNS: dict[str, _Conn] = {}
+
+
+def _drop_conn(conn: _Conn) -> None:
+    for k, v in list(_CONNS.items()):
+        if v is conn:
+            _CONNS.pop(k, None)
+
+
+def reset_session(account_id: str, scope: str = "private") -> None:
+    """开新对话：清落盘 session + 内存连接的 session，下条消息建新旁聊。"""
+    _save_session(f"{account_id}:{scope}", None)
+    conn = _CONNS.get(f"{account_id}:{scope}")
+    if conn is not None:
+        conn.session_id = None
+        conn.subscribed = False
+        conn.session_restored = False
 
 
 async def _connect(raw: dict) -> _Conn:
@@ -336,10 +396,14 @@ async def _connect(raw: dict) -> _Conn:
     return conn
 
 
-async def protocol_chat(account: dict | None, messages: list[dict]) -> str:
-    """console.PROTOCOL_CHAT 实现：按账号真会话发送末条 user 消息。
+async def protocol_chat(account: dict | None, messages: list[dict],
+                        scope: str = "private",
+                        attachments: list | None = None) -> str:
+    """按账号+scope 真会话发送末条 user 消息。
 
-    历史由真会话上下文承载，不拼 prompt；system 消息首轮并入正文。
+    session 落盘恢复（刷新/重启接着聊）；session 失效新建时把历史
+    记录回放进首条 prompt 兜底上下文。attachments 为 data URL/http
+    图片列表，作为附件随消息发送。scope 隔离私聊/各群/画布会话。
     """
     if not account or not account.get("id"):
         raise RuntimeError("协议通道需要指定账号")
@@ -350,14 +414,32 @@ async def protocol_chat(account: dict | None, messages: list[dict]) -> str:
     prompt = user_texts[-1]
     system = "\n".join(m.get("content") or "" for m in messages
                        if m.get("role") == "system").strip()
-    conn, created = await _get_conn(account["id"])
-    if created and system:
-        prompt = system + "\n\n" + prompt
+    conn, created = await _get_conn(account["id"], scope)
+    fresh = conn.session_id is None  # 将新建 session：需回放历史
+    if fresh:
+        prior = [m for m in messages[:-1]
+                 if m.get("role") in ("user", "assistant")
+                 and (m.get("content") or "").strip()][-20:]
+        if prior:
+            lines = ["[此前对话记录，请延续上下文]"]
+            for m in prior:
+                who = "我" if m["role"] == "user" else "你"
+                lines.append(f"{who}：{str(m['content'])[:1500]}")
+            lines.append("[记录结束，以下是新消息]")
+            prompt = "\n".join(lines) + "\n\n" + prompt
+        if system:
+            prompt = system + "\n\n" + prompt
     async with conn.lock:
         try:
-            return await conn.ask(prompt)
+            items = []
+            if attachments:
+                await conn.ensure_session()
+                items, _ = await _build_attachment_items(
+                    conn, list(attachments)[:8])
+                prompt = mp.append_uploaded_manifest(prompt, items)
+            return await conn.ask(prompt, items=items)
         except Exception:
-            _CONNS.pop(account["id"], None)
+            _drop_conn(conn)
             raise
 
 
@@ -373,22 +455,31 @@ async def _reconnect(conn: _Conn, account_id: str) -> None:
     conn.reader_task, conn.dead, conn.dead_reason = new.reader_task, False, ""
     if old_task and not old_task.done():
         old_task.cancel()
+    conn.subscribed = False
     if conn.session_id:
         await conn.send_req(1, "POST", "/chat/subscribe",
                             mp.subscribe_body(conn.session_id))
+        conn.subscribed = True
         await asyncio.sleep(0.8)
 
 
-async def _get_conn(account_id: str) -> tuple[_Conn, bool]:
-    """每账号一条长连接复用（cookie/代理随账号）；返回 (conn, 是否新建)。"""
-    conn = _CONNS.get(account_id)
+async def _get_conn(account_id: str,
+                    scope: str = "default") -> tuple[_Conn, bool]:
+    """每账号+scope 一条长连接复用；session 从落盘恢复。"""
+    key = f"{account_id}:{scope}"
+    conn = _CONNS.get(key)
     if conn is not None and conn.ws.state.name == "OPEN":
         return conn, False
     raw = _load_raw_account(account_id)
     if raw is None:
         raise RuntimeError("账号池里找不到该账号的登录态")
     conn = await _connect(raw)
-    _CONNS[account_id] = conn
+    conn.account_id, conn.scope = account_id, scope
+    saved = _load_sessions().get(key)
+    if saved:
+        conn.session_id = saved
+        conn.session_restored = True
+    _CONNS[key] = conn
     return conn, True
 
 
@@ -857,7 +948,8 @@ async def protocol_media(account, kind: str, prompt: str,
                          extra: str | None = None,
                          inline: bool = True,
                          max_bytes: int | None = None,
-                         allow_thumbnail: bool = False) -> dict:
+                         allow_thumbnail: bool = False,
+                         scope: str = "default") -> dict:
     """统一媒体入口：kind=image|video，refs 为 data URL/http 地址列表，
     first_frame 为视频首帧（排在 refs 前）。返回含 url（data URL 或直链）
     与 media 列表的 dict。复用账号长连接/session/代理，串行执行。"""
@@ -873,7 +965,7 @@ async def protocol_media(account, kind: str, prompt: str,
     full_prompt = mp.build_media_prompt(
         kind, prompt, has_refs=bool(all_refs), aspect_ratio=aspect_ratio,
         size=size, duration=duration, extra=extra)
-    conn, _ = await _get_conn(account_id)
+    conn, _ = await _get_conn(account_id, scope)
     async with conn.lock:
         try:
             return await _run_media(
@@ -883,7 +975,7 @@ async def protocol_media(account, kind: str, prompt: str,
                 allow_thumbnail, account_id=account_id)
         except Exception:
             if getattr(conn, "dead", False) or ev_is_dead(conn):
-                _CONNS.pop(account_id, None)
+                _drop_conn(conn)
             raise
 
 
@@ -914,7 +1006,7 @@ async def protocol_unary(account, verb: str, path: str,
             st, raw = await conn.unary(verb, path, raw_body, timeout=timeout)
         except Exception:
             if getattr(conn, "dead", False):
-                _CONNS.pop(account["id"], None)
+                _drop_conn(conn)
             raise
     try:
         data = json.loads(raw) if raw else None

@@ -19,7 +19,7 @@ export default {
   data: () => ({
     groups: [], accounts: [], curId: null, tasks: [], channels: null,
     query: "", draft: "", mode: "parallel", relayLimit: 2,
-    mentionIds: [], sending: false, concluding: false,
+    mentionIds: [], sending: false, concluding: false, attachments: [],
     dlgShow: false, dlgMode: "create",
     form: { name: "", memberIds: [], roles: {} },
     topicMarks: {},
@@ -196,6 +196,21 @@ export default {
     insertAt(m) {
       this.draft = this.draft.replace(/@[^\s@]*$/, `@${m.label} `);
     },
+    onAttach(e) {
+      for (const f of [...e.target.files].slice(0, 4)) {
+        if (!f.type.startsWith("image/")) continue;
+        const rd = new FileReader();
+        rd.onload = () => this.attachments.push(rd.result);
+        rd.readAsDataURL(f);
+      }
+      e.target.value = "";
+    },
+    mediaCmd(kind) {
+      const t = this.draft.trim();
+      this.draft = (kind === "image" ? "/生图 " : "/生视频 ")
+        + t.replace(/^\/(生图|生视频|图片|视频)\s*/, "");
+      ElementPlus.ElMessage.info("生图/生视频请 @ 一位成员执行");
+    },
     onEnter(e) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -219,8 +234,10 @@ export default {
       this.sending = true;
       try {
         await api.consoleGroupTask(this.cur.id, text, this.mode,
-          { relay_limit: this.relayLimit });
+          { relay_limit: this.relayLimit,
+            attachments: [...this.attachments] });
         this.draft = "";
+        this.attachments = [];
         await this.load(true);
         this.poll();
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
@@ -345,7 +362,17 @@ export default {
                   · 上限 {{ t.relay_limit }} 跳</template>
                 · {{ fmtBubbleTime(t.created_at) }}
                 {{ t.status==='running' ? '· 执行中' : '· 已转发' }}</div>
-              <div class="im-bubble blue">{{ t.message }}</div>
+              <div class="im-bubble blue">{{ t.message }}
+                <div v-if="t.attachments && t.attachments.length" class="im-media">
+                  <template v-for="(md,mi) in t.attachments" :key="mi">
+                    <video v-if="md.kind==='video'" :src="md.url" controls
+                      class="im-media-item"></video>
+                    <img v-else :src="md.url" class="im-media-item" alt="图片">
+                    <a :href="md.url" :download="md.name || (md.kind==='video' ? 'video.mp4' : 'image.png')"
+                       class="im-media-dl">下载</a>
+                  </template>
+                </div>
+              </div>
             </div>
             <div class="im-avatar sm me">我</div>
           </div>
@@ -364,7 +391,17 @@ export default {
                 :class="{err: r.status!=='done', conclusion: r.kind==='conclusion'}">
                 <div v-if="r.kind==='conclusion'" class="im-conclusion-title">
                   📌 本轮结论</div>
-                {{ r.reply || ('⚠ ' + r.error) }}</div>
+                {{ r.reply || ('⚠ ' + r.error) }}
+                <div v-if="r.media && r.media.length" class="im-media">
+                  <template v-for="(md,mi) in r.media" :key="mi">
+                    <video v-if="md.kind==='video'" :src="md.url" controls
+                      class="im-media-item"></video>
+                    <img v-else :src="md.url" class="im-media-item" alt="图片">
+                    <a :href="md.url" :download="md.name || (md.kind==='video' ? 'video.mp4' : 'image.png')"
+                       class="im-media-dl">下载</a>
+                  </template>
+                </div>
+              </div>
             </div>
           </div>
           <div v-if="t.status==='running'" class="im-row peer">
@@ -396,8 +433,19 @@ export default {
             <span class="im-avatar mini" :style="avatarStyle(m.label)">
               {{ avatarLetter(m.label) }}</span>@{{ m.label }}</button>
         </div>
-        <div class="muted im-mode-hint">{{ modeHint }}</div>
+        <div class="muted im-mode-hint">{{ modeHint }}
+          生图/生视频：@一位成员后发 /生图 提示词 或 /生视频 提示词。</div>
+        <div v-if="attachments.length" class="im-attach-row">
+          <span v-for="(u,i) in attachments" :key="i" class="im-attach">
+            <img :src="u" alt="附件">
+            <button @click="attachments.splice(i,1)">×</button></span>
+        </div>
         <div class="im-composer bare">
+          <label class="im-tool-btn" title="发图片附件">＋图
+            <input type="file" accept="image/*" multiple hidden
+              @change="onAttach"></label>
+          <button class="im-tool-btn" @click="mediaCmd('image')">生图</button>
+          <button class="im-tool-btn" @click="mediaCmd('video')">生视频</button>
           <div class="im-input-wrap">
             <div v-if="atCandidates.length" class="im-at-popup">
               <button v-for="m in atCandidates" :key="m.account_id"

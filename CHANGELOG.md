@@ -3,6 +3,8 @@
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
 ## 未发布
+- 私聊/群聊刷新上下文：私聊记录落盘 data/chats.json、群任务落盘 data/group_tasks.json、协议 session 按私聊/各群隔离落盘 data/sessions.json（均 600 权限），刷新/重启恢复同一会话接着聊，session 失效新建时自动回放历史；群历史带成员回复，四模式都带上下文
+- 私聊/群聊图片视频：输入框可发图片附件（随消息协议附件发送），/生图、/生视频（或生成图片/生成视频）指令走协议账号池生成，图片/视频直接在气泡显示可下载，群聊 @一位成员执行
 - 加载性能优化：静态/HTML/API 响应 gzip 压缩（装 brotli 则优先）且 Cache-Control no-store 不缓存、每次拉最新；首页九宫格角标+大屏合并为 /api/home-summary 聚合接口（5 秒缓存）；CDN 脚本 defer、ECharts/Three 改大屏懒加载、关键模块预加载；uvicorn keepalive 30s/backlog/关 access log（单 worker 保协议连接一致）
 - UI 精简：去掉侧边栏（九宫格路由+顶部返回首页）、内核/技能格与页面下线（全自研，/api/kernels、/api/skills 接口一并清理）
 - 画布旧缓存/旧数据修复：iframe 带版本参数强制新版深色专业画布，旧提示词→视频生成→预览三节点数据自动迁移为生成配置卡+生成结果
