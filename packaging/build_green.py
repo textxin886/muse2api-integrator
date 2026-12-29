@@ -21,6 +21,7 @@ import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPS = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "pydantic>=2.9",
