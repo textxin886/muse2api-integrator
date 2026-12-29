@@ -1,0 +1,26 @@
+/* 叠号式控制台：账号卡片、额度看板、群聊派活（白色大屏/若依风延续） */
+.acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+.acct-card{border:1px solid var(--wb-border);border-radius:12px;padding:14px;background:#fff}
+.acct-card.active{border-color:#409eff;box-shadow:0 0 0 1px #409eff inset}
+.acct-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.acct-quota{margin:8px 0 4px;font-size:15px}
+.acct-card .el-progress{margin:6px 0}
+.acct-actions{display:flex;gap:8px;margin-top:12px}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:14px}
+.stat{text-align:center}
+.stat-num{font-size:30px;font-weight:700;color:var(--wb-text)}
+.stat-num small{font-size:16px}
+.group-layout{display:grid;grid-template-columns:320px 1fr;gap:14px;align-items:start}
+.group-item{border:1px solid var(--wb-border);border-radius:10px;padding:10px 12px;margin-bottom:10px;cursor:pointer}
+.group-item.active{border-color:#409eff;background:#ecf5ff}
+.chat-log{display:flex;flex-direction:column;gap:12px;max-height:56vh;overflow:auto;padding:4px}
+.group-log{max-height:62vh}
+.chat-msg{max-width:92%}
+.chat-msg.user{align-self:flex-end;text-align:right}
+.chat-role{font-size:12px;color:var(--wb-muted);margin-bottom:4px}
+.chat-body{white-space:pre-wrap;word-break:break-word;background:#f5f7fa;border-radius:10px;padding:10px 12px;text-align:left}
+.chat-msg.user .chat-body{background:#ecf5ff}
+.chat-input{display:flex;gap:10px;align-items:flex-end;margin-top:12px}
+.chat-input .el-textarea{flex:1}
+.task-block{display:flex;flex-direction:column;gap:10px;border-bottom:1px dashed var(--wb-border);padding-bottom:14px}
+@media (max-width:900px){.group-layout{grid-template-columns:1fr}}

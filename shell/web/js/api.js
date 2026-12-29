@@ -25,6 +25,7 @@ export const api = {
   health: () => req("/api/health"),
   accounts: () => req("/api/accounts"),
   testAccount: (id) => post(`/api/accounts/${id}/test`),
+  accountJobs: () => req("/api/accounts/jobs"),
   refreshQuota: (id) => post(`/api/accounts/${id}/quota`),
   chatGroup: (members, message, history) =>
     post("/api/chat", { members, message, history }),
@@ -66,6 +67,24 @@ export const api = {
   resetKey: (confirm) => post("/api/settings/reset-key", { confirm }),
   saveSettings: (settings, queue) => req("/api/settings",
     { method: "PUT", body: JSON.stringify({ settings, queue }) }),
+  // 叠号式控制台（协议直连唯一通道）
+  consoleChannels: () => req("/api/console/channels"),
+  consoleAccounts: (sort = "quota") => req(`/api/console/accounts?sort=${sort}`),
+  consoleSwitch: (body) => post("/api/console/switch", body),
+  consoleQuota: () => req("/api/console/quota"),
+  consoleQuotaRefresh: () => post("/api/console/quota/refresh"),
+  consoleChat: (account_id, message, history) =>
+    post("/api/console/chat", { account_id, message, history }),
+  consoleGroups: () => req("/api/console/groups"),
+  consoleGroupCreate: (name, members) =>
+    post("/api/console/groups", { name, members }),
+  consoleGroupUpdate: (id, body) => req(`/api/console/groups/${id}`,
+    { method: "PUT", body: JSON.stringify(body) }),
+  consoleGroupDelete: (id) => req(`/api/console/groups/${id}`, { method: "DELETE" }),
+  consoleGroupTask: (id, message, mode) =>
+    post(`/api/console/groups/${id}/task`, { message, mode }),
+  consoleTasks: () => req("/api/console/tasks"),
+  consoleTask: (id) => req(`/api/console/tasks/${id}`),
 };
 
 export async function downloadLogin() {

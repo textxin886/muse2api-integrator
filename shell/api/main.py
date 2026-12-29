@@ -11,6 +11,7 @@ import hmac
 import os
 import secrets
 import time
+import uuid
 from pathlib import Path
 
 import httpx
@@ -21,7 +22,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from adapter import Muse2APIAdapter, UpstreamError
-from api import auth, cleanup, kernels, self_update
+from api import auth, cleanup, console, kernels, proxy_test, self_update
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
 LEDGER = ROOT / "data" / "ledger.json"
@@ -128,25 +129,68 @@ async def accounts():
     st = _proxy_state()
     ov = set(st["overrides"])
     for a in accts:
-        if a.get("id") in ov and a.get("proxy"):
+        server = _proxy_server_of(a)
+        a["proxy_masked"] = _mask_proxy(server) if server else ""
+        if a.get("id") in ov and server:
             a["proxy_source"] = "individual"
-        elif st["global"]:
+        elif st["global"] and (not server or server == st["global"]):
             a["proxy_source"] = "global"
-        elif a.get("proxy"):
+        elif server:
+            # 账号自带代理（登录器同步/导入时绑的），不是全局跟随
             a["proxy_source"] = "individual"
         else:
             a["proxy_source"] = "none"
     return {"accounts": accts}
 
 
+# 验活/刷额度/保活要开无头浏览器连 muse.ai，冷启动常要几十秒：
+# 改后台任务，接口立刻返回，用户不用在页面等；状态查 /api/accounts/jobs。
+_JOBS: dict[str, dict] = {}
+
+
+def _start_job(kind: str, aid: str, coro_factory) -> dict:
+    key = f"{kind}:{aid}"
+    job = _JOBS.get(key)
+    if job and job["status"] == "running":
+        return {"ok": True, "started": False, "running": True, "job": job}
+    job = {"kind": kind, "account_id": aid, "status": "running",
+           "started_at": int(time.time()), "finished_at": None,
+           "error": ""}
+    _JOBS[key] = job
+
+    async def run():
+        try:
+            await coro_factory()
+            job["status"] = "done"
+        except Exception as e:  # 上游错误原样留给前端提示
+            job["status"] = "failed"
+            job["error"] = str(e)[:300]
+        job["finished_at"] = int(time.time())
+
+    asyncio.create_task(run())
+    return {"ok": True, "started": True, "running": True, "job": job}
+
+
+@app.get("/api/accounts/jobs")
+async def account_jobs():
+    return {"jobs": list(_JOBS.values())}
+
+
 @app.post("/api/accounts/{aid}/test")
 async def account_test(aid: str):
-    return await _wrap(adapter.test_account(aid))
+    async def run():
+        r = await adapter.test_account(aid)   # 验活：会话是否有效、账号可用否
+        try:
+            await adapter.refresh_quota(aid)   # 顺带刷额度，失败不影响验活结果
+        except Exception:
+            pass
+        return r
+    return _start_job("test", aid, run)
 
 
 @app.post("/api/accounts/{aid}/quota")
 async def account_quota(aid: str):
-    return await _wrap(adapter.refresh_quota(aid))
+    return _start_job("quota", aid, lambda: adapter.refresh_quota(aid))
 
 
 # ---- 账号管理 / 任务 / 媒体 / 设置（服务端带密钥调 upstream，前端不带钥） ----
@@ -185,6 +229,23 @@ def _mark_override(aid: str, on: bool):
     (ov.add if on else ov.discard)(aid)
     st["overrides"] = sorted(ov)
     _save_proxy_state(st)
+
+
+def _proxy_server_of(a: dict) -> str:
+    """账号实际代理地址：上游存 {server,username,password}，也兼容字符串。"""
+    pr = a.get("proxy")
+    if isinstance(pr, dict):
+        server = str(pr.get("server") or "").strip()
+        if server and pr.get("username") and "@" not in server:
+            from urllib.parse import quote, urlsplit, urlunsplit
+            x = urlsplit(server if "://" in server else "socks5h://" + server)
+            netloc = (quote(str(pr["username"]), safe="") + ":"
+                      + quote(str(pr.get("password") or ""), safe="")
+                      + "@" + (x.hostname or "")
+                      + (f":{x.port}" if x.port else ""))
+            return urlunsplit((x.scheme, netloc, "", "", ""))
+        return server
+    return str(pr or "").strip()
 
 
 def _mask_proxy(u: str) -> str:
@@ -245,12 +306,19 @@ async def proxy_get():
 @app.put("/api/proxy")
 async def proxy_put(body: dict):
     val = str((body or {}).get("global") or "").strip()
+    test = None
+    if val:  # 保存前真连 muse.ai 验证，不通不保存、旧全局不变
+        try:
+            test = await proxy_test.test_proxy(val)
+        except proxy_test.ProxyTestError as e:
+            raise HTTPException(400, f"全局代理不可用，未保存：{e}")
     st = _proxy_state()
     st["global"] = val
     _save_proxy_state(st)
     synced = await _sync_global_to_followers()
     return {"ok": True, "has_global": bool(val),
-            "global_masked": _mask_proxy(val), "synced": synced}
+            "global_masked": _mask_proxy(val), "synced": synced,
+            "proxy_test": test}
 
 
 def _raw_accounts() -> list:
@@ -345,13 +413,41 @@ async def account_patch(aid: str, body: dict):
         server = (body.get("proxy") or {}).get("server") \
             if isinstance(body.get("proxy"), dict) else None
         if server:
+            try:
+                await proxy_test.test_proxy(server)
+            except proxy_test.ProxyTestError as e:
+                raise HTTPException(400, f"代理不可用，未保存：{e}")
             _mark_override(aid, True)
         else:
             # 清单独代理 -> 回落全局代理（没有全局则直连）
             _mark_override(aid, False)
             g = _global_proxy()
             body = {**body, "proxy": {"server": g} if g else None}
-    return await _wrap(adapter.patch_account(aid, body))
+    r = await _wrap(adapter.patch_account(aid, body))
+    if "proxy" in body:
+        # 回读确认真的清掉/换上，没生效重试一次，再不行明确报错，
+        # 不让页面假装清了其实还在。
+        want = _global_proxy() if not (
+            isinstance(body.get("proxy"), dict)
+            and (body["proxy"] or {}).get("server")
+            and (body["proxy"] or {}).get("server") != _global_proxy()) \
+            else body["proxy"]["server"]
+        for _ in range(2):
+            accts = await _wrap(adapter.list_accounts())
+            if isinstance(accts, dict):
+                accts = accts.get("accounts") or []
+            cur = next((a for a in accts if a.get("id") == aid), None)
+            got = _proxy_server_of(cur) if cur else ""
+            # 上游存的是拆分字段，server 不含凭据，按主机端口比对
+            if _mask_proxy(got) == _mask_proxy(want) or (not want and not got):
+                return {"ok": True, "proxy_masked": _mask_proxy(got),
+                        "proxy_source": "global" if want and want == _global_proxy()
+                        else ("individual" if got else "none"),
+                        "upstream": r}
+            await _wrap(adapter.patch_account(
+                aid, {"proxy": {"server": want} if want else None}))
+        raise HTTPException(502, "清代理未生效：账号上仍有代理，请重试或重启服务后再清")
+    return r
 
 
 @app.delete("/api/accounts/{aid}")
@@ -366,7 +462,7 @@ async def account_clear_cooldown(aid: str):
 
 @app.post("/api/accounts/keepalive")
 async def accounts_keepalive():
-    return await _wrap(adapter.keepalive())
+    return _start_job("keepalive", "", lambda: adapter.keepalive())
 
 
 @app.get("/api/status")
@@ -723,6 +819,162 @@ async def kernels_update(kid: str):
         raise HTTPException(404, "内核不存在")
     except Exception as e:
         raise HTTPException(502, f"更新失败: {e}")
+
+
+# ---- 叠号式控制台：多账号隔离 / 额度看板 / 群聊派活（协议直连唯一通道） ----
+async def _accounts_enriched() -> list:
+    accts = await _wrap(adapter.list_accounts())
+    if isinstance(accts, dict):
+        accts = accts.get("accounts") or []
+    st = _proxy_state()
+    ov = set(st["overrides"])
+    for a in accts:
+        server = _proxy_server_of(a)
+        a["proxy_masked"] = _mask_proxy(server) if server else ""
+        if a.get("id") in ov and server:
+            a["proxy_source"] = "individual"
+        elif st["global"] and (not server or server == st["global"]):
+            a["proxy_source"] = "global"
+        elif server:
+            a["proxy_source"] = "individual"
+        else:
+            a["proxy_source"] = "none"
+        a["quota_score"] = console.quota_score(a)
+    return accts
+
+
+@app.get("/api/console/channels")
+async def console_channels():
+    return console.channel_status()
+
+
+@app.get("/api/console/accounts")
+async def console_accounts(sort: str = "quota"):
+    accts = await _accounts_enriched()
+    if sort == "quota":
+        accts.sort(key=lambda a: a["quota_score"], reverse=True)
+    elif sort == "label":
+        accts.sort(key=lambda a: a.get("label") or "")
+    st = console.load_console_state()
+    return {"accounts": accts, "active_account_id": st.get("active_account_id"),
+            "channels": console.channel_status()}
+
+
+@app.post("/api/console/switch")
+async def console_switch(body: dict):
+    accts = await _accounts_enriched()
+    aid = body.get("account_id")
+    if body.get("smart") or not aid:
+        usable = [a for a in accts if a.get("ok") and a.get("enabled", True)]
+        if not usable:
+            raise HTTPException(400, "没有可用账号可切")
+        aid = max(usable, key=lambda a: a["quota_score"])["id"]
+    if not any(a.get("id") == aid for a in accts):
+        raise HTTPException(404, "账号不存在")
+    console.save_console_state({"active_account_id": aid})
+    return {"ok": True, "active_account_id": aid}
+
+
+@app.get("/api/console/quota")
+async def console_quota():
+    return console.quota_overview(await _accounts_enriched())
+
+
+@app.post("/api/console/quota/refresh")
+async def console_quota_refresh():
+    accts = await _accounts_enriched()
+    started = []
+    for a in accts:
+        if a.get("id"):
+            _start_job("quota", a["id"],
+                       lambda aid=a["id"]: adapter.refresh_quota(aid))
+            started.append(a["id"])
+    return {"ok": True, "started": started,
+            "note": "后台刷新，查 /api/accounts/jobs，完成后重新拉看板"}
+
+
+@app.post("/api/console/chat")
+async def console_chat(body: dict):
+    accts = await _accounts_enriched()
+    account = next((a for a in accts if a.get("id") == body.get("account_id")),
+                   None)
+    if not account:
+        raise HTTPException(404, "账号不存在")
+    msgs = list(body.get("history") or [])
+    msgs.append({"role": "user", "content": body.get("message") or ""})
+    try:
+        r = await console.chat_via_channel(adapter, account, msgs)
+    except console.ProtocolNotReady as e:
+        raise HTTPException(503, str(e))
+    return {"account_id": account["id"], **r}
+
+
+@app.get("/api/console/groups")
+async def console_groups():
+    return {"groups": console.load_groups()}
+
+
+@app.post("/api/console/groups")
+async def console_group_create(body: dict):
+    groups = console.load_groups()
+    g = {"id": uuid.uuid4().hex[:12],
+         "name": (body.get("name") or "未命名群").strip(),
+         "members": body.get("members") or [],
+         "history": [], "created_at": int(time.time())}
+    if not g["members"]:
+        raise HTTPException(400, "至少选一个成员账号")
+    groups.append(g)
+    console.save_groups(groups)
+    return g
+
+
+@app.put("/api/console/groups/{gid}")
+async def console_group_update(gid: str, body: dict):
+    groups = console.load_groups()
+    for g in groups:
+        if g.get("id") == gid:
+            if body.get("name"):
+                g["name"] = body["name"].strip()
+            if body.get("members") is not None:
+                g["members"] = body["members"]
+            console.save_groups(groups)
+            return g
+    raise HTTPException(404, "群不存在")
+
+
+@app.delete("/api/console/groups/{gid}")
+async def console_group_delete(gid: str):
+    groups = [g for g in console.load_groups() if g.get("id") != gid]
+    console.save_groups(groups)
+    return {"ok": True}
+
+
+@app.post("/api/console/groups/{gid}/task")
+async def console_group_task(gid: str, body: dict):
+    group = next((g for g in console.load_groups() if g.get("id") == gid), None)
+    if not group:
+        raise HTTPException(404, "群不存在")
+    message = (body.get("message") or "").strip()
+    if not message:
+        raise HTTPException(400, "任务内容为空")
+    mode = body.get("mode") if body.get("mode") in ("parallel", "commander") \
+        else "parallel"
+    accts = await _accounts_enriched()
+    task = console.start_group_task(adapter, group, accts, message, mode)
+    return task
+
+
+@app.get("/api/console/tasks")
+async def console_tasks():
+    return {"tasks": console.list_tasks()}
+
+
+@app.get("/api/console/tasks/{tid}")
+async def console_task(tid: str):
+    t = console.get_task(tid)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    return t
 
 
 # ---- 登录器下载：zip 内 config 含代理凭据，必须管理密钥校验，不走静态目录 ----

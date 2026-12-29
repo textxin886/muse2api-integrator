@@ -1,90 +1,99 @@
-// Swagger / Redoc 风格接口文档：左侧目录 + 方法徽章 + 参数表 + 示例 + Try it 在线调试
+// 平台接口文档：只讲对外 OpenAI 格式接口（/v1），不暴露内部管理接口。
+// 结构对齐 OpenAI 官方文档习惯：快速开始 -> 鉴权 -> 模型 -> 各接口 -> 错误码。
 const P = (name, type, req, desc) => ({ name, type, req, desc });
 export default {
   name: "ApiDocs",
   data: () => ({
-    base: location.origin, open: {}, cur: "", key: localStorage.getItem("wb_api_key") || "",
+    base: location.origin, open: {}, cur: "",
+    key: localStorage.getItem("wb_api_key") || "",
     tryBody: {}, tryPath: {}, resp: {}, busy: {},
   }),
   computed: {
     groups() {
       return [
+        { name: "模型 Models", eps: [
+          { m: "GET", path: "/v1/models", sum: "模型列表", auth: 1,
+            desc: "列出当前可用的全部模型。客户端填模型名时从这里选。",
+            resp: { object: "list", data: [
+              { id: "muse-spark", object: "model", owned_by: "muse" },
+              { id: "muse-image", object: "model", owned_by: "muse" },
+              { id: "muse-video-2.0", object: "model", owned_by: "muse" } ] } },
+        ]},
         { name: "对话 Chat", eps: [
-          { m: "POST", path: "/v1/chat/completions", sum: "OpenAI 兼容对话（流式/工具调用适配）", auth: 1,
-            desc: "模型 muse-spark。stream:true 流式返回；tools 走协议适配层解析为标准 tool_calls。",
-            params: [P("model","string",1,"muse-spark"),P("messages","array",1,"[{role,content}]"),P("stream","boolean",0,"流式"),P("tools","array",0,"工具定义")],
-            body: { model: "muse-spark", messages: [{ role: "user", content: "你好" }] },
-            resp: { choices: [{ message: { role: "assistant", content: "你好！" } }] } },
-          { m: "POST", path: "/v1/responses", sum: "Codex Responses 格式", auth: 1,
-            desc: "Codex 接入：base_url=<服务>/v1，model=muse-spark，wire_api=responses，env_key=MUSE2API_KEY。",
-            params: [P("model","string",1,"muse-spark"),P("input","string/array",1,"输入")],
-            body: { model: "muse-spark", input: "你好" }, resp: { output: [{ type: "message" }] } },
-          { m: "POST", path: "/v1/messages", sum: "Anthropic 格式（x-api-key）", auth: 1,
-            desc: "请求头 x-api-key 传密钥，其余同 Anthropic Messages。",
-            params: [P("model","string",1,"muse-spark"),P("messages","array",1,"消息"),P("max_tokens","int",1,"上限")],
-            body: { model: "muse-spark", max_tokens: 1024, messages: [{ role: "user", content: "你好" }] },
-            resp: { content: [{ type: "text", text: "你好！" }] } },
+          { m: "POST", path: "/v1/chat/completions", sum: "对话补全（OpenAI 格式）", auth: 1,
+            desc: "主力接口，和 OpenAI 官方 Chat Completions 一致。stream:true 流式返回（推荐，首字更快）；"
+              + "支持 tools 工具调用，返回标准 tool_calls；messages 里可带图片（image_url）。",
+            params: [
+              P("model", "string", 1, "模型名：muse-spark"),
+              P("messages", "array", 1, "消息列表 [{role, content}]，role 为 system/user/assistant"),
+              P("stream", "boolean", 0, "是否流式返回，默认 false"),
+              P("tools", "array", 0, "工具定义（OpenAI 格式），返回 tool_calls"),
+              P("temperature", "number", 0, "采样温度 0–2")],
+            body: { model: "muse-spark", stream: true,
+              messages: [{ role: "user", content: "你好，介绍一下你自己" }] },
+            resp: { id: "chatcmpl-xxx", object: "chat.completion", model: "muse-spark",
+              choices: [{ index: 0, finish_reason: "stop",
+                message: { role: "assistant", content: "你好！" } }],
+              usage: { prompt_tokens: 12, completion_tokens: 20, total_tokens: 32 } } },
+          { m: "POST", path: "/v1/responses", sum: "Responses 格式（Codex）", auth: 1,
+            desc: "给 Codex 等用 Responses 协议的客户端。Codex 配置：base_url 填 服务地址/v1，"
+              + "model=muse-spark，wire_api=responses，密钥放环境变量。",
+            params: [
+              P("model", "string", 1, "muse-spark"),
+              P("input", "string / array", 1, "输入文本或消息数组"),
+              P("stream", "boolean", 0, "是否流式")],
+            body: { model: "muse-spark", input: "你好" },
+            resp: { id: "resp_xxx", object: "response", model: "muse-spark",
+              output: [{ type: "message", role: "assistant",
+                content: [{ type: "output_text", text: "你好！" }] }] } },
+          { m: "POST", path: "/v1/messages", sum: "Anthropic 格式", auth: 1,
+            desc: "给 Claude Code 等 Anthropic 协议客户端。鉴权头用 x-api-key（也兼容 Authorization: Bearer）。",
+            params: [
+              P("model", "string", 1, "muse-spark"),
+              P("messages", "array", 1, "消息列表"),
+              P("max_tokens", "integer", 1, "最大输出 token"),
+              P("stream", "boolean", 0, "是否流式")],
+            body: { model: "muse-spark", max_tokens: 1024,
+              messages: [{ role: "user", content: "你好" }] },
+            resp: { id: "msg_xxx", type: "message", role: "assistant", model: "muse-spark",
+              content: [{ type: "text", text: "你好！" }], stop_reason: "end_turn" } },
         ]},
-        { name: "媒体 Media", eps: [
-          { m: "POST", path: "/v1/images/generations", sum: "生图", auth: 1,
-            desc: "模型 muse-image / muse-image-2.0，返回 data[].url。",
-            params: [P("model","string",1,"muse-image"),P("prompt","string",1,"提示词"),P("size","string",0,"如 16:9")],
-            body: { model: "muse-image", prompt: "一只猫坐在窗台上，阳光", size: "16:9" },
-            resp: { data: [{ url: "/v1/media/xxx.webp" }] } },
-          { m: "POST", path: "/v1/videos", sum: "生视频（建任务）", auth: 1,
-            desc: "模型 muse-video-2.0，时长 4–30 秒，拿 id 轮询下一个接口。",
-            params: [P("model","string",1,"muse-video-2.0"),P("prompt","string",1,"提示词"),P("duration","int",0,"秒"),P("ratio","string",0,"如 16:9")],
-            body: { model: "muse-video-2.0", prompt: "枫叶飘落", duration: 4, ratio: "16:9" },
-            resp: { id: "task_xxx", status: "processing" } },
-          { m: "GET", path: "/v1/videos/{id}", sum: "轮询视频任务", auth: 1,
-            desc: "status=completed 时返回媒体地址。",
-            params: [P("id","path",1,"任务 id")], resp: { status: "completed", url: "/v1/media/xxx.mp4" } },
+        { name: "图片 Images", eps: [
+          { m: "POST", path: "/v1/images/generations", sum: "生成图片", auth: 1,
+            desc: "文生图，返回图片地址。生成需要几十秒，请把客户端超时设到 300 秒以上。",
+            params: [
+              P("model", "string", 1, "muse-image 或 muse-image-2.0"),
+              P("prompt", "string", 1, "图片描述"),
+              P("size", "string", 0, "比例，如 16:9、1:1、9:16"),
+              P("n", "integer", 0, "生成张数，默认 1")],
+            body: { model: "muse-image", prompt: "一只猫坐在窗台上，阳光洒进来", size: "16:9" },
+            resp: { created: 1798532866, data: [{ url: "/v1/media/xxx.webp" }] } },
         ]},
-        { name: "账号 Accounts", eps: [
-          { m: "GET", path: "/api/accounts", sum: "账号列表（含额度快照）",
-            desc: "每号 quota：weekly_used_pct 周已用% / weekly_reset / extra_left 额外额度。",
-            resp: { accounts: [{ label: "muse-01", ok: true, quota: { weekly_used_pct: 45 } }] } },
-          { m: "POST", path: "/api/accounts", sum: "新增账号（cookie 导入）",
-            params: [P("label","string",1,"账号标签"),P("cookie_header","string",1,"hatch_sess=...")],
-            body: { label: "muse-01", cookie_header: "hatch_sess=..." }, resp: { ok: true } },
-          { m: "PATCH", path: "/api/accounts/{id}", sum: "启停 / 绑代理",
-            params: [P("id","path",1,"账号 id"),P("enabled","boolean",0,"启停"),P("proxy","object",0,"{server:socks5h://...}")],
-            body: { enabled: true }, resp: { ok: true } },
-          { m: "DELETE", path: "/api/accounts/{id}", sum: "删除账号",
-            params: [P("id","path",1,"账号 id")], resp: { ok: true } },
-          { m: "POST", path: "/api/accounts/{id}/test", sum: "验活",
-            params: [P("id","path",1,"账号 id")], resp: { ok: true } },
-          { m: "POST", path: "/api/accounts/{id}/quota", sum: "刷新额度",
-            params: [P("id","path",1,"账号 id")], resp: { ok: true, quota: {} } },
-          { m: "POST", path: "/api/accounts/keepalive", sum: "一键保活", resp: { ok: true } },
+        { name: "视频 Videos", eps: [
+          { m: "POST", path: "/v1/videos", sum: "创建视频任务", auth: 1,
+            desc: "文生视频是异步任务：先创建拿到任务 id，再轮询查询接口直到完成。",
+            params: [
+              P("model", "string", 1, "muse-video-2.0"),
+              P("prompt", "string", 1, "视频描述"),
+              P("duration", "integer", 0, "时长秒数，4–30"),
+              P("ratio", "string", 0, "比例，如 16:9、9:16")],
+            body: { model: "muse-video-2.0", prompt: "枫叶缓缓飘落，慢镜头", duration: 4, ratio: "16:9" },
+            resp: { id: "task_xxx", object: "video", status: "processing" } },
+          { m: "GET", path: "/v1/videos/{id}", sum: "查询视频任务", auth: 1,
+            desc: "每隔几秒查一次。status=completed 时返回视频地址，failed 时返回失败原因。",
+            params: [P("id", "path", 1, "创建任务返回的 id")],
+            resp: { id: "task_xxx", status: "completed", url: "/v1/media/xxx.mp4" } },
         ]},
-        { name: "任务 / 媒体库", eps: [
-          { m: "GET", path: "/api/tasks", sum: "任务记录", resp: { tasks: [] } },
-          { m: "DELETE", path: "/api/tasks/{id}", sum: "删除任务", params: [P("id","path",1,"任务 id")], resp: { ok: true } },
-          { m: "GET", path: "/api/media", sum: "媒体库列表", resp: { media: [] } },
-          { m: "POST", path: "/api/media/delete", sum: "批量删媒体",
-            params: [P("names","array",1,"文件名数组")], body: { names: ["x.webp"] }, resp: { ok: true } },
-        ]},
-        { name: "旁聊清理 Cleanup", eps: [
-          { m: "GET", path: "/api/cleanup/status", sum: "清理状态", desc: "上次执行 / 下次到期。规则：删 7 天未更新旁聊，每天最多自动一次。", resp: { enabled: true } },
-          { m: "GET", path: "/api/cleanup/list", sum: "只读清单", resp: { total: 1, deletable: 0 } },
-          { m: "POST", path: "/api/cleanup/run", sum: "手动清理",
-            params: [P("force","boolean",0,"绕过每日限频")], body: { force: true }, resp: { ok: true } },
-        ]},
-        { name: "内核 Kernels", eps: [
-          { m: "GET", path: "/api/kernels", sum: "内核列表", resp: { kernels: [] } },
-          { m: "POST", path: "/api/kernels/{id}/check", sum: "检测最新版", params: [P("id","path",1,"内核 id")], resp: { has_update: false } },
-          { m: "POST", path: "/api/kernels/{id}/update", sum: "更新单个（先备份）", params: [P("id","path",1,"内核 id")], resp: { ok: true } },
-          { m: "POST", path: "/api/kernels/update-all", sum: "批量更新", resp: { ok: true, summary: {} } },
-        ]},
-        { name: "系统 System", eps: [
-          { m: "GET", path: "/api/health", sum: "健康检查", resp: { ok: true, shell: "ok", upstream: "ok" } },
-          { m: "GET", path: "/api/settings", sum: "读取设置（密钥不回显）", resp: { settings: {} } },
-          { m: "PUT", path: "/api/settings", sum: "保存设置（重启生效）",
-            params: [P("settings","object",1,"白名单键值")],
-            body: { settings: { MUSE2API_CONCURRENCY: "1" } }, resp: { ok: true } },
-          { m: "GET", path: "/api/skills", sum: "技能列表", resp: { skills: [] } },
-        ]},
+      ];
+    },
+    clients() {
+      return [
+        { name: "Trae / Cherry Studio 等通用客户端",
+          text: `API 格式选 OpenAI Chat Completions\n接口地址：${this.base}/v1\nAPI Key：你的管理密钥\n模型：muse-spark` },
+        { name: "Python（OpenAI SDK）",
+          text: `from openai import OpenAI\nclient = OpenAI(base_url="${this.base}/v1", api_key="<API_KEY>")\nr = client.chat.completions.create(\n    model="muse-spark",\n    messages=[{"role": "user", "content": "你好"}],\n    stream=True)\nfor chunk in r:\n    print(chunk.choices[0].delta.content or "", end="")` },
+        { name: "curl",
+          text: `curl ${this.base}/v1/chat/completions \\\n  -H "Authorization: Bearer <API_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"muse-spark","messages":[{"role":"user","content":"你好"}]}'` },
       ];
     },
   },
@@ -94,7 +103,6 @@ export default {
       this.open = was ? {} : { [k]: true }; this.cur = k;
       if (!was) { this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : ""; } },
     jump(g, e) { const k = this.id(g, e);
-      // 手风琴：只展开当前接口，关掉其余，避免右侧高度越点越长
       this.open = { [k]: true }; this.cur = k;
       this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : "";
       this.$nextTick(() => { const box = this.$refs.main, el = document.getElementById("ep-" + CSS.escape(k));
@@ -131,13 +139,26 @@ export default {
     </aside>
     <div class="ad-main" ref="main">
       <div class="ad-head">
-        <h2>Muse 工作台 API</h2>
-        <p>服务地址 <code>{{ base }}</code> · OpenAI / Anthropic / Codex 三格式兼容 · 密钥用管理密钥，上线请更换</p>
+        <h2>API 文档</h2>
+        <p>OpenAI 兼容接口，任何支持 OpenAI 格式的客户端都能直接接入。</p>
+        <table class="ad-table">
+          <tr><th>接口地址 Base URL</th><td><code>{{ base }}/v1</code>
+            <el-button size="small" @click="copy(base + '/v1')">复制</el-button></td></tr>
+          <tr><th>鉴权</th><td>请求头 <code>Authorization: Bearer &lt;API_KEY&gt;</code>，密钥即管理密钥（系统设置里查看/重置）</td></tr>
+          <tr><th>对话模型</th><td><code>muse-spark</code></td></tr>
+          <tr><th>生图 / 生视频</th><td><code>muse-image</code> / <code>muse-video-2.0</code></td></tr>
+        </table>
         <div class="ad-auth">
-          <b>Authorize</b>
-          <el-input v-model="key" type="password" show-password placeholder="API Key（在线调试用，仅存本浏览器）" />
-          <el-button type="primary" @click="saveKey">保存密钥</el-button>
+          <b>在线调试密钥</b>
+          <el-input v-model="key" type="password" show-password placeholder="API Key（仅存本浏览器）" />
+          <el-button type="primary" @click="saveKey">保存</el-button>
         </div>
+        <template v-for="c in clients" :key="c.name">
+          <h5>{{ c.name }} <el-button size="small" @click="copy(c.text)">复制</el-button></h5>
+          <pre class="ad-code">{{ c.text }}</pre>
+        </template>
+        <p class="muted">提示：对话建议开 stream 流式，首字更快、不易超时；生图生视频耗时较长，客户端超时请设 300 秒以上。
+          账号额度耗尽或冷却时接口会返回 429，稍后再试。</p>
       </div>
       <template v-for="g in groups" :key="g.name">
         <div class="ad-group">{{ g.name }}</div>
@@ -150,19 +171,19 @@ export default {
           <div class="ad-body" v-if="open[id(g,e)]">
             <p v-if="e.desc">{{ e.desc }}</p>
             <template v-if="e.params">
-              <h5>参数 Parameters</h5>
+              <h5>参数</h5>
               <table class="ad-table"><tr><th>名称</th><th>类型</th><th>必填</th><th>说明</th></tr>
                 <tr v-for="p in e.params" :key="p.name"><td><code>{{ p.name }}</code></td><td>{{ p.type }}</td>
-                <td><span v-if="p.req" class="ad-req">required</span></td><td>{{ p.desc }}</td></tr></table>
+                <td><span v-if="p.req" class="ad-req">必填</span></td><td>{{ p.desc }}</td></tr></table>
             </template>
-            <h5>请求示例 Request <el-button size="small" @click="copy(curl(e))">复制 curl</el-button></h5>
+            <h5>请求示例 <el-button size="small" @click="copy(curl(e))">复制 curl</el-button></h5>
             <pre class="ad-code">{{ curl(e) }}</pre>
-            <template v-if="e.resp"><h5>响应示例 Response 200</h5>
+            <template v-if="e.resp"><h5>响应示例</h5>
               <pre class="ad-code">{{ JSON.stringify(e.resp, null, 2) }}</pre></template>
             <div class="ad-try">
-              <div class="row"><b>Try it out 在线调试</b>
+              <div class="row"><b>在线调试</b>
                 <el-input v-model="tryPath[id(g,e)]" style="max-width:420px" />
-                <el-button type="primary" :loading="busy[id(g,e)]" @click="tryIt(g,e)">Execute 执行</el-button></div>
+                <el-button type="primary" :loading="busy[id(g,e)]" @click="tryIt(g,e)">发送</el-button></div>
               <textarea v-if="e.body" v-model="tryBody[id(g,e)]" rows="6" style="margin-top:10px"></textarea>
               <div class="ad-resp" v-if="resp[id(g,e)]">
                 <span class="ad-status" :class="resp[id(g,e)].status>=200&&resp[id(g,e)].status<300?'ok':'err'">
@@ -174,6 +195,14 @@ export default {
           </div>
         </div>
       </template>
+      <div class="ad-group">错误码</div>
+      <table class="ad-table">
+        <tr><th>状态码</th><th>含义</th><th>处理</th></tr>
+        <tr><td>401</td><td>密钥无效或缺失</td><td>检查 Authorization 头与管理密钥</td></tr>
+        <tr><td>404</td><td>模型或任务不存在</td><td>核对模型名 / 任务 id</td></tr>
+        <tr><td>429</td><td>账号额度耗尽或冷却中</td><td>稍后再试，或在账号池看额度</td></tr>
+        <tr><td>502 / 504</td><td>上游暂时不可用或生成超时</td><td>重试；对话开 stream 更稳</td></tr>
+      </table>
     </div>
   </div>`,
 };

@@ -1,6 +1,9 @@
 import { api, fmtDateTime } from "./api.js";
 import BigScreen from "./components/BigScreen.js";
 import AccountPool from "./components/AccountPool.js";
+import AccountConsole from "./components/AccountConsole.js";
+import QuotaBoard from "./components/QuotaBoard.js";
+import GroupChat from "./components/GroupChat.js";
 import CleanupPanel from "./components/CleanupPanel.js";
 import QuickLinks from "./components/QuickLinks.js";
 import TasksPage from "./components/TasksPage.js";
@@ -14,6 +17,9 @@ const { createApp } = Vue;
 const NAV = [
   ["home", "home", "大屏总览"],
   ["canvas", "canvas", "节点画布"],
+  ["console", "accounts", "多账号控制台"],
+  ["quota", "receipt", "额度看板"],
+  ["groups", "tasks", "群聊派活"],
   ["accounts", "accounts", "账号池"],
   ["tasks", "tasks", "任务记录"],
   ["media", "media", "媒体库"],
@@ -30,7 +36,7 @@ const pageFromHash = () => {
 };
 
 const App = {
-  components: { BigScreen, AccountPool, CleanupPanel, QuickLinks,
+  components: { BigScreen, AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
     TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage, LoginPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", sideOpen: false, update: null, updateDlg: false,
@@ -120,6 +126,9 @@ const App = {
 
       <big-screen v-if="page==='home'" />
       <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html?embed=1" title="节点画布"></iframe>
+      <account-console v-else-if="page==='console'" />
+      <quota-board v-else-if="page==='quota'" />
+      <group-chat v-else-if="page==='groups'" />
       <account-pool v-else-if="page==='accounts'" :accounts="accounts" :loading="loading" @refresh="refresh" />
       <tasks-page v-else-if="page==='tasks'" />
       <media-library v-else-if="page==='media'" />

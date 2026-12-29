@@ -161,7 +161,16 @@ def ensure_pip_kernel(env, manifest):
         if r.returncode == 0: return True
     def go():
         if not py.exists():
-            subprocess.run([str(python_exe()), "-m", "venv", str(venv)], env=env, check=True)
+            r = subprocess.run([str(python_exe()), "-m", "venv", str(venv)],
+                               env=env, capture_output=True, text=True)
+            if r.returncode != 0:
+                # Windows 绿色包是嵌入式 Python，没有 venv 模块：
+                # 装 virtualenv 顶上，别重试三次刷屏报错。
+                print("[launcher] 包内 Python 无 venv 模块，改用 virtualenv 创建环境…")
+                subprocess.run([str(python_exe()), "-m", "pip", "install",
+                                "virtualenv"], env=env, check=True)
+                subprocess.run([str(python_exe()), "-m", "virtualenv",
+                                str(venv)], env=env, check=True)
         subprocess.run([str(py), "-m", "pip", "install", "--upgrade", "pip", pkg], env=env, check=True)
         return py.exists()
     return _retry(manifest.get("name", pkg), go)

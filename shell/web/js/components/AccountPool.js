@@ -12,7 +12,8 @@ export default {
     query: { label: "", status: "", proxy: "" },
     globalProxy: { has_global: false, global_masked: "" },
     form: { label: "", cookie_header: "", batch: "", proxy: "" },
-    proxyForm: { server: "" }, globalForm: { server: "" } }),
+    proxyForm: { server: "" }, globalForm: { server: "" },
+    savingProxy: false, savingGlobal: false }),
   computed: {
     filtered() {
       return (this.accounts || []).filter((a) => {
@@ -32,7 +33,8 @@ export default {
       return this.filtered.slice(s, s + this.pageSize);
     },
   },
-  mounted() { this.loadGlobal(); },
+  mounted() { this.loadGlobal(); this.pollJobs(); },
+  beforeUnmount() { clearTimeout(this._jobTimer); },
   methods: {
     fmtTime, fmtLeft, totalQuotaText,
     async loadGlobal() {
@@ -41,15 +43,42 @@ export default {
     search() { this.page = 1; },
     resetQuery() { this.query = { label: "", status: "", proxy: "" }; this.page = 1; },
     async act(kind, a) {
-      this.busy[a.id] = kind;
+      // 验活/刷额度是后台任务：点完就能走，不用在页面等几十秒
       try {
         if (kind === "test") await api.testAccount(a.id);
         else if (kind === "quota") await api.refreshQuota(a.id);
-        else if (kind === "cooldown") await api.clearCooldown(a.id);
-        ElementPlus.ElMessage.success("完成");
-        this.$emit("refresh");
+        else if (kind === "cooldown") {
+          await api.clearCooldown(a.id);
+          ElementPlus.ElMessage.success("冷却已清除");
+          this.$emit("refresh"); return;
+        }
+        this.busy[a.id] = kind;
+        ElementPlus.ElMessage.info(
+          `${kind === "test" ? "验活" : "刷额度"}已在后台开始，可离开页面，完成后自动刷新`);
+        this.pollJobs();
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
-      finally { delete this.busy[a.id]; }
+    },
+    async pollJobs() {
+      clearTimeout(this._jobTimer);
+      try {
+        const { jobs } = await api.accountJobs();
+        let running = false;
+        for (const j of jobs || []) {
+          const key = j.kind + ":" + j.account_id;
+          if (j.status === "running") {
+            running = true;
+            if (j.account_id) this.busy[j.account_id] = j.kind;
+          } else if (this._seenJobs?.[key] === "running") {
+            if (j.account_id) delete this.busy[j.account_id];
+            const name = { test: "验活", quota: "刷额度", keepalive: "保活" }[j.kind] || j.kind;
+            if (j.status === "done") ElementPlus.ElMessage.success(name + "完成");
+            else ElementPlus.ElMessage.error(name + "失败：" + (j.error || "未知错误"));
+            this.$emit("refresh");
+          }
+          (this._seenJobs ||= {})[key] = j.status;
+        }
+        if (running) this._jobTimer = setTimeout(() => this.pollJobs(), 3000);
+      } catch { /* 旧后端无 jobs 接口时静默 */ }
     },
     async toggle(a, v) {
       try { await api.patchAccount(a.id, { enabled: v }); this.$emit("refresh"); }
@@ -85,12 +114,15 @@ export default {
     },
     openProxy(a) { this.cur = a; this.proxyForm.server = ""; this.proxyShow = true; },
     async bindProxy() {
+      this.savingProxy = true;
       try {
         await api.patchAccount(this.cur.id,
           { proxy: this.proxyForm.server.trim() ? { server: this.proxyForm.server.trim() } : null });
-        ElementPlus.ElMessage.success("代理已保存，请重新验活");
+        ElementPlus.ElMessage.success(this.proxyForm.server.trim()
+          ? "代理验证可用，已保存，请重新验活" : "单独代理已清空");
         this.proxyShow = false; this.$emit("refresh");
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.savingProxy = false; }
     },
     async clearProxy(a) {
       try {
@@ -101,12 +133,17 @@ export default {
       ElementPlus.ElMessage.success("单独代理已清空，已回落全局代理"); this.$emit("refresh");
     },
     async saveGlobal() {
+      this.savingGlobal = true;
       try {
-        this.globalProxy = await api.proxyPut(this.globalForm.server.trim());
+        const r = await api.proxyPut(this.globalForm.server.trim());
+        this.globalProxy = r;
+        const ms = r.proxy_test?.latency_ms;
         ElementPlus.ElMessage.success(this.globalForm.server.trim()
-          ? "全局代理已保存，没设单独代理的账号自动跟随" : "全局代理已清空");
-        this.globalShow = false;
+          ? `全局代理验证可用${ms != null ? "（" + ms + "ms）" : ""}，已保存，没设单独代理的账号自动跟随`
+          : "全局代理已清空");
+        this.globalShow = false; this.$emit("refresh");
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.savingGlobal = false; }
     },
     async clearGlobal() {
       try {
@@ -117,8 +154,11 @@ export default {
       ElementPlus.ElMessage.success("全局代理已清空");
     },
     async keepalive() {
-      try { await api.keepalive(); ElementPlus.ElMessage.success("保活完成"); this.$emit("refresh"); }
-      catch (e) { ElementPlus.ElMessage.error(e.message); }
+      try {
+        await api.keepalive();
+        ElementPlus.ElMessage.info("保活已在后台开始，可离开页面");
+        this.pollJobs();
+      } catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
     quotaPct(a) { return a.quota?.weekly_used_pct ?? null; },
     poolExtra() { const t = totalExtra(this.accounts); return t == null ? "" : fmtTokens(t); },
@@ -226,11 +266,13 @@ export default {
             <el-switch :model-value="row.enabled!==false" @change="toggle(row,$event)" />
           </template>
         </el-table-column>
-        <el-table-column label="代理" min-width="130" align="center">
+        <el-table-column label="代理" min-width="190" align="center">
           <template #default="{row}">
-            <el-tag v-if="row.proxy_source==='individual'" type="success" size="small">单独代理</el-tag>
+            <el-tag v-if="row.proxy_source==='individual'" type="success" size="small"
+              title="账号自带代理（登录器同步/导入时绑的，或单独设置的）">单独代理</el-tag>
             <el-tag v-else-if="row.proxy_source==='global'" type="primary" size="small">全局代理</el-tag>
             <el-tag v-else type="info" size="small">无代理</el-tag>
+            <div class="muted" v-if="row.proxy_masked">{{ row.proxy_masked }}</div>
           </template>
         </el-table-column>
         <el-table-column label="总额度（周 + 额外）" min-width="210">
@@ -243,7 +285,7 @@ export default {
                 <span v-if="row.quota.extra_expires">· 额外{{ row.quota.extra_expires==='never'?'永不过期':row.quota.extra_expires+'到期' }}</span></div>
             </template>
             <div class="muted" v-if="row.quota?.checked_at">读于 {{ fmtTime(row.quota.checked_at) }}</div>
-            <span v-else-if="quotaPct(row)===null" class="muted">点刷额度读取</span>
+            <span v-else-if="quotaPct(row)===null" class="muted">点验活读取额度</span>
           </template>
         </el-table-column>
         <el-table-column label="会话" min-width="140">
@@ -263,8 +305,7 @@ export default {
         </el-table-column>
         <el-table-column label="操作" width="300" fixed="right" align="center" class-name="ry-op">
           <template #default="{row}">
-            <el-button size="small" text type="primary" :loading="busy[row.id]==='test'" @click="act('test',row)">验活</el-button>
-            <el-button size="small" text type="primary" :loading="busy[row.id]==='quota'" @click="act('quota',row)">刷额度</el-button>
+            <el-button size="small" text type="primary" :loading="busy[row.id]==='test'" @click="act('test',row)" title="验活含刷额度，后台运行">验活</el-button>
             <el-button size="small" text type="primary" @click="openProxy(row)">代理</el-button>
             <el-button v-if="row.proxy_source==='individual'" size="small" text type="warning" @click="clearProxy(row)">清代理</el-button>
             <el-button size="small" text type="danger" @click="del(row)">删除</el-button>
@@ -305,11 +346,12 @@ export default {
             placeholder="socks5h://user:pass@host:port" />
         </el-form-item>
       </el-form>
-      <div class="muted">单独代理只对这个账号生效；留空保存或点清空代理即清掉单独代理，自动回落全局代理。改完请重新验活。</div>
+      <div class="muted">单独代理只对这个账号生效；保存前会真连 muse.ai 验证，不通不保存。
+        留空保存或点清空代理即清掉单独代理，自动回落全局代理。改完请重新验活。</div>
       <template #footer>
         <el-button v-if="cur?.proxy_source==='individual'" type="warning" plain @click="proxyShow=false;clearProxy(cur)">清空单独代理</el-button>
         <el-button @click="proxyShow=false">取消</el-button>
-        <el-button type="primary" @click="bindProxy">保存</el-button>
+        <el-button type="primary" :loading="savingProxy" @click="bindProxy">验证并保存</el-button>
       </template>
     </el-dialog>
 
@@ -324,13 +366,14 @@ export default {
             placeholder="socks5h://user:pass@host:port" />
         </el-form-item>
       </el-form>
-      <div class="muted">没设单独代理的账号自动走全局代理，改全局即时跟随，不用逐个应用；
+      <div class="muted">保存前会真连 muse.ai 验证代理是否可用，不通不保存、旧全局不变。
+        没设单独代理的账号自动走全局代理，改全局即时跟随，不用逐个应用；
         设了单独代理的账号不受全局影响。不影响服务器其他项目。</div>
       <template #footer>
         <el-button type="warning" plain :disabled="!globalProxy.has_global"
           @click="globalShow=false;clearGlobal()">清空全局代理</el-button>
         <el-button @click="globalShow=false">取消</el-button>
-        <el-button type="primary" @click="saveGlobal">保存</el-button>
+        <el-button type="primary" :loading="savingGlobal" @click="saveGlobal">验证并保存</el-button>
       </template>
     </el-dialog>
   </div>`,
