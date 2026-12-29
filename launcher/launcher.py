@@ -73,7 +73,12 @@ def ensure_env_file() -> dict:
         vals.setdefault("MUSE2API_PORT", "18611")
         vals.setdefault("MUSE2API_CONCURRENCY", "1")
         p.write_text("".join(f"{k}={v}\n" for k, v in vals.items()), encoding="utf-8")
-        print(f"[launcher] 已生成管理密钥并写入 .env（请妥善保管）: {vals['MUSE2API_KEY']}")
+        print("=" * 60)
+        print("[launcher] 首次运行：已生成管理密钥并写入 .env")
+        print(f"[launcher] 管理密钥（登录器 API Key / 客户端密钥都填它）: {vals['MUSE2API_KEY']}")
+        print("[launcher] 工作台地址: http://127.0.0.1:18610")
+        print("[launcher] 密钥也可在 .env 的 MUSE2API_KEY 查看，请妥善保管")
+        print("=" * 60)
     return vals
 
 
@@ -156,6 +161,7 @@ def main() -> int:
     url = f"http://127.0.0.1:{args.port}/"
     if wait_health(url + "api/health", 60):
         print(f"[launcher] 工作台已就绪：{url}（Ctrl+C 退出）")
+        print("[launcher] 管理密钥在 .env 的 MUSE2API_KEY（登录器/客户端填它）")
         if not args.no_browser:
             webbrowser.open(url)
     else:

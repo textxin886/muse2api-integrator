@@ -47,6 +47,7 @@ export const api = {
   kernelDownload: (id) => post(`/api/kernels/${id}/download`),
   kernelUpdate: (id) => post(`/api/kernels/${id}/update`),
   kernelUpdateAll: () => post("/api/kernels/update-all"),
+  revealKey: (key) => post("/api/settings/reveal-key", { key }),
   saveSettings: (settings, queue) => req("/api/settings",
     { method: "PUT", body: JSON.stringify({ settings, queue }) }),
 };

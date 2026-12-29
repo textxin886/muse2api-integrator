@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hmac
 import os
 from pathlib import Path
 
@@ -184,6 +185,16 @@ async def settings_get():
                           "value": env.get(k, os.environ.get(k, ""))}
                          for k, v in SETTING_KEYS.items()],
             "queue": await _wrap(adapter.queue_settings())}
+
+
+@app.post("/api/settings/reveal-key")
+async def settings_reveal_key(body: dict):
+    """查看管理密钥：必须输入当前密钥验证通过才回显。"""
+    real = os.environ.get("UPSTREAM_API_KEY", "") or _read_env().get("MUSE2API_KEY", "")
+    given = str((body or {}).get("key") or "")
+    if not real or not hmac.compare_digest(given, real):
+        raise HTTPException(401, "当前密钥不正确")
+    return {"ok": True, "key": real}
 
 
 @app.put("/api/settings")

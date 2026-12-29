@@ -1,7 +1,8 @@
 import { api } from "../api.js";
 export default {
   name: "SettingsPage",
-  data: () => ({ settings: [], queue: null, loading: false, saving: false }),
+  data: () => ({ settings: [], queue: null, loading: false, saving: false,
+                revealDlg: false, revealInput: "", revealedKey: "", revealing: false }),
   mounted() { this.load(); },
   methods: {
     async load() {
@@ -22,10 +23,25 @@ export default {
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.saving = false; }
     },
+    openReveal() { this.revealInput = ""; this.revealedKey = ""; this.revealDlg = true; },
+    async reveal() {
+      this.revealing = true;
+      try {
+        const r = await api.revealKey(this.revealInput.trim());
+        this.revealedKey = r.key || "";
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "密钥不正确"); }
+      finally { this.revealing = false; }
+    },
+    async copyKey() {
+      try { await navigator.clipboard.writeText(this.revealedKey); ElementPlus.ElMessage.success("已复制"); }
+      catch (e) { ElementPlus.ElMessage.warning("复制失败，请手动选中复制"); }
+    },
   },
   template: `
   <div class="wb-card" v-loading="loading">
-    <h3><img class="wb-icon" src="assets/icons/settings.png" alt=""> 系统设置 <span class="muted">只改安全项，密钥不回显；保存后重启服务生效</span></h3>
+    <h3><img class="wb-icon" src="assets/icons/settings.png" alt=""> 系统设置 <span class="muted">只改安全项；保存后重启服务生效</span></h3>
+    <el-alert type="info" :closable="false" style="margin-bottom:14px"
+      title="管理密钥在哪：首次运行启动器控制台会打印；也在项目目录 .env 的 MUSE2API_KEY。登录器 exe 的 API Key、客户端密钥都填它。" />
     <el-form label-width="220px">
       <el-form-item v-for="s in settings" :key="s.key" :label="s.label">
         <el-input v-model="s.value" style="max-width:320px" />
@@ -38,5 +54,18 @@ export default {
     </template>
     <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
     <el-button @click="load">重新读取</el-button>
+    <el-button type="warning" plain @click="openReveal">查看管理密钥</el-button>
+
+    <el-dialog v-model="revealDlg" title="查看管理密钥" width="min(520px, 94vw)">
+      <p class="muted">输入当前管理密钥验证后显示（密钥在 .env 的 MUSE2API_KEY）。</p>
+      <el-input v-model="revealInput" type="password" show-password
+        placeholder="当前管理密钥" @keyup.enter="reveal" />
+      <el-input v-if="revealedKey" v-model="revealedKey" readonly style="margin-top:12px" />
+      <template #footer>
+        <el-button @click="revealDlg = false">关闭</el-button>
+        <el-button v-if="revealedKey" @click="copyKey">复制密钥</el-button>
+        <el-button type="primary" :loading="revealing" @click="reveal">验证并显示</el-button>
+      </template>
+    </el-dialog>
   </div>`,
 };
