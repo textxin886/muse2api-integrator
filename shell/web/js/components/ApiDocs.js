@@ -90,11 +90,15 @@ export default {
   },
   methods: {
     id(g, e) { return g.name + e.m + e.path; },
-    toggle(g, e) { const k = this.id(g, e); this.open[k] = !this.open[k]; this.cur = k;
-      if (this.open[k]) { this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : ""; } },
-    jump(g, e) { const k = this.id(g, e); this.open[k] = true; this.cur = k;
+    toggle(g, e) { const k = this.id(g, e); const was = !!this.open[k];
+      this.open = was ? {} : { [k]: true }; this.cur = k;
+      if (!was) { this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : ""; } },
+    jump(g, e) { const k = this.id(g, e);
+      // 手风琴：只展开当前接口，关掉其余，避免右侧高度越点越长
+      this.open = { [k]: true }; this.cur = k;
       this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : "";
-      this.$nextTick(() => document.getElementById("ep-" + CSS.escape(k))?.scrollIntoView({ behavior: "smooth", block: "start" })); },
+      this.$nextTick(() => { const box = this.$refs.main, el = document.getElementById("ep-" + CSS.escape(k));
+        if (box && el) box.scrollTo({ top: el.offsetTop - box.offsetTop - 12, behavior: "smooth" }); }); },
     curl(e) { let s = `curl ${this.base}${e.path}`;
       if (e.auth) s += ` \\\n  -H "Authorization: Bearer <API_KEY>"`;
       if (e.body) s += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(e.body)}'`;
@@ -125,7 +129,7 @@ export default {
           <span class="ad-m" :class="e.m">{{ e.m }}</span><span>{{ e.sum }}</span></a>
       </div>
     </aside>
-    <div class="ad-main">
+    <div class="ad-main" ref="main">
       <div class="ad-head">
         <h2>muse2api-integrator API</h2>
         <p>服务地址 <code>{{ base }}</code> · OpenAI / Anthropic / Codex 三格式兼容 · 密钥用管理密钥，上线请更换</p>

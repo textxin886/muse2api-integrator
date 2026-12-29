@@ -1,10 +1,10 @@
 /* Swagger/Redoc 风格接口文档 */
-.ad-wrap{display:flex;gap:0;background:#fff;border:1px solid var(--wb-border);border-radius:12px;overflow:hidden;min-height:70vh}
-.ad-side{width:260px;flex:0 0 260px;border-right:1px solid var(--wb-border);background:#fafbfc;padding:14px 10px;overflow-y:auto;max-height:calc(100vh - 120px);position:sticky;top:0}
+.ad-wrap{display:flex;gap:0;background:#fff;border:1px solid var(--wb-border);border-radius:12px;overflow:hidden;height:calc(100vh - 140px);min-height:480px}
+.ad-side{width:260px;flex:0 0 260px;border-right:1px solid var(--wb-border);background:#fafbfc;padding:14px 10px;overflow-y:auto}
 .ad-side h4{margin:14px 8px 6px;font-size:12px;color:#8a94a6;letter-spacing:.06em}
 .ad-side a{display:flex;gap:7px;align-items:center;padding:6px 8px;border-radius:7px;color:#334155;text-decoration:none;font-size:13px;cursor:pointer}
 .ad-side a:hover{background:#eef2ff}.ad-side a.on{background:#e0e7ff;color:#3730a3;font-weight:600}
-.ad-main{flex:1;min-width:0;padding:20px 24px;overflow-y:auto;max-height:calc(100vh - 120px)}
+.ad-main{flex:1;min-width:0;padding:20px 24px;overflow-y:auto;position:relative}
 .ad-head{border-bottom:2px solid #eef2ff;padding-bottom:14px;margin-bottom:18px}
 .ad-head h2{margin:0 0 6px;font-size:22px}.ad-head p{margin:4px 0;color:#64748b;font-size:13px}
 .ad-auth{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
@@ -35,4 +35,4 @@ pre.ad-code{background:#1e293b;color:#e2e8f0;border-radius:9px;padding:13px 15px
 .ad-try textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,monospace;font-size:12.5px;border:1px solid #cbd5e1;border-radius:7px;padding:9px;background:#fff}
 .ad-resp{margin-top:10px}
 .ad-status{font-weight:800}.ad-status.ok{color:#16a34a}.ad-status.err{color:#dc2626}
-@media(max-width:900px){.ad-wrap{flex-direction:column}.ad-side{width:auto;flex:none;position:static;max-height:none;border-right:none;border-bottom:1px solid var(--wb-border)}.ad-main{max-height:none;padding:16px}}
+@media(max-width:900px){.ad-wrap{flex-direction:column;height:auto}.ad-side{width:auto;flex:none;max-height:240px;border-right:none;border-bottom:1px solid var(--wb-border)}.ad-main{max-height:none;padding:16px}}
