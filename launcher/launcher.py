@@ -29,6 +29,35 @@ ROOT = Path(__file__).resolve().parent.parent
 IS_WIN = os.name == "nt"
 
 
+def apply_pending_exe() -> None:
+    """一键更新留下的 <名字>.exe.new 在启动时换上。
+
+    运行中的 exe 不能直接覆盖，但 Windows 允许改名运行中的 exe：
+    先把旧 exe 改名 .old，再把 .new 改成正式名，.old 下次启动清理。
+    上号器若正开着改名也成立；失败就留着 .new 下次再试，不阻塞启动。
+    """
+    for old in ROOT.glob("*.exe.old"):
+        try:
+            old.unlink()
+        except OSError:
+            pass  # 还在运行，下次再清
+    for new in ROOT.glob("*.exe.new"):
+        dst = new.with_name(new.name[:-4])  # 去掉 .new
+        bak = new.with_name(new.name[:-4] + ".old")
+        try:
+            if dst.exists():
+                os.replace(dst, bak)
+            os.replace(new, dst)
+            print(f"[launcher] 已换新版 {dst.name}（一键更新）")
+        except OSError as e:
+            print(f"[launcher] {dst.name} 换新版失败（{e}），下次启动再试")
+            if not dst.exists() and bak.exists():
+                try:
+                    os.replace(bak, dst)
+                except OSError:
+                    pass
+
+
 def portable_env() -> dict:
     env = dict(os.environ)
     home = ROOT / "data" / "home"
@@ -193,9 +222,8 @@ def check_update_async():
             vt = lambda v: tuple(int(x) if x.isdigit() else 0 for x in v.split(".")[:3])
             if latest and vt(latest) > vt(cur):
                 print(f"\n[launcher] ★ 本体有新版本 v{latest}（当前 v{cur}）")
-                print(f"[launcher] 下载: {j.get('html_url')}")
-                for a in j.get("assets", []):
-                    print(f"[launcher]   {a.get('name')}: {a.get('browser_download_url')}")
+                print("[launcher] 打开工作台点「有新版」即可一键更新，"
+                      "不用去 GitHub 手动下载覆盖")
             else:
                 print(f"[launcher] 本体 v{cur} 已是最新")
         except Exception:
@@ -209,6 +237,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=18610)
     args = ap.parse_args()
 
+    apply_pending_exe()
     env = portable_env()
     check_update_async()
     vals = ensure_env_file()

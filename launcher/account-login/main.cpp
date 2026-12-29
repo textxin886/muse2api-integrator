@@ -1,5 +1,5 @@
-// Muse 账号登录器（原生 Win32 单文件 exe）
-// 界面只有三项：服务地址、API Key、账号标签 + 一个按钮。
+// Muse 账号登录器（原生 Win32 单文件 exe，不嵌 webview）
+// 界面四项：服务地址、API Key、账号标签、代理地址；白色卡片主题、DPI 自适应。
 // 流程：开隔离 Edge/Chrome 容器登录 muse.ai -> CDP 取 cookie -> 同步服务器账号池。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,12 +20,17 @@
 #pragma comment(lib, "shell32.lib")
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
+static HWND g_test, g_open, g_show, g_cancel;
+static int g_dpi = 96;
+static COLORREF g_statusColor = RGB(0x4E, 0x59, 0x69);
+static bool g_keyVisible = false;
 static std::atomic<int> g_state{0}; // 0 idle, 1 waiting login, 2 syncing
 static PROCESS_INFORMATION g_proc{};
 static int g_port = 0;
 static std::string g_curLabel;
 #define WM_SET_STATUS (WM_APP + 1)
 #define WM_SYNC_DONE  (WM_APP + 2)
+#define WM_TEST_DONE  (WM_APP + 3)
 
 // ------------------------------------------------------------ 编码转换
 static std::wstring u8w(const std::string& s) {
@@ -48,6 +53,18 @@ static std::string getText(HWND h) {
     GetWindowTextW(h, &w[0], n + 1);
     w.resize(n);
     return wu8(w);
+}
+static std::string trimCopy(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+// 服务地址归一：去空格、没写协议补 http://、去掉末尾斜杠
+static std::string normalizeServer(std::string s) {
+    s = trimCopy(s);
+    if (!s.empty() && s.find("://") == std::string::npos) s = "http://" + s;
+    while (s.size() > 8 && s.back() == '/') s.pop_back();
+    return s;
 }
 static void setStatus(const std::string& s) {
     auto* p = new std::wstring(u8w(s));
@@ -536,51 +553,114 @@ static void syncWorker(std::string server, std::string key, std::string label, i
     PostMessageW(GetParent(g_btn), WM_SYNC_DONE, 0, 0);
 }
 
+static void lockInputs(bool lock) {
+    for (HWND h : {g_server, g_key, g_label, g_proxy, g_test, g_open, g_show})
+        if (h) EnableWindow(h, !lock);
+    if (g_cancel) EnableWindow(g_cancel, lock && g_state == 1);
+}
+static void resetIdle(const std::string& status) {
+    g_state = 0;
+    EnableWindow(g_btn, TRUE);
+    SetWindowTextW(g_btn, u8w("登录并同步").c_str());
+    lockInputs(false);
+    if (!status.empty()) SetWindowTextW(g_status, u8w(status).c_str());
+}
+static void onCancel() {
+    if (g_state != 1) return;
+    if (g_proc.hProcess) {
+        TerminateProcess(g_proc.hProcess, 0);
+        CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
+        g_proc = {};
+    }
+    resetIdle("已取消，浏览器容器已关闭。改好再点「登录并同步」。");
+}
+static void onOpenWorkbench() {
+    std::string server = normalizeServer(getText(g_server));
+    if (server.empty()) {
+        SetWindowTextW(g_status, u8w("先填服务地址。").c_str());
+        SetFocus(g_server); return;
+    }
+    SetWindowTextW(g_server, u8w(server).c_str());
+    ShellExecuteW(nullptr, L"open", u8w(server).c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
+}
+static void onTestConnection(HWND hwnd) {
+    std::string server = normalizeServer(getText(g_server));
+    std::string key = trimCopy(getText(g_key));
+    if (server.empty() || key.empty()) {
+        SetWindowTextW(g_status, u8w("测试连接要先填服务地址和 API Key。").c_str());
+        SetFocus(server.empty() ? g_server : g_key); return;
+    }
+    SetWindowTextW(g_server, u8w(server).c_str());
+    EnableWindow(g_test, FALSE);
+    SetWindowTextW(g_test, u8w("测试中…").c_str());
+    SetWindowTextW(g_status, u8w("正在测试连接…").c_str());
+    std::thread([hwnd, server, key]() {
+        std::string resp;
+        int code = httpRequest(server, key, L"GET", "/admin/accounts", "", resp);
+        std::string msg;
+        if (code == 200) msg = "✓ 连接正常，API Key 有效，可以上号。";
+        else if (code == 401 || code == 403)
+            msg = "✗ 服务器通了，但 API Key 不对（工作台管理密钥）。";
+        else if (code == 0)
+            msg = "✗ 连不上服务器，检查服务地址、端口和网络。";
+        else msg = "✗ 服务器返回 HTTP " + std::to_string(code) + "。";
+        setStatus(msg);
+        PostMessageW(hwnd, WM_TEST_DONE, 0, 0);
+    }).detach();
+}
+
 static void onButton(HWND hwnd) {
     if (g_state == 0) {
-        std::string server = getText(g_server), key = getText(g_key);
-        std::string label = safeLabel(getText(g_label));
+        std::string server = normalizeServer(getText(g_server));
+        std::string key = trimCopy(getText(g_key));
+        std::string proxy = trimCopy(getText(g_proxy));
+        std::string label = safeLabel(trimCopy(getText(g_label)));
+        if (server.empty() || key.empty()) {
+            SetWindowTextW(g_status, u8w("服务地址和 API Key 都要填。").c_str());
+            SetFocus(server.empty() ? g_server : g_key);
+            return; // 没填全不写 config，避免把已保存的配置冲掉
+        }
+        SetWindowTextW(g_server, u8w(server).c_str());
         if (label.empty()) {
             std::mt19937 rng((unsigned)GetTickCount() ^ (unsigned)GetCurrentProcessId());
             label = "muse-" + std::to_string(1000 + rng() % 9000);
-            SetWindowTextW(g_label, u8w(label).c_str());
         }
-        saveConfig(server, key, getText(g_proxy));
-        if (server.empty() || key.empty()) {
-            SetWindowTextW(g_status, u8w("服务地址和 API Key 都要填。").c_str());
-            return;
-        }
+        SetWindowTextW(g_label, u8w(label).c_str());
+        saveConfig(server, key, proxy);
         std::string browser = findBrowser();
         if (browser.empty()) {
-            SetWindowTextW(g_status, u8w("未找到 Edge/Chrome，请先安装。").c_str());
+            SetWindowTextW(g_status, u8w("✗ 未找到 Edge/Chrome，请先安装。").c_str());
             return;
         }
         std::string profile = profileDir(label);
-        std::wstring wprofile = u8w(profile);
         g_port = freePort();
         g_curLabel = label;
-        std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" + wprofile +
-            L"\" --remote-debugging-port=" + std::to_wstring(g_port) +
+        std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
+            u8w(profile) + L"\" --remote-debugging-port=" +
+            std::to_wstring(g_port) +
             L" --remote-allow-origins=* --no-first-run --no-default-browser-check "
             L"https://muse.ai";
         STARTUPINFOW si{}; si.cb = sizeof(si);
         if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
                             nullptr, nullptr, &si, &g_proc)) {
-            SetWindowTextW(g_status, u8w("浏览器容器启动失败。").c_str());
+            SetWindowTextW(g_status, u8w("✗ 浏览器容器启动失败。").c_str());
             return;
         }
         g_state = 1;
+        lockInputs(true);
         SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
         SetWindowTextW(g_status, u8w("已打开隔离容器，请在窗口里登录 muse.ai，"
             "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
     } else if (g_state == 1) {
         g_state = 2;
+        lockInputs(true);
         EnableWindow(g_btn, FALSE);
         SetWindowTextW(g_btn, u8w("同步中…").c_str());
         SetWindowTextW(g_status, u8w("正在取 cookie 并同步…").c_str());
-        saveConfig(getText(g_server), getText(g_key), getText(g_proxy));
-        std::thread(syncWorker, getText(g_server), getText(g_key),
-                    g_curLabel, g_port, getText(g_proxy)).detach();
+        std::thread(syncWorker, normalizeServer(getText(g_server)),
+                    trimCopy(getText(g_key)), g_curLabel, g_port,
+                    trimCopy(getText(g_proxy))).detach();
     }
     (void)hwnd;
 }
@@ -734,40 +814,124 @@ static int runBatch(const std::string& txtPath, const std::string& server,
 }
 
 // ------------------------------------------------------------ 窗口
+// 白色卡片主题：浅灰底 + 白卡 + 蓝主按钮；原生控件，不嵌 webview。
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+static HFONT makeFont(int px, int weight) {
+    return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+}
+static void drawButton(DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC; RECT r = d->rcItem;
+    bool primary = d->CtlID == 100;
+    bool disabled = (d->itemState & ODS_DISABLED) != 0;
+    bool pressed = (d->itemState & ODS_SELECTED) != 0;
+    COLORREF fill, border, text;
+    if (primary) {
+        fill = disabled ? RGB(0xA0,0xC3,0xFF) : pressed ? RGB(0x33,0x7F,0xCC)
+                                                  : RGB(0x40,0x9E,0xFF);
+        border = fill; text = RGB(255,255,255);
+    } else {
+        fill = pressed ? RGB(0xE8,0xF3,0xFF) : RGB(255,255,255);
+        border = RGB(0xC9,0xCD,0xD4);
+        text = disabled ? RGB(0xC0,0xC4,0xCC)
+             : d->CtlID == 103 ? RGB(0xF5,0x3F,0x3F) : RGB(0x1F,0x23,0x29);
+    }
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(14), S(14));
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
+    wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, text);
+    HFONT f = makeFont(primary ? 16 : 14, primary ? FW_SEMIBOLD : FW_NORMAL);
+    HGDIOBJ of = SelectObject(dc, f);
+    DrawTextW(dc, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of); DeleteObject(f);
+    if (d->itemState & ODS_FOCUS) {
+        RECT fr = r; InflateRect(&fr, -S(4), -S(4));
+        DrawFocusRect(dc, &fr);
+    }
+}
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_ERASEBKGND: {
+            HDC dc = (HDC)wp; RECT rc; GetClientRect(hwnd, &rc);
+            HBRUSH bg = CreateSolidBrush(RGB(0xF2,0xF3,0xF5));
+            FillRect(dc, &rc, bg); DeleteObject(bg);
+            // 白色卡片
+            RECT card = {S(14), S(14), rc.right - S(14), rc.bottom - S(14)};
+            HBRUSH wb = CreateSolidBrush(RGB(255,255,255));
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xE5,0xE6,0xEB));
+            HGDIOBJ ob = SelectObject(dc, wb), op = SelectObject(dc, pen);
+            RoundRect(dc, card.left, card.top, card.right, card.bottom,
+                      S(18), S(18));
+            SelectObject(dc, ob); SelectObject(dc, op);
+            DeleteObject(wb); DeleteObject(pen);
+            return 1;
+        }
         case WM_CTLCOLORSTATIC: {
-            HDC dc=(HDC)wp; SetBkColor(dc,RGB(255,255,255)); SetTextColor(dc,RGB(0x30,0x31,0x33));
-            static HBRUSH b=CreateSolidBrush(RGB(255,255,255)); return (LRESULT)b; }
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, RGB(255,255,255));
+            int id = GetDlgCtrlID((HWND)lp);
+            COLORREF c = (HWND)lp == g_status ? g_statusColor
+                       : id == 201 ? RGB(0x1F,0x23,0x29)
+                       : RGB(0x86,0x90,0x9C);
+            SetTextColor(dc, c);
+            static HBRUSH b = CreateSolidBrush(RGB(255,255,255));
+            return (LRESULT)b;
+        }
         case WM_CTLCOLOREDIT: {
-            HDC dc=(HDC)wp; SetBkColor(dc,RGB(0xF5,0xF7,0xFA)); SetTextColor(dc,RGB(0x30,0x31,0x33));
-            static HBRUSH b=CreateSolidBrush(RGB(0xF5,0xF7,0xFA)); return (LRESULT)b; }
-        case WM_DRAWITEM: {
-            auto* d=(DRAWITEMSTRUCT*)lp;
-            if(d->CtlID==100){ HDC dc=d->hDC; RECT r=d->rcItem;
-              HBRUSH br=CreateSolidBrush(d->itemState&ODS_DISABLED?RGB(0xA0,0xC3,0xFF):RGB(0x40,0x9E,0xFF));
-              HPEN pen=CreatePen(PS_SOLID,1,RGB(0x40,0x9E,0xFF)); SelectObject(dc,br); SelectObject(dc,pen);
-              RoundRect(dc,r.left,r.top,r.right,r.bottom,16,16);
-              wchar_t t[64]; GetWindowTextW(d->hwndItem,t,64);
-              SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
-              HFONT f=CreateFontW(-17,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
-              SelectObject(dc,f); DrawTextW(dc,t,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-              DeleteObject(br); DeleteObject(pen); DeleteObject(f); return TRUE; }
-            return FALSE; }
-        case WM_COMMAND:
-            if (LOWORD(wp) == 100) onButton(hwnd);
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, RGB(0xF7,0xF8,0xFA));
+            SetTextColor(dc, RGB(0x1F,0x23,0x29));
+            static HBRUSH b = CreateSolidBrush(RGB(0xF7,0xF8,0xFA));
+            return (LRESULT)b;
+        }
+        case WM_DRAWITEM:
+            drawButton((DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == 100 || id == IDOK) { if (g_state < 2) onButton(hwnd); }
+            else if (id == 101) onTestConnection(hwnd);
+            else if (id == 102) onOpenWorkbench();
+            else if (id == 103) onCancel();
+            else if (id == 104) {
+                g_keyVisible = !g_keyVisible;
+                SendMessageW(g_key, EM_SETPASSWORDCHAR,
+                             g_keyVisible ? 0 : (WPARAM)L'●', 0);
+                SetWindowTextW(g_show, u8w(g_keyVisible ? "隐藏" : "显示").c_str());
+                InvalidateRect(g_key, nullptr, TRUE);
+            }
             return 0;
+        }
         case WM_SET_STATUS: {
             auto* p = (std::wstring*)lp;
+            std::string u = wu8(*p);
+            g_statusColor = u.rfind("✓", 0) == 0 ? RGB(0x00,0xB4,0x2A)
+                          : u.rfind("✗", 0) == 0 ? RGB(0xF5,0x3F,0x3F)
+                          : RGB(0x4E,0x59,0x69);
             SetWindowTextW(g_status, p->c_str());
+            InvalidateRect(g_status, nullptr, TRUE);
             delete p;
             return 0;
         }
-        case WM_SYNC_DONE:
-            g_state = 0;
-            EnableWindow(g_btn, TRUE);
-            SetWindowTextW(g_btn, u8w("登录并同步").c_str());
+        case WM_TEST_DONE:
+            EnableWindow(g_test, TRUE);
+            SetWindowTextW(g_test, u8w("测试连接").c_str());
             return 0;
+        case WM_SYNC_DONE: {
+            std::wstring cur; int n = GetWindowTextLengthW(g_status);
+            cur.resize(n + 1); GetWindowTextW(g_status, &cur[0], n + 1);
+            std::string u = wu8(cur);
+            g_statusColor = u.rfind("✓", 0) == 0 ? RGB(0x00,0xB4,0x2A)
+                          : RGB(0xF5,0x3F,0x3F);
+            InvalidateRect(g_status, nullptr, TRUE);
+            resetIdle("");
+            return 0;
+        }
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -794,54 +958,92 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         }
         if (batch) return runBatch(txt, server, key, timeoutSec > 0 ? timeoutSec : 300, proxy);
     }
+    // DPI 自适应：高分屏不糊（动态加载，旧系统自动降级）
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        using Fn = BOOL(WINAPI*)(HANDLE);
+        if (auto fn = (Fn)GetProcAddress(u32, "SetProcessDpiAwarenessContext"))
+            fn((HANDLE)-4); // PER_MONITOR_AWARE_V2
+    }
+    {
+        HDC dc = GetDC(nullptr);
+        g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(nullptr, dc);
+        if (g_dpi < 96) g_dpi = 96;
+    }
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc; wc.hInstance = hi;
     wc.lpszClassName = L"MuseLogin";
-    wc.hbrBackground = CreateSolidBrush(RGB(0xFF,0xFF,0xFF));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
+    const int W = 480, H = 592;
+    RECT wr = {0, 0, S(W), S(H)};
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRect(&wr, style, FALSE);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
     HWND hwnd = CreateWindowExW(0, L"MuseLogin", u8w("Muse 账号登录器").c_str(),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 460, 500, nullptr, nullptr, hi, nullptr);
-    HFONT font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Microsoft YaHei UI");
-    auto label = [&](const char* t, int y) {
+        style, x, y, ww, wh, nullptr, nullptr, hi, nullptr);
+    HFONT font = makeFont(15, FW_NORMAL);
+    HFONT small = makeFont(13, FW_NORMAL);
+    HFONT titleFont = makeFont(23, FW_SEMIBOLD);
+    const int X = 38, CW = W - 76; // 卡内左右边距 / 内容宽
+    auto label = [&](const char* t, int yy, int id, HFONT f) {
         HWND h = CreateWindowExW(0, L"STATIC", u8w(t).c_str(),
-            WS_CHILD | WS_VISIBLE, 24, y, 400, 22, hwnd, nullptr, hi, nullptr);
-        SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+            WS_CHILD | WS_VISIBLE, S(X), S(yy), S(CW), S(22),
+            hwnd, (HMENU)(INT_PTR)id, hi, nullptr);
+        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
         return h;
     };
-    auto edit = [&](const char* t, int y, bool pwd) {
-        HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", u8w(t).c_str(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+    auto edit = [&](const char* t, int yy, bool pwd, const char* cue,
+                    int w = -1) {
+        HWND h = CreateWindowExW(0, L"EDIT", u8w(t).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL |
             (pwd ? ES_PASSWORD : 0),
-            24, y, 400, 30, hwnd, nullptr, hi, nullptr);
+            S(X), S(yy), S(w < 0 ? CW : w), S(38), hwnd, nullptr, hi, nullptr);
         SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(10), S(10)));
+        if (cue) SendMessageW(h, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
+                              (LPARAM)u8w(cue).c_str());
         return h;
+    };
+    auto button = [&](const char* t, int xx, int yy, int w, int h, int id) {
+        HWND b = CreateWindowExW(0, L"BUTTON", u8w(t).c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            S(xx), S(yy), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, hi, nullptr);
+        SendMessageW(b, WM_SETFONT, (WPARAM)font, TRUE);
+        return b;
     };
     Config cfg = loadConfig();
-    HFONT titleFont = CreateFontW(-24, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
-    HWND ttl = CreateWindowExW(0,L"STATIC",u8w("Muse 账号登录器").c_str(),WS_CHILD|WS_VISIBLE,24,18,400,34,hwnd,nullptr,hi,nullptr);
-    SendMessageW(ttl,WM_SETFONT,(WPARAM)titleFont,TRUE);
-    label("登录 muse.ai 后自动同步到工作台账号池", 54);
-    label("服务地址（本地默认 127.0.0.1:18610，服务器填域名）", 88);
-    g_server = edit(cfg.server.c_str(), 114, false);
-    label("API Key（工作台管理密钥）", 160);
-    g_key = edit(cfg.key.c_str(), 186, true);
-    label("账号标签（留空自动生成）", 232);
-    g_label = edit("", 258, false);
-    label("代理地址（可选）", 304);
-    g_proxy = edit(cfg.proxy.c_str(), 330, false);
-    g_btn = CreateWindowExW(0, L"BUTTON", u8w("登录并同步").c_str(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        24, 378, 400, 44, hwnd, (HMENU)100, hi, nullptr);
-    SendMessageW(g_btn, WM_SETFONT, (WPARAM)font, TRUE);
-    g_status = CreateWindowExW(0, L"STATIC", L"",
+    label("Muse 账号登录器", 34, 201, titleFont);
+    label("隔离容器登录 muse.ai，自动同步到工作台账号池", 68, 202, small);
+    label("服务地址", 108, 203, small);
+    g_server = edit(cfg.server.c_str(), 132, false,
+                    "http://127.0.0.1:18610 或你的域名");
+    label("API Key（工作台管理密钥）", 186, 203, small);
+    g_key = edit(cfg.key.c_str(), 210, true, "首次运行控制台打印的管理密钥",
+                 CW - 76);
+    g_show = button("显示", X + CW - 68, 210, 68, 38, 104);
+    label("账号标签（留空自动生成，同标签覆盖更新）", 264, 203, small);
+    g_label = edit("", 288, false, "如 muse-01");
+    label("代理地址（可选，新账号同步后自动绑定）", 342, 203, small);
+    g_proxy = edit(cfg.proxy.c_str(), 366, false,
+                   "socks5://用户:密码@主机:端口");
+    g_btn = button("登录并同步", X, 424, CW, 48, 100);
+    int bw = (CW - 16) / 3;
+    g_test = button("测试连接", X, 484, bw, 38, 101);
+    g_open = button("打开工作台", X + bw + 8, 484, bw, 38, 102);
+    g_cancel = button("取消登录", X + (bw + 8) * 2, 484, bw, 38, 103);
+    EnableWindow(g_cancel, FALSE);
+    g_status = CreateWindowExW(0, L"STATIC",
+        u8w("填好点「登录并同步」；配置会保存在 exe 同目录 config.json。").c_str(),
         WS_CHILD | WS_VISIBLE | SS_LEFT,
-        24, 432, 400, 44, hwnd, nullptr, hi, nullptr);
-    SendMessageW(g_status, WM_SETFONT, (WPARAM)font, TRUE);
+        S(X), S(534), S(CW), S(42), hwnd, nullptr, hi, nullptr);
+    SendMessageW(g_status, WM_SETFONT, (WPARAM)small, TRUE);
     ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
         if (!IsDialogMessageW(hwnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
