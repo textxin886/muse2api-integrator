@@ -1,8 +1,11 @@
+import { RySearch, RyToolbar, RyTable, RyPagination } from "./common/index.js";
 import { api } from "../api.js";
 export default {
   name: "KernelsPage",
+  components:{ RySearch, RyToolbar, RyTable, RyPagination },
   data: () => ({ kernels: [], loading: false, busy: {}, checked: {},
-                 batchBusy: false }),
+                 batchBusy: false, page:1, pageSize:10, query:{kw:'',installed:''} }),
+  computed:{filtered(){return this.kernels.filter(k=>(!this.query.kw||(k.name+k.description).toLowerCase().includes(this.query.kw.toLowerCase()))&&(this.query.installed===''||String(!!k.installed)===this.query.installed))},paged(){const s=(this.page-1)*this.pageSize;return this.filtered.slice(s,s+this.pageSize)}},
   mounted() { this.load(); },
   methods: {
     async load() {
@@ -67,16 +70,21 @@ export default {
     },
   },
   template: `
-  <div class="wb-card">
-    <h3><img class="wb-icon" src="assets/icons/kernels.png" alt=""> 内核管理
-      <span class="muted">仓库只带清单不带本体，点下载拉内核；更新由你决定</span>
-      <span class="more">
-        <el-button size="small" type="primary" @click="batchUpdate"
-          :loading="batchBusy">批量更新</el-button>
-        <el-button size="small" @click="load" :loading="loading">刷新列表</el-button>
-      </span>
-    </h3>
-    <el-table :data="kernels" v-loading="loading" empty-text="kernels/ 下暂无清单">
+  <div>
+    <ry-search>
+      <span class="ry-item"><label>内核名称</label><el-input v-model="query.kw" placeholder="请输入名称" clearable @keyup.enter="page=1" /></span>
+      <span class="ry-item"><label>状态</label><el-select v-model="query.installed" placeholder="全部" clearable>
+        <el-option label="已安装" value="true" /><el-option label="未下载" value="false" /></el-select></span>
+      <el-button type="primary" @click="page=1">搜索</el-button>
+      <el-button @click="query={kw:'',installed:''};page=1">重置</el-button>
+    </ry-search>
+    <div class="wb-card">
+    <ry-toolbar>
+      <el-button type="primary" @click="batchUpdate" :loading="batchBusy">批量更新</el-button>
+      <template #right>仓库只带清单不带本体，更新由你决定
+        <el-button size="small" @click="load" :loading="loading">刷新</el-button></template>
+    </ry-toolbar>
+    <ry-table :data="paged" :loading="loading" empty-text="kernels/ 下暂无清单" @selection-change="sel=$event">
       <el-table-column label="内核" min-width="200">
         <template #default="{row}"><div><b>{{ row.name }}</b></div>
         <div class="muted">{{ row.description }}</div></template>
@@ -93,9 +101,9 @@ export default {
             {{ checked[row.id].has_update ? '· 有更新' : '· 已最新' }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="260" fixed="right">
+      <el-table-column label="操作" width="240" fixed="right" align="center" class-name="ry-op">
         <template #default="{row}">
-          <el-button size="small" :loading="busy[row.id]==='check'" @click="act('check',row)">检测最新</el-button>
+          <el-button size="small" text type="primary" :loading="busy[row.id]==='check'" @click="act('check',row)">检测最新</el-button>
           <el-button size="small" v-if="!row.installed" type="primary"
             :loading="busy[row.id]==='download'" @click="act('download',row)">下载</el-button>
           <el-button size="small" v-else-if="checked[row.id] && checked[row.id].has_update && row.update!=='none'"
@@ -105,6 +113,8 @@ export default {
             type="success" size="small">已最新</el-tag>
         </template>
       </el-table-column>
-    </el-table>
+    </ry-table>
+    <ry-pagination v-model:page="page" v-model:page-size="pageSize" :total="filtered.length" />
+    </div>
   </div>`,
 };

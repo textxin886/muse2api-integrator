@@ -103,7 +103,98 @@ async def account_quota(aid: str):
 
 @app.post("/api/accounts")
 async def account_add(body: dict):
+    g = _global_proxy()
+    if g and not body.get("proxy"):
+        body = {**body, "proxy": {"server": g}}
     return await _wrap(adapter.add_account(body))
+
+
+# ---- 全局代理：账号池默认代理（非服务器全局），新账号默认绑，可批量应用/清空 ----
+PROXY_FILE = ROOT / "data" / "proxy.json"
+
+
+def _global_proxy() -> str:
+    try:
+        return str(json.loads(PROXY_FILE.read_text(encoding="utf-8")).get("global") or "")
+    except Exception:
+        return ""
+
+
+def _mask_proxy(u: str) -> str:
+    if not u:
+        return ""
+    try:
+        from urllib.parse import urlsplit
+        x = urlsplit(u)
+        host = x.hostname or ""
+        port = f":{x.port}" if x.port else ""
+        auth = f"{x.username}:***@" if x.username else ""
+        return f"{x.scheme}://{auth}{host}{port}"
+    except Exception:
+        return "***"
+
+
+@app.get("/api/proxy")
+async def proxy_get():
+    g = _global_proxy()
+    return {"has_global": bool(g), "global_masked": _mask_proxy(g)}
+
+
+@app.put("/api/proxy")
+async def proxy_put(body: dict):
+    val = str((body or {}).get("global") or "").strip()
+    PROXY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROXY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"global": val}, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, PROXY_FILE)
+    return {"ok": True, "has_global": bool(val), "global_masked": _mask_proxy(val)}
+
+
+@app.post("/api/proxy/apply")
+async def proxy_apply(body: dict | None = None):
+    """把全局代理批量应用到全部（或指定 ids）账号。"""
+    g = _global_proxy()
+    if not g:
+        raise HTTPException(400, "尚未设置全局代理")
+    ids = (body or {}).get("ids")
+    accts = await _wrap(adapter.list_accounts())
+    if isinstance(accts, dict):
+        accts = accts.get("accounts") or []
+    done, failed = 0, []
+    for a in accts:
+        aid = a.get("id")
+        if ids and aid not in ids:
+            continue
+        try:
+            await adapter.patch_account(aid, {"proxy": {"server": g}})
+            done += 1
+        except Exception as e:
+            failed.append({"id": aid, "error": str(e)[:200]})
+    return {"ok": True, "applied": done, "failed": failed}
+
+
+@app.post("/api/proxy/clear-accounts")
+async def proxy_clear_accounts(body: dict | None = None):
+    """批量清空账号代理（全部或指定 ids），不动全局代理设置。"""
+    ids = (body or {}).get("ids")
+    accts = await _wrap(adapter.list_accounts())
+    if isinstance(accts, dict):
+        accts = accts.get("accounts") or []
+    done, failed = 0, []
+    for a in accts:
+        aid = a.get("id")
+        if ids and aid not in ids:
+            continue
+        try:
+            await adapter.patch_account(aid, {"proxy": None})
+            done += 1
+        except Exception as e:
+            failed.append({"id": aid, "error": str(e)[:200]})
+    return {"ok": True, "cleared": done, "failed": failed}
 
 
 @app.patch("/api/accounts/{aid}")
@@ -490,10 +581,21 @@ async def _proxy(request: Request, path: str):
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in _HOP}
     client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(600.0, connect=10.0))
+    body_bytes = await request.body()
+    if request.method == "POST" and path == "admin/accounts":
+        g = _global_proxy()
+        if g:
+            try:
+                j = json.loads(body_bytes or b"{}")
+                if isinstance(j, dict) and not j.get("proxy"):
+                    j["proxy"] = {"server": g}
+                    body_bytes = json.dumps(j).encode()
+            except Exception:
+                pass
     req = client.build_request(
         request.method, url, headers=headers,
         params=request.query_params,
-        content=await request.body())
+        content=body_bytes)
     try:
         resp = await client.send(req, stream=True)
     except httpx.HTTPError as e:

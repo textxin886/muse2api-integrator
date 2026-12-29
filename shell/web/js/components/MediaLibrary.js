@@ -1,7 +1,10 @@
+import { RySearch, RyToolbar, RyTable, RyPagination } from "./common/index.js";
 import { api, fmtTime } from "../api.js";
 export default {
   name: "MediaLibrary",
-  data: () => ({ items: [], loading: false, sel: [], preview: null }),
+  components:{ RySearch, RyToolbar, RyTable, RyPagination },
+  data: () => ({ items: [], loading: false, sel: [], preview: null, page:1, pageSize:10, query:{kw:"",kind:""} }),
+  computed:{filtered(){return this.items.filter(x=>(!this.query.kw||x.name.toLowerCase().includes(this.query.kw.toLowerCase()))&&(!this.query.kind||x.kind===this.query.kind))},paged(){const s=(this.page-1)*this.pageSize;return this.filtered.slice(s,s+this.pageSize)}},
   mounted() { this.load(); },
   methods: {
     fmtTime,
@@ -19,17 +22,23 @@ export default {
     },
   },
   template: `
-  <div class="wb-card">
-    <h3><img class="wb-icon" src="assets/icons/media.png" alt=""> 媒体库 <span class="muted">共 {{ items.length }} 个</span>
-      <span class="more">
-        <el-button size="small" @click="load" :loading="loading">刷新</el-button>
-        <el-button size="small" type="danger" plain :disabled="!sel.length"
-          @click="del(sel.map(x=>x.name))">删除选中 ({{ sel.length }})</el-button>
-      </span>
-    </h3>
-    <el-table :data="items" v-loading="loading" empty-text="媒体库为空，生图/生视频后出现在这里"
-      @selection-change="sel=$event">
-      <el-table-column type="selection" width="44" />
+  <div>
+    <ry-search>
+      <span class="ry-item"><label>文件名</label><el-input v-model="query.kw" placeholder="请输入文件名" clearable @keyup.enter="page=1" /></span>
+      <span class="ry-item"><label>类型</label><el-select v-model="query.kind" placeholder="全部" clearable>
+        <el-option label="图片" value="image" /><el-option label="视频" value="video" /></el-select></span>
+      <el-button type="primary" @click="page=1">搜索</el-button>
+      <el-button @click="query={kw:'',kind:''};page=1">重置</el-button>
+    </ry-search>
+    <div class="wb-card">
+    <ry-toolbar>
+      <el-button type="danger" plain :disabled="!sel.length"
+        @click="del(sel.map(x=>x.name))">批量删除</el-button>
+      <template #right>共 {{ items.length }} 个
+        <el-button size="small" @click="load" :loading="loading">刷新</el-button></template>
+    </ry-toolbar>
+    <ry-table :data="paged" :loading="loading" empty-text="媒体库为空，生图/生视频后出现在这里" @selection-change="sel=$event">
+      <el-table-column type="selection" width="44" fixed="left" />
       <el-table-column label="预览" width="110">
         <template #default="{row}">
           <img v-if="row.kind==='image'" :src="row.url" class="thumb" @click="preview=row">
@@ -44,13 +53,18 @@ export default {
       <el-table-column label="时间" width="170">
         <template #default="{row}">{{ fmtTime(row.mtime) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="150" fixed="right">
+      <el-table-column label="类型" width="90" align="center">
+        <template #default="{row}"><el-tag :type="row.kind==='video'?'warning':'success'" size="small">{{ row.kind==='video'?'视频':'图片' }}</el-tag></template>
+      </el-table-column>
+      <el-table-column label="操作" width="130" fixed="right" align="center" class-name="ry-op">
         <template #default="{row}">
-          <el-button size="small" @click="preview=row">预览</el-button>
-          <el-button size="small" type="danger" plain @click="del([row.name])">删除</el-button>
+          <el-button size="small" text type="primary" @click="preview=row">预览</el-button>
+          <el-button size="small" text type="danger" @click="del([row.name])">删除</el-button>
         </template>
       </el-table-column>
-    </el-table>
+    </ry-table>
+    <ry-pagination v-model:page="page" v-model:page-size="pageSize" :total="filtered.length" />
+    </div>
     <el-dialog :model-value="!!preview" @close="preview=null" :title="preview?.name" width="720px">
       <video v-if="preview?.kind==='video'" :src="preview.url" controls style="width:100%"></video>
       <img v-else-if="preview" :src="preview.url" style="width:100%">

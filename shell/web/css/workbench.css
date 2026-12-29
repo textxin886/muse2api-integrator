@@ -105,3 +105,20 @@ img{max-width:100%}
   .chat-msgs{height:240px}
 }
 @media(max-width:420px){.quick{grid-template-columns:1fr}}
+
+/* ===== 若依/JeecgBoot 风表格 ===== */
+.ry-search{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;background:#fff;
+  border:1px solid var(--wb-border);border-radius:8px;padding:14px 16px;margin-bottom:12px}
+.ry-search .ry-item{display:flex;align-items:center;gap:8px}
+.ry-search label{color:#606266;font-size:13px;white-space:nowrap}
+.ry-search .el-input,.ry-search .el-select{width:200px}
+.ry-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.ry-toolbar .ry-right{margin-left:auto;display:flex;gap:8px;align-items:center;color:var(--wb-muted);font-size:13px}
+.ry-table{border:1px solid #ebeef5;border-radius:8px;overflow:hidden}
+.ry-table .el-table__header th{background:#f5f7fa!important;color:#515a6e;font-weight:600;font-size:13px}
+.ry-table .el-table__row:hover>td{background:#ecf5ff!important}
+.ry-table .el-table td,.ry-table .el-table th{padding:9px 0}
+.ry-pagination{display:flex;justify-content:flex-end;padding:14px 4px 2px;flex-wrap:wrap}
+.ry-op .el-button{padding:4px 6px}
+@media(max-width:768px){.ry-search .el-input,.ry-search .el-select{width:150px}
+  .ry-pagination{justify-content:center}}

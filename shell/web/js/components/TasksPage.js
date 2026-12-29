@@ -1,7 +1,10 @@
+import { RySearch, RyToolbar, RyTable, RyPagination } from "./common/index.js";
 import { api, fmtTime } from "../api.js";
 export default {
   name: "TasksPage",
-  data: () => ({ tasks: [], loading: false }),
+  components:{ RySearch, RyToolbar, RyTable, RyPagination },
+  data: () => ({ tasks: [], loading: false, sel: [], page: 1, pageSize: 10, query:{kw:"",status:""} }),
+  computed:{filtered(){return this.tasks.filter(t=>(!this.query.kw||JSON.stringify(t).toLowerCase().includes(this.query.kw.toLowerCase()))&&(!this.query.status||t.status===this.query.status))},paged(){const s=(this.page-1)*this.pageSize;return this.filtered.slice(s,s+this.pageSize)}},
   mounted() { this.load(); },
   methods: {
     fmtTime,
@@ -24,14 +27,21 @@ export default {
       failed: "danger", error: "danger", running: "warning", processing: "warning" }[s] || "info"; },
   },
   template: `
-  <div class="wb-card">
-    <h3><img class="wb-icon" src="assets/icons/tasks.png" alt=""> 任务记录
-      <span class="more">
-        <el-button size="small" @click="load" :loading="loading">刷新</el-button>
-        <el-button size="small" type="danger" plain @click="clear">清空</el-button>
-      </span>
-    </h3>
-    <el-table :data="tasks" v-loading="loading" empty-text="暂无任务">
+  <div>
+    <ry-search>
+      <span class="ry-item"><label>关键词</label><el-input v-model="query.kw" placeholder="提示词/任务ID" clearable @keyup.enter="page=1" /></span>
+      <span class="ry-item"><label>状态</label><el-select v-model="query.status" placeholder="全部" clearable>
+        <el-option label="完成" value="done" /><el-option label="失败" value="failed" />
+        <el-option label="运行中" value="running" /></el-select></span>
+      <el-button type="primary" @click="page=1">搜索</el-button>
+      <el-button @click="query={kw:'',status:''};page=1">重置</el-button>
+    </ry-search>
+    <div class="wb-card">
+    <ry-toolbar>
+      <el-button type="danger" plain @click="clear">清空记录</el-button>
+      <template #right><el-button size="small" @click="load" :loading="loading">刷新</el-button></template>
+    </ry-toolbar>
+    <ry-table :data="paged" :loading="loading" empty-text="暂无任务" @selection-change="sel=$event">
       <el-table-column label="任务" min-width="200">
         <template #default="{row}"><div><b>{{ row.kind || row.type || '任务' }}</b></div>
         <div class="muted">{{ row.id }}</div></template>
@@ -52,9 +62,11 @@ export default {
       <el-table-column label="结果/错误" min-width="180" show-overflow-tooltip>
         <template #default="{row}">{{ row.error || row.result_url || row.url || '—' }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="80" fixed="right">
-        <template #default="{row}"><el-button size="small" type="danger" plain @click="del(row)">删除</el-button></template>
+      <el-table-column label="操作" width="80" fixed="right" align="center" class-name="ry-op">
+        <template #default="{row}"><el-button size="small" text type="danger" @click="del(row)">删除</el-button></template>
       </el-table-column>
-    </el-table>
+    </ry-table>
+    <ry-pagination v-model:page="page" v-model:page-size="pageSize" :total="filtered.length" />
+    </div>
   </div>`,
 };

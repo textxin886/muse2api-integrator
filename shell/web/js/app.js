@@ -65,7 +65,6 @@ const App = {
         <a v-for="[k,icon,label] in nav" :key="k" href="javascript:void 0"
            :class="{active: page===k}" @click="go(k)">
           <img class="wb-icon" :src="'assets/icons/'+icon+'.png'" alt="">{{ label }}</a>
-        <a href="/admin" target="_blank"><img class="wb-icon" src="assets/icons/admin.png" alt="">上游管理面板</a>
       </nav>
       <div class="wb-side-foot muted">Vue 3 + Element Plus<br>upstream 未改动<br v-if="update">本体 v{{ update?.current }}</div>
     </aside>
