@@ -15,7 +15,9 @@ import os
 import secrets
 import shutil
 import signal
+import json
 import subprocess
+import threading
 import sys
 import time
 import urllib.request
@@ -122,6 +124,31 @@ def wait_health(url: str, timeout: int = 60) -> bool:
     return False
 
 
+def check_update_async():
+    """启动时后台检测本体新版，不阻塞启动。"""
+    def run():
+        try:
+            cur = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+            req = urllib.request.Request(
+                "https://api.github.com/repos/textxin886/muse2api-integrator/releases/latest",
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": "muse2api-integrator"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                j = json.load(r)
+            latest = (j.get("tag_name") or "").lstrip("v")
+            vt = lambda v: tuple(int(x) if x.isdigit() else 0 for x in v.split(".")[:3])
+            if latest and vt(latest) > vt(cur):
+                print(f"\n[launcher] ★ 本体有新版本 v{latest}（当前 v{cur}）")
+                print(f"[launcher] 下载: {j.get('html_url')}")
+                for a in j.get("assets", []):
+                    print(f"[launcher]   {a.get('name')}: {a.get('browser_download_url')}")
+            else:
+                print(f"[launcher] 本体 v{cur} 已是最新")
+        except Exception:
+            pass  # 无网/无 Release 静默
+    threading.Thread(target=run, daemon=True).start()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-browser", action="store_true")
@@ -129,6 +156,7 @@ def main() -> int:
     args = ap.parse_args()
 
     env = portable_env()
+    check_update_async()
     vals = ensure_env_file()
     if not ensure_kernel(env):
         return 1

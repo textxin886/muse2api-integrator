@@ -10,6 +10,7 @@ import json
 import hmac
 import os
 import secrets
+import time
 from pathlib import Path
 
 import httpx
@@ -367,6 +368,51 @@ async def put_workflow(body: dict):
     os.replace(tmp, CANVAS)
     return {"ok": True}
 
+
+
+# ---- 本体更新检测：查 GitHub 最新 Release 与本地 VERSION 比对（缓存1小时）----
+_update_cache = {"ts": 0, "data": None}
+
+def _ver_tuple(v: str):
+    return tuple(int(x) if x.isdigit() else 0
+                 for x in v.strip().lstrip("v").split(".")[:3])
+
+@app.get("/api/update/check")
+async def update_check(force: bool = False):
+    cur = "0.0.0"
+    vf = ROOT / "VERSION"
+    if vf.is_file():
+        cur = vf.read_text(encoding="utf-8").strip() or cur
+    now = time.time()
+    if not force and _update_cache["data"] and now - _update_cache["ts"] < 3600:
+        return {**_update_cache["data"], "current": cur,
+                "has_update": _ver_tuple(_update_cache["data"].get("latest", cur)) > _ver_tuple(cur)}
+    data = {"current": cur, "latest": cur, "has_update": False,
+            "name": "", "notes": "", "url": "https://github.com/textxin886/muse2api-integrator/releases",
+            "assets": [], "published_at": "", "error": ""}
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as c:
+            r = await c.get("https://api.github.com/repos/textxin886/muse2api-integrator/releases/latest",
+                            headers={"Accept": "application/vnd.github+json",
+                                     "User-Agent": "muse2api-integrator"})
+        if r.status_code == 200:
+            j = r.json()
+            latest = (j.get("tag_name") or cur).lstrip("v")
+            data.update(latest=latest, name=j.get("name") or latest,
+                        notes=(j.get("body") or "")[:4000],
+                        url=j.get("html_url") or data["url"],
+                        published_at=j.get("published_at") or "",
+                        assets=[{"name": a.get("name"), "url": a.get("browser_download_url"),
+                                 "size": a.get("size")} for a in j.get("assets", [])],
+                        has_update=_ver_tuple(latest) > _ver_tuple(cur))
+        elif r.status_code == 404:
+            data["error"] = "暂无 Release"
+        else:
+            data["error"] = f"GitHub HTTP {r.status_code}"
+    except Exception as e:
+        data["error"] = str(e)[:200]
+    _update_cache.update(ts=now, data=data)
+    return data
 
 # ---- 内核管理：kernels/ 清单驱动，下载/检测/更新由用户在面板触发 ----
 

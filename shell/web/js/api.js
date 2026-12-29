@@ -43,6 +43,7 @@ export const api = {
   deleteMedia: (names) => post("/api/media/delete", { names }),
   settings: () => req("/api/settings"),
   kernels: () => req("/api/kernels"),
+  updateCheck: (force=false) => req("/api/update/check"+(force?"?force=true":"")),
   kernelCheck: (id) => post(`/api/kernels/${id}/check`),
   kernelDownload: (id) => post(`/api/kernels/${id}/download`),
   kernelUpdate: (id) => post(`/api/kernels/${id}/update`),

@@ -51,7 +51,7 @@ def assemble(out: Path):
         if (ROOT / "launcher" / f).exists():
             shutil.copy2(ROOT / "launcher" / f, out / "launcher" / f)
     copy_tree(ROOT / "launcher" / "account-login", out / "launcher" / "account-login")
-    for f in ("README.md", "开发说明.md", "扩展说明.md"):
+    for f in ("README.md", "开发说明.md", "扩展说明.md", "VERSION", ".env.example"):
         if (ROOT / f).exists():
             shutil.copy2(ROOT / f, out / f)
     for d in ("data", "logs", "tmp", "runtime"):
