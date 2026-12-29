@@ -9,6 +9,7 @@ import asyncio
 import json
 import hmac
 import os
+import secrets
 from pathlib import Path
 
 import httpx
@@ -195,6 +196,36 @@ async def settings_reveal_key(body: dict):
     if not real or not hmac.compare_digest(given, real):
         raise HTTPException(401, "当前密钥不正确")
     return {"ok": True, "key": real}
+
+
+@app.post("/api/settings/reset-key")
+async def settings_reset_key(body: dict):
+    """重置管理密钥：生成新密钥写 .env，重启后生效，旧密钥失效。
+
+    忘了旧密钥时用；须输入 RESET 确认。注意：能打开工作台的人即可重置，
+    公网部署请给工作台加访问控制。
+    """
+    if str((body or {}).get("confirm") or "") != "RESET":
+        raise HTTPException(400, "请输入 RESET 确认重置")
+    new_key = "m2a_" + secrets.token_urlsafe(32)
+    lines = ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines() \
+        if ENV_FILE.is_file() else []
+    seen = False
+    for i, line in enumerate(lines):
+        if "=" in line and line.split("=", 1)[0].strip() == "MUSE2API_KEY":
+            lines[i] = f"MUSE2API_KEY={new_key}"; seen = True
+    if not seen:
+        lines.append(f"MUSE2API_KEY={new_key}")
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ENV_FILE.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, ENV_FILE)
+    return {"ok": True, "key": new_key,
+            "note": "新密钥已写入 .env，重启服务后生效，旧密钥随即失效"}
 
 
 @app.put("/api/settings")

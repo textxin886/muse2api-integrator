@@ -2,7 +2,8 @@ import { api } from "../api.js";
 export default {
   name: "SettingsPage",
   data: () => ({ settings: [], queue: null, loading: false, saving: false,
-                revealDlg: false, revealInput: "", revealedKey: "", revealing: false }),
+                revealDlg: false, revealInput: "", revealedKey: "", revealing: false,
+                resetDlg: false, resetInput: "", newKey: "", resetting: false }),
   mounted() { this.load(); },
   methods: {
     async load() {
@@ -36,6 +37,20 @@ export default {
       try { await navigator.clipboard.writeText(this.revealedKey); ElementPlus.ElMessage.success("已复制"); }
       catch (e) { ElementPlus.ElMessage.warning("复制失败，请手动选中复制"); }
     },
+    openReset() { this.resetInput = ""; this.newKey = ""; this.resetDlg = true; },
+    async resetKey() {
+      this.resetting = true;
+      try {
+        const r = await api.resetKey(this.resetInput.trim());
+        this.newKey = r.key || "";
+        ElementPlus.ElMessage.warning(r.note || "重启服务后生效，旧密钥失效");
+      } catch (e) { ElementPlus.ElMessage.error(e.message || "重置失败"); }
+      finally { this.resetting = false; }
+    },
+    async copyNewKey() {
+      try { await navigator.clipboard.writeText(this.newKey); ElementPlus.ElMessage.success("已复制"); }
+      catch (e) { ElementPlus.ElMessage.warning("复制失败，请手动选中复制"); }
+    },
   },
   template: `
   <div class="wb-card" v-loading="loading">
@@ -55,6 +70,7 @@ export default {
     <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
     <el-button @click="load">重新读取</el-button>
     <el-button type="warning" plain @click="openReveal">查看管理密钥</el-button>
+    <el-button type="danger" plain @click="openReset">重置管理密钥</el-button>
 
     <el-dialog v-model="revealDlg" title="查看管理密钥" width="min(520px, 94vw)">
       <p class="muted">输入当前管理密钥验证后显示（密钥在 .env 的 MUSE2API_KEY）。</p>
@@ -65,6 +81,19 @@ export default {
         <el-button @click="revealDlg = false">关闭</el-button>
         <el-button v-if="revealedKey" @click="copyKey">复制密钥</el-button>
         <el-button type="primary" :loading="revealing" @click="reveal">验证并显示</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="resetDlg" title="重置管理密钥" width="min(520px, 94vw)">
+      <el-alert type="warning" :closable="false" style="margin-bottom:12px"
+        title="忘了旧密钥时重置：生成新密钥写入 .env，重启服务后生效，旧密钥随即失效。登录器 exe 和客户端都要换新密钥。" />
+      <el-input v-if="!newKey" v-model="resetInput" placeholder="输入 RESET 确认重置" @keyup.enter="resetKey" />
+      <el-input v-if="newKey" v-model="newKey" readonly />
+      <p v-if="newKey" class="muted">请立即复制保存，并重启服务使新密钥生效。</p>
+      <template #footer>
+        <el-button @click="resetDlg = false">关闭</el-button>
+        <el-button v-if="newKey" @click="copyNewKey">复制新密钥</el-button>
+        <el-button v-if="!newKey" type="danger" :loading="resetting" @click="resetKey">确认重置</el-button>
       </template>
     </el-dialog>
   </div>`,
