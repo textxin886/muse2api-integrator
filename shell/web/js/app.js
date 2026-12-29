@@ -155,7 +155,7 @@ const App = {
     <el-dialog v-model="updateDlg" title="本体有新版本" width="min(560px,94vw)">
       <p>当前 v{{ update?.current }} → 最新 <b>v{{ update?.latest }}</b>
         <span class="muted">{{ fmtDateTime(update?.published_at) }}</span></p>
-      <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#f5f7fa;padding:12px;border-radius:8px">{{ update?.notes || "无更新说明" }}</pre>
+      <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#1c1d23;padding:12px;border-radius:8px">{{ update?.notes || "无更新说明" }}</pre>
       <template #footer>
         <el-button @click="updateDlg=false">稍后</el-button>
         <el-button @click="window.open(update.url,'_blank')">去 GitHub 下载</el-button>

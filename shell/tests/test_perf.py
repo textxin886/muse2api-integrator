@@ -94,6 +94,23 @@ class PerfTest(unittest.TestCase):
         raw = (WEB / "js" / "components" / "GroupChat.js").read_bytes()
         self.assertLess(len(gzip.compress(raw)), len(raw) // 2)
 
+    def test_dark_theme_no_white_surfaces(self):
+        # 整体暗色：html.dark + Element 暗色变量 + 自有 CSS 无白底
+        index = (WEB / "index.html").read_text(encoding="utf-8")
+        self.assertIn('class="dark"', index)
+        self.assertIn("theme-chalk/dark/css-vars.css", index)
+        self.assertIn('name="color-scheme" content="dark"', index)
+        for css in (WEB / "css").glob("*.css"):
+            text = css.read_text(encoding="utf-8").lower()
+            for white in ("background:#fff", "background:#ffffff",
+                          "background:#f5f7fa", "background:#faf",
+                          "background:#fbf"):
+                self.assertNotIn(white, text, f"{css.name} 仍有白底 {white}")
+        workbench = (WEB / "css" / "workbench.css").read_text(encoding="utf-8")
+        self.assertIn("--wb-bg:#16171c", workbench)
+        self.assertIn("--wb-panel:#23242a", workbench)
+        self.assertIn("--wb-accent:#f5a623", workbench)
+
 
 if __name__ == "__main__":
     unittest.main()

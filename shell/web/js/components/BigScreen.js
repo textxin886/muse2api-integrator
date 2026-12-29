@@ -1,7 +1,7 @@
 import { api, fmtTime, fmtLeft, fmtClock, fmtDate } from "../api.js";
 import { totalQuotaText, totalExtra, fmtTokens } from "../utils/quota.js";
 
-// 首页大屏总览：白色浅色风，只做总览，不堆功能模块。
+// 首页大屏总览：暗色风，只做总览，不堆功能模块。
 function countUp(el, to, dur = 1100) {
   if (!el) return;
   const from = parseFloat(el.dataset.v || "0") || 0;
@@ -121,28 +121,28 @@ export default {
         series: [{
           type: "gauge", startAngle: 210, endAngle: -30, min: 0, max: 100,
           progress: { show: true, width: 16,
-            itemStyle: { color: pct > 80 ? "#f56c6c" : pct > 50 ? "#e6a23c" : "#409eff" } },
-          axisLine: { lineStyle: { width: 16, color: [[1, "rgba(64,158,255,.15)"]] } },
+            itemStyle: { color: pct > 80 ? "#f56c6c" : pct > 50 ? "#e6a23c" : "#f5a623" } },
+          axisLine: { lineStyle: { width: 16, color: [[1, "rgba(245,166,35,.15)"]] } },
           axisTick: { show: false }, splitLine: { show: false },
           axisLabel: { show: false }, pointer: { show: false },
           anchor: { show: false },
           detail: { valueAnimation: true, offsetCenter: [0, "5%"],
-            formatter: "{value}%", color: "#303133", fontSize: 34, fontWeight: 800 },
+            formatter: "{value}%", color: "#eceef2", fontSize: 34, fontWeight: 800 },
           title: { offsetCenter: [0, "42%"], color: "#909399", fontSize: 12 },
           data: [{ value: pct, name: "周额度平均已用" }],
         }],
       });
       mk("pie", {
         tooltip: { trigger: "item" },
-        legend: { bottom: 0, textStyle: { color: "#606266" } },
+        legend: { bottom: 0, textStyle: { color: "#b6bac4" } },
         series: [{
           type: "pie", radius: ["45%", "72%"], center: ["50%", "44%"],
-          itemStyle: { borderColor: "#ffffff", borderWidth: 3 },
-          label: { color: "#303133", formatter: "{b} {c}" },
+          itemStyle: { borderColor: "#23242a", borderWidth: 3 },
+          label: { color: "#eceef2", formatter: "{b} {c}" },
           data: [
             { value: this.okCount, name: "可用", itemStyle: { color: "#67c23a" } },
             { value: this.badCount, name: "异常", itemStyle: { color: "#f56c6c" } },
-            { value: this.offCount, name: "停用", itemStyle: { color: "#c0c4cc" } },
+            { value: this.offCount, name: "停用", itemStyle: { color: "#555866" } },
           ].filter(d => d.value > 0),
         }],
       });
@@ -150,21 +150,21 @@ export default {
         grid: { left: 8, right: 16, top: 26, bottom: 4, containLabel: true },
         xAxis: { type: "value", max: 100,
           axisLabel: { color: "#909399", formatter: "{value}%" },
-          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
+          splitLine: { lineStyle: { color: "rgba(245,166,35,.12)" } } },
         yAxis: { type: "category", inverse: true,
           data: this.accounts.map(a => a.label || a.id),
-          axisLabel: { color: "#303133" },
-          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
+          axisLabel: { color: "#eceef2" },
+          axisLine: { lineStyle: { color: "rgba(245,166,35,.35)" } } },
         series: [{
           type: "bar", barWidth: 16,
           data: this.accounts.map(a => a.quota?.weekly_used_pct ?? 0),
           itemStyle: { borderRadius: [0, 8, 8, 0],
             color: new window.echarts.graphic.LinearGradient(0, 0, 1, 0, [
-              { offset: 0, color: "#409eff" }, { offset: 1, color: "#9b5bff" }]) },
-          label: { show: true, position: "right", color: "#606266",
+              { offset: 0, color: "#f5a623" }, { offset: 1, color: "#9b5bff" }]) },
+          label: { show: true, position: "right", color: "#b6bac4",
             formatter: "{c}%" },
           showBackground: true,
-          backgroundStyle: { color: "rgba(64,158,255,.08)", borderRadius: 8 },
+          backgroundStyle: { color: "rgba(245,166,35,.08)", borderRadius: 8 },
         }],
       });
 
@@ -176,19 +176,19 @@ export default {
       const inH = (ts, h) => ts >= h.t0 && ts < h.t0 + 3600;
       mk("trend", {
         tooltip: { trigger: "axis" },
-        legend: { textStyle: { color: "#606266" }, top: 0 },
+        legend: { textStyle: { color: "#b6bac4" }, top: 0 },
         grid: { left: 8, right: 14, top: 34, bottom: 4, containLabel: true },
         xAxis: { type: "category", data: hours.map(h => h.label),
           axisLabel: { color: "#909399", interval: 3 },
-          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
+          axisLine: { lineStyle: { color: "rgba(245,166,35,.35)" } } },
         yAxis: { type: "value", minInterval: 1,
           axisLabel: { color: "#909399" },
-          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
+          splitLine: { lineStyle: { color: "rgba(245,166,35,.12)" } } },
         series: [
           { name: "任务", type: "line", smooth: true, symbolSize: 6,
             data: hours.map(h => this.tasks.filter(t => inH(t.created_at, h)).length),
-            lineStyle: { color: "#409eff", width: 2.5 }, itemStyle: { color: "#409eff" },
-            areaStyle: { color: "rgba(64,158,255,.15)" } },
+            lineStyle: { color: "#f5a623", width: 2.5 }, itemStyle: { color: "#f5a623" },
+            areaStyle: { color: "rgba(245,166,35,.15)" } },
           { name: "媒体产出", type: "line", smooth: true, symbolSize: 6,
             data: hours.map(h => this.media.filter(m => inH(m.mtime, h)).length),
             lineStyle: { color: "#9b5bff", width: 2.5 }, itemStyle: { color: "#9b5bff" },
@@ -199,25 +199,25 @@ export default {
       mk("liquid", {
         series: [{ type: "liquidFill", radius: "82%",
           data: [Math.max(0, 1 - pct / 100)],
-          color: ["rgba(64,158,255,.65)"],
+          color: ["rgba(245,166,35,.65)"],
           backgroundStyle: { color: "rgba(236,245,255,.9)" },
           outline: { borderDistance: 4,
-            itemStyle: { borderColor: "#409eff", borderWidth: 2 } },
+            itemStyle: { borderColor: "#f5a623", borderWidth: 2 } },
           label: { formatter: (100 - pct) + "%\n周额度剩余",
-            color: "#303133", fontSize: 20, fontWeight: 800, lineHeight: 28 },
+            color: "#eceef2", fontSize: 20, fontWeight: 800, lineHeight: 28 },
         }],
       });
       // 媒体构成（真实字节）
       mk("mediaPie", {
         tooltip: { trigger: "item", formatter: p =>
           p.name + " " + p.value + " 个 · " + p.percent + "%" },
-        legend: { bottom: 0, textStyle: { color: "#606266" } },
+        legend: { bottom: 0, textStyle: { color: "#b6bac4" } },
         series: [{ type: "pie", radius: ["42%", "70%"], center: ["50%", "44%"],
           roseType: "radius",
-          itemStyle: { borderColor: "#ffffff", borderWidth: 3, borderRadius: 6 },
-          label: { color: "#303133", formatter: "{b} {c}" },
+          itemStyle: { borderColor: "#23242a", borderWidth: 3, borderRadius: 6 },
+          label: { color: "#eceef2", formatter: "{b} {c}" },
           data: [
-            { value: this.imgCount, name: "图片", itemStyle: { color: "#409eff" } },
+            { value: this.imgCount, name: "图片", itemStyle: { color: "#f5a623" } },
             { value: this.vidCount, name: "视频", itemStyle: { color: "#9b5bff" } },
           ].filter(d => d.value > 0),
         }],
@@ -228,16 +228,16 @@ export default {
       mk("taskBar", {
         grid: { left: 8, right: 16, top: 20, bottom: 4, containLabel: true },
         xAxis: { type: "category", data: Object.keys(st),
-          axisLabel: { color: "#606266" },
-          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
+          axisLabel: { color: "#b6bac4" },
+          axisLine: { lineStyle: { color: "rgba(245,166,35,.35)" } } },
         yAxis: { type: "value", minInterval: 1, axisLabel: { color: "#909399" },
-          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
+          splitLine: { lineStyle: { color: "rgba(245,166,35,.12)" } } },
         series: [{ type: "bar", barWidth: 34,
           data: Object.values(st),
           itemStyle: { borderRadius: [7, 7, 0, 0],
             color: new window.echarts.graphic.LinearGradient(0, 1, 0, 0, [
-              { offset: 0, color: "#79bbff" }, { offset: 1, color: "#409eff" }]) },
-          label: { show: true, position: "top", color: "#606266" } }],
+              { offset: 0, color: "#79bbff" }, { offset: 1, color: "#f5a623" }]) },
+          label: { show: true, position: "top", color: "#b6bac4" } }],
       });
     },
 
