@@ -1,6 +1,6 @@
 import { api, fmtTime, fmtLeft } from "../api.js";
 
-// 首页大屏总览：深色科技风，只做总览，不堆功能模块。
+// 首页大屏总览：白色浅色风，只做总览，不堆功能模块。
 function countUp(el, to, dur = 1100) {
   if (!el) return;
   const from = parseFloat(el.dataset.v || "0") || 0;
@@ -103,50 +103,50 @@ export default {
         series: [{
           type: "gauge", startAngle: 210, endAngle: -30, min: 0, max: 100,
           progress: { show: true, width: 16,
-            itemStyle: { color: pct > 80 ? "#ff5c7a" : pct > 50 ? "#ffb84d" : "#22d3ee" } },
-          axisLine: { lineStyle: { width: 16, color: [[1, "rgba(56,189,248,.15)"]] } },
+            itemStyle: { color: pct > 80 ? "#f56c6c" : pct > 50 ? "#e6a23c" : "#409eff" } },
+          axisLine: { lineStyle: { width: 16, color: [[1, "rgba(64,158,255,.15)"]] } },
           axisTick: { show: false }, splitLine: { show: false },
           axisLabel: { show: false }, pointer: { show: false },
           anchor: { show: false },
           detail: { valueAnimation: true, offsetCenter: [0, "5%"],
-            formatter: "{value}%", color: "#e0f2fe", fontSize: 34, fontWeight: 800 },
-          title: { offsetCenter: [0, "42%"], color: "#7dd3fc", fontSize: 12 },
+            formatter: "{value}%", color: "#303133", fontSize: 34, fontWeight: 800 },
+          title: { offsetCenter: [0, "42%"], color: "#909399", fontSize: 12 },
           data: [{ value: pct, name: "周额度平均已用" }],
         }],
       });
       mk("pie", {
         tooltip: { trigger: "item" },
-        legend: { bottom: 0, textStyle: { color: "#bae6fd" } },
+        legend: { bottom: 0, textStyle: { color: "#606266" } },
         series: [{
           type: "pie", radius: ["45%", "72%"], center: ["50%", "44%"],
-          itemStyle: { borderColor: "#071426", borderWidth: 3 },
-          label: { color: "#e0f2fe", formatter: "{b} {c}" },
+          itemStyle: { borderColor: "#ffffff", borderWidth: 3 },
+          label: { color: "#303133", formatter: "{b} {c}" },
           data: [
-            { value: this.okCount, name: "可用", itemStyle: { color: "#34d399" } },
-            { value: this.badCount, name: "异常", itemStyle: { color: "#fb7185" } },
-            { value: this.offCount, name: "停用", itemStyle: { color: "#64748b" } },
+            { value: this.okCount, name: "可用", itemStyle: { color: "#67c23a" } },
+            { value: this.badCount, name: "异常", itemStyle: { color: "#f56c6c" } },
+            { value: this.offCount, name: "停用", itemStyle: { color: "#c0c4cc" } },
           ].filter(d => d.value > 0),
         }],
       });
       mk("bar", {
         grid: { left: 8, right: 16, top: 26, bottom: 4, containLabel: true },
         xAxis: { type: "value", max: 100,
-          axisLabel: { color: "#7dd3fc", formatter: "{value}%" },
-          splitLine: { lineStyle: { color: "rgba(56,189,248,.12)" } } },
+          axisLabel: { color: "#909399", formatter: "{value}%" },
+          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
         yAxis: { type: "category", inverse: true,
           data: this.accounts.map(a => a.label || a.id),
-          axisLabel: { color: "#e0f2fe" },
-          axisLine: { lineStyle: { color: "rgba(56,189,248,.3)" } } },
+          axisLabel: { color: "#303133" },
+          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
         series: [{
           type: "bar", barWidth: 16,
           data: this.accounts.map(a => a.quota?.weekly_used_pct ?? 0),
           itemStyle: { borderRadius: [0, 8, 8, 0],
             color: new window.echarts.graphic.LinearGradient(0, 0, 1, 0, [
-              { offset: 0, color: "#0ea5e9" }, { offset: 1, color: "#a78bfa" }]) },
-          label: { show: true, position: "right", color: "#bae6fd",
+              { offset: 0, color: "#409eff" }, { offset: 1, color: "#9b5bff" }]) },
+          label: { show: true, position: "right", color: "#606266",
             formatter: "{c}%" },
           showBackground: true,
-          backgroundStyle: { color: "rgba(56,189,248,.10)", borderRadius: 8 },
+          backgroundStyle: { color: "rgba(64,158,255,.08)", borderRadius: 8 },
         }],
       });
 
@@ -158,49 +158,49 @@ export default {
       const inH = (ts, h) => ts >= h.t0 && ts < h.t0 + 3600;
       mk("trend", {
         tooltip: { trigger: "axis" },
-        legend: { textStyle: { color: "#bae6fd" }, top: 0 },
+        legend: { textStyle: { color: "#606266" }, top: 0 },
         grid: { left: 8, right: 14, top: 34, bottom: 4, containLabel: true },
         xAxis: { type: "category", data: hours.map(h => h.label),
-          axisLabel: { color: "#7dd3fc", interval: 3 },
-          axisLine: { lineStyle: { color: "rgba(56,189,248,.3)" } } },
+          axisLabel: { color: "#909399", interval: 3 },
+          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
         yAxis: { type: "value", minInterval: 1,
-          axisLabel: { color: "#7dd3fc" },
-          splitLine: { lineStyle: { color: "rgba(56,189,248,.12)" } } },
+          axisLabel: { color: "#909399" },
+          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
         series: [
           { name: "任务", type: "line", smooth: true, symbolSize: 6,
             data: hours.map(h => this.tasks.filter(t => inH(t.created_at, h)).length),
-            lineStyle: { color: "#22d3ee", width: 2.5 }, itemStyle: { color: "#22d3ee" },
-            areaStyle: { color: "rgba(34,211,238,.18)" } },
+            lineStyle: { color: "#409eff", width: 2.5 }, itemStyle: { color: "#409eff" },
+            areaStyle: { color: "rgba(64,158,255,.15)" } },
           { name: "媒体产出", type: "line", smooth: true, symbolSize: 6,
             data: hours.map(h => this.media.filter(m => inH(m.mtime, h)).length),
-            lineStyle: { color: "#a78bfa", width: 2.5 }, itemStyle: { color: "#a78bfa" },
-            areaStyle: { color: "rgba(167,139,250,.16)" } },
+            lineStyle: { color: "#9b5bff", width: 2.5 }, itemStyle: { color: "#9b5bff" },
+            areaStyle: { color: "rgba(155,91,255,.13)" } },
         ],
       });
       // 额度水位（剩余）
       mk("liquid", {
         series: [{ type: "liquidFill", radius: "82%",
           data: [Math.max(0, 1 - pct / 100)],
-          color: ["rgba(34,211,238,.75)"],
-          backgroundStyle: { color: "rgba(8,47,73,.5)" },
+          color: ["rgba(64,158,255,.65)"],
+          backgroundStyle: { color: "rgba(236,245,255,.9)" },
           outline: { borderDistance: 4,
-            itemStyle: { borderColor: "#22d3ee", borderWidth: 2 } },
+            itemStyle: { borderColor: "#409eff", borderWidth: 2 } },
           label: { formatter: (100 - pct) + "%\n周额度剩余",
-            color: "#e0f2fe", fontSize: 20, fontWeight: 800, lineHeight: 28 },
+            color: "#303133", fontSize: 20, fontWeight: 800, lineHeight: 28 },
         }],
       });
       // 媒体构成（真实字节）
       mk("mediaPie", {
         tooltip: { trigger: "item", formatter: p =>
           p.name + " " + p.value + " 个 · " + p.percent + "%" },
-        legend: { bottom: 0, textStyle: { color: "#bae6fd" } },
+        legend: { bottom: 0, textStyle: { color: "#606266" } },
         series: [{ type: "pie", radius: ["42%", "70%"], center: ["50%", "44%"],
           roseType: "radius",
-          itemStyle: { borderColor: "#071426", borderWidth: 3, borderRadius: 6 },
-          label: { color: "#e0f2fe", formatter: "{b} {c}" },
+          itemStyle: { borderColor: "#ffffff", borderWidth: 3, borderRadius: 6 },
+          label: { color: "#303133", formatter: "{b} {c}" },
           data: [
-            { value: this.imgCount, name: "图片", itemStyle: { color: "#38bdf8" } },
-            { value: this.vidCount, name: "视频", itemStyle: { color: "#a78bfa" } },
+            { value: this.imgCount, name: "图片", itemStyle: { color: "#409eff" } },
+            { value: this.vidCount, name: "视频", itemStyle: { color: "#9b5bff" } },
           ].filter(d => d.value > 0),
         }],
       });
@@ -210,16 +210,16 @@ export default {
       mk("taskBar", {
         grid: { left: 8, right: 16, top: 20, bottom: 4, containLabel: true },
         xAxis: { type: "category", data: Object.keys(st),
-          axisLabel: { color: "#bae6fd" },
-          axisLine: { lineStyle: { color: "rgba(56,189,248,.3)" } } },
-        yAxis: { type: "value", minInterval: 1, axisLabel: { color: "#7dd3fc" },
-          splitLine: { lineStyle: { color: "rgba(56,189,248,.12)" } } },
+          axisLabel: { color: "#606266" },
+          axisLine: { lineStyle: { color: "rgba(64,158,255,.35)" } } },
+        yAxis: { type: "value", minInterval: 1, axisLabel: { color: "#909399" },
+          splitLine: { lineStyle: { color: "rgba(64,158,255,.12)" } } },
         series: [{ type: "bar", barWidth: 34,
           data: Object.values(st),
           itemStyle: { borderRadius: [7, 7, 0, 0],
             color: new window.echarts.graphic.LinearGradient(0, 1, 0, 0, [
-              { offset: 0, color: "#0369a1" }, { offset: 1, color: "#22d3ee" }]) },
-          label: { show: true, position: "top", color: "#bae6fd" } }],
+              { offset: 0, color: "#79bbff" }, { offset: 1, color: "#409eff" }]) },
+          label: { show: true, position: "top", color: "#606266" } }],
       });
     },
 
@@ -237,15 +237,15 @@ export default {
       const g = new THREE.BufferGeometry();
       g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
       const stars = new THREE.Points(g, new THREE.PointsMaterial(
-        { color: 0x38bdf8, size: .045, transparent: true, opacity: .75 }));
+        { color: 0x409eff, size: .045, transparent: true, opacity: .45 }));
       scene.add(stars);
       // 地球线框
       const globe = new THREE.Mesh(new THREE.SphereGeometry(2.6, 28, 20),
-        new THREE.MeshBasicMaterial({ color: 0x22d3ee, wireframe: true,
-          transparent: true, opacity: .16 }));
+        new THREE.MeshBasicMaterial({ color: 0x79bbff, wireframe: true,
+          transparent: true, opacity: .22 }));
       globe.position.set(4.6, 1.1, -1); scene.add(globe);
       const ring = new THREE.Mesh(new THREE.TorusGeometry(3.4, .012, 8, 90),
-        new THREE.MeshBasicMaterial({ color: 0xa78bfa, transparent: true, opacity: .5 }));
+        new THREE.MeshBasicMaterial({ color: 0x9b5bff, transparent: true, opacity: .35 }));
       ring.position.copy(globe.position); ring.rotation.x = 1.25; scene.add(ring);
       this.renderer = renderer;
       const size = () => { const w = el.clientWidth, h = el.clientHeight;
