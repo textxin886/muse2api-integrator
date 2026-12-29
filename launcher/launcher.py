@@ -227,7 +227,8 @@ def main() -> int:
     })
 
     shell = subprocess.Popen([py, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1",
-                              "--port", str(args.port)], cwd=ROOT / "shell", env=env)
+                              "--port", str(args.port), "--timeout-keep-alive", "30",
+                              "--backlog", "2048", "--no-access-log"], cwd=ROOT / "shell", env=env)
     url = f"http://127.0.0.1:{args.port}/"
     if wait_health(url + "api/health", 60):
         print(f"[launcher] 工作台已就绪：{url}（Ctrl+C 退出）")

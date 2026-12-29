@@ -7,6 +7,6 @@ mkdir -p "$ROOT/logs" "$ROOT/data"
 PY="${PYTHON:-python3}"
 [ -x "$ROOT/runtime/python/bin/python" ] && PY="$ROOT/runtime/python/bin/python"
 (cd "$ROOT/shell" && nohup "$PY" -m uvicorn api.main:app \
-  --host "${SHELL_HOST:-127.0.0.1}" --port "${SHELL_PORT:-18610}" \
+  --host "${SHELL_HOST:-127.0.0.1}" --port "${SHELL_PORT:-18610}" --timeout-keep-alive 30 --backlog 2048 --no-access-log \
   >>"$ROOT/logs/shell.log" 2>&1 & echo $! >"$ROOT/logs/shell.pid")
 echo "shell: http://${SHELL_HOST:-127.0.0.1}:${SHELL_PORT:-18610}"

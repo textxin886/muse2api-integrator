@@ -12,7 +12,6 @@ const ICONS = {
   canvas: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/><path d="M10 7.5h4a3 3 0 0 1 3 3V13M6.5 11v3a3 3 0 0 0 3 3H14"/>',
   docs: '<path d="M6 3h8l4 4v14H6Z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
   proxy: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
-  kernels: '<rect x="7" y="7" width="10" height="10" rx="2"/><rect x="10.2" y="10.2" width="3.6" height="3.6" rx="1"/><path d="M9.5 7V4M14.5 7V4M9.5 20v-3M14.5 20v-3M7 9.5H4M7 14.5H4M20 9.5h-3M20 14.5h-3"/>',
   settings: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
   tasks: '<path d="M5 4h14v17H5Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   media: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m4 18 5.5-5 3.5 3.5L17 12l3 3.5"/>',
@@ -28,7 +27,6 @@ const TILES = [
   ["canvas", "创作画布", "节点编排生图、生视频与对话", "#f56c9c"],
   ["docs", "接口文档", "OpenAI 兼容接口与调用示例", "#2f9e8f"],
   ["proxy", "代理", "全局代理与各账号代理来源", "#5b8def"],
-  ["kernels", "内核 / 技能", "内核下载更新与技能清单", "#7c6cf0"],
   ["settings", "设置", "并发、超时、密钥与管理密码", "#909399"],
   ["tasks", "任务记录", "历次派活与生成任务结果", "#409eff"],
   ["media", "媒体库", "生成的图片与视频文件", "#e67e22"],
@@ -38,7 +36,8 @@ const TILES = [
 export default {
   name: "HomeGrid",
   props: { accounts: { type: Array, default: () => [] },
-           health: { type: Object, default: null } },
+           health: { type: Object, default: null },
+           summary: { type: Object, default: null } },
   emits: ["go"],
   data: () => ({ tiles: TILES, icons: ICONS, extra: {} }),
   computed: {
@@ -63,12 +62,6 @@ export default {
       if (n) b.chat = `${this.okCount} 号可聊`;
       if (e.groups != null) b.groups = `${e.groups} 个群`;
       if (e.proxy) b.proxy = e.proxy.has_global ? "全局已设" : "未设全局";
-      if (e.kernels != null || e.skills != null) {
-        const p = [];
-        if (e.kernels) p.push(`内核 ${e.kernels.installed}/${e.kernels.total}`);
-        if (e.skills != null) p.push(`技能 ${e.skills}`);
-        if (p.length) b.kernels = p.join(" · ");
-      }
       if (e.tasks != null) b.tasks = `${e.tasks} 条`;
       if (e.media != null) b.media = `${e.media} 个文件`;
       if (e.cleanup) b.cleanup = e.cleanup.running ? "执行中"
@@ -77,21 +70,22 @@ export default {
     },
   },
   async mounted() {
-    // 全部 allSettled：拉不到就没角标，首页照常可用
-    const [q, g, p, k, s, t, m, c] = await Promise.allSettled([
+    if (this.summary) {  // 聚合接口已带齐角标，不再逐个拉
+      const s = this.summary;
+      this.extra = { quota: s.quota, groups: s.groups, proxy: s.proxy,
+        tasks: (s.tasks || []).length, media: (s.media || []).length,
+        cleanup: s.cleanup };
+      return;
+    }
+    // 兜底：全部 allSettled，拉不到就没角标，首页照常可用
+    const [q, g, p, t, m, c] = await Promise.allSettled([
       api.consoleQuota(), api.consoleGroups(), api.proxyGet(),
-      api.kernels(), api.skills(), api.tasks(), api.media(),
+      api.tasks(), api.media(),
       api.cleanupStatus()]);
     const e = {};
     if (q.status === "fulfilled") e.quota = q.value;
     if (g.status === "fulfilled") e.groups = (g.value.groups || []).length;
     if (p.status === "fulfilled") e.proxy = p.value;
-    if (k.status === "fulfilled") {
-      const ks = k.value.kernels || [];
-      e.kernels = { total: ks.length,
-                    installed: ks.filter(x => x.installed).length };
-    }
-    if (s.status === "fulfilled") e.skills = (s.value.skills || []).length;
     if (t.status === "fulfilled")
       e.tasks = (t.value.tasks || t.value.items || []).length;
     if (m.status === "fulfilled") e.media = (m.value.media || []).length;

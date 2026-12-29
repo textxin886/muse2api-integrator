@@ -2,6 +2,7 @@
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Muse 专业画布</title>
+<meta name="canvas-version" content="pro-dark-v2">
 <style>
 *{box-sizing:border-box}
 :root{--bg:#101114;--panel:#1b1c20;--panel2:#23242a;--line:#34363f;--txt:#eceef2;--mut:#9aa0ad;
@@ -880,8 +881,36 @@ function normalize(){for(const w of doc.workspaces){
   w.nodes=(w.nodes||[]).map(n=>({text:"",neg:"",media:"",result:"",history:[],
    title:TYPES[n.type]?.label||n.type,ratio:"16:9",res:"720p",dur:15,
    model:"muse-video",mode:n.type==="image"?"image":"video",count:1,...n,
-   type:TYPES[n.type]?n.type:"note"}))}
+   type:TYPES[n.type]?n.type:"note"}));
+  migrateLegacy(w)}
  if(!ws()&&doc.workspaces.length)doc.active=doc.workspaces[0].id}
+/* 旧浅色画布数据（提示词→视频生成→预览三节点）迁移到专业形态：
+   视频/生图节点→生成配置卡（上游提示词并入分镜提示词），预览→生成结果 */
+function migrateLegacy(w){
+  const hasGen=w.nodes.some(n=>["gen","scene","ref"].includes(n.type));
+  if(hasGen)return;
+  const byId=id=>w.nodes.find(n=>n.id===id);
+  for(const n of w.nodes){
+    if(n.type==="video"||n.type==="image"){
+      const up=w.edges.filter(e=>e.to===n.id).map(e=>byId(e.from))
+        .filter(u=>u&&u.type==="prompt"&&u.text);
+      if(up.length&&!n.text)n.text=up.map(u=>u.text).join("\n");
+      n.mode=n.type;n.model=n.type==="image"?"muse-image":"muse-video";
+      n.type="gen";n.title=n.title&&n.title!=="视频生成"&&n.title!=="生视频"
+        ?n.title:"M01 · 分镜生成";
+    }else if(n.type==="preview"){
+      n.type="result";if(!n.title||n.title==="预览")n.title="生成结果";
+    }
+  }
+  // 提示词已并入生成卡的，删掉旧提示词节点与连线，避免三节点旧形态残留
+  const merged=new Set(w.edges.filter(e=>{
+    const a=byId(e.from),b=byId(e.to);
+    return a&&b&&a.type==="prompt"&&b.type==="gen"&&a.text}).map(e=>e.from));
+  if(merged.size){
+    w.nodes=w.nodes.filter(n=>!merged.has(n.id));
+    w.edges=w.edges.filter(e=>!merged.has(e.from)&&!merged.has(e.to));
+  }
+}
 async function load(){refreshPool();
  try{const d=await api("/api/canvas/workflow");
   if(d.workspaces?.length){doc=d;normalize();render();

@@ -15,24 +15,24 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from api import accounts as account_pool, auth, cleanup, console, kernels, proxy_test, self_update
+from api import accounts as account_pool, auth, cleanup, console, proxy_test, self_update
 from api.openai_api import router as openai_router
 from api.mcp_bridge import router as mcp_router
-from api import protocol_kernel
+from api import perf, protocol_kernel
 
 ROOT = Path(__file__).resolve().parents[2]          # integrator/
 LEDGER = ROOT / "data" / "ledger.json"
 CANVAS = ROOT / "data" / "canvas.json"
-SKILLS = ROOT / "skills"
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 app = FastAPI(title="muse2api-shell")
 app.middleware("http")(auth.guard)  # 工作台登录拦截；/v1 API 调用不受影响
+app.add_middleware(perf.PerfMiddleware)  # 静态不缓存+gzip（最外层）
 
 
 @app.get("/api/auth/status")
@@ -563,20 +563,6 @@ async def single_chat(body: SingleChat):
     return {"name": body.member.name, "reply": reply}
 
 
-@app.get("/api/skills")
-async def skills():
-    out = []
-    if SKILLS.is_dir():
-        for p in sorted(SKILLS.glob("*/skill.json")):
-            if p.parent.name.startswith("_"):
-                continue
-            try:
-                out.append(json.loads(p.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                continue
-    return {"skills": out}
-
-
 @app.get("/api/ledger")
 async def get_ledger():
     if LEDGER.is_file():
@@ -761,51 +747,6 @@ async def update_restart():
     return {"ok": True, "note": "正在重启，几秒后刷新页面"}
 
 
-# ---- 内核管理：kernels/ 清单驱动，下载/检测/更新由用户在面板触发 ----
-
-@app.get("/api/kernels")
-async def kernels_list():
-    return kernels.list_kernels()
-
-
-@app.post("/api/kernels/update-all")
-async def kernels_update_all():
-    try:
-        return await kernels.update_all()
-    except Exception as e:
-        raise HTTPException(502, f"批量更新失败: {e}")
-
-
-@app.post("/api/kernels/{kid}/check")
-async def kernels_check(kid: str):
-    try:
-        return await kernels.check(kid)
-    except KeyError:
-        raise HTTPException(404, "内核不存在")
-    except Exception as e:
-        raise HTTPException(502, f"检测失败: {e}")
-
-
-@app.post("/api/kernels/{kid}/download")
-async def kernels_download(kid: str):
-    try:
-        return await kernels.download(kid)
-    except KeyError:
-        raise HTTPException(404, "内核不存在")
-    except Exception as e:
-        raise HTTPException(502, f"下载失败: {e}")
-
-
-@app.post("/api/kernels/{kid}/update")
-async def kernels_update(kid: str):
-    try:
-        return await kernels.update(kid)
-    except KeyError:
-        raise HTTPException(404, "内核不存在")
-    except Exception as e:
-        raise HTTPException(502, f"更新失败: {e}")
-
-
 # ---- 多账号控制台：多账号隔离 / 额度看板 / 群聊派活（协议直连唯一通道） ----
 async def _accounts_enriched() -> list:
     accts = pool.list_accounts()
@@ -861,6 +802,50 @@ async def console_switch(body: dict):
 @app.get("/api/console/quota")
 async def console_quota():
     return console.quota_overview(await _accounts_enriched())
+
+
+_SUMMARY_CACHE: dict = {"at": 0.0, "data": None}
+
+
+@app.get("/api/home-summary")
+async def home_summary():
+    """首页聚合：九宫格角标+大屏一次拉齐，替代前端十余个接口串行/并行等待。
+
+    全部是本地文件/内存数据（额度为已落盘快照，不触发上游刷新），
+    5 秒缓存防刷新风暴；单项失败只缺该角标，不拖垮整页。
+    """
+    now = time.time()
+    if _SUMMARY_CACHE["data"] is not None and now - _SUMMARY_CACHE["at"] < 5:
+        return _SUMMARY_CACHE["data"]
+    accts = await _accounts_enriched()
+
+    def safe(fn, default=None):
+        try:
+            return fn()
+        except Exception:
+            return default
+
+    def media_items():
+        d = ROOT / "data" / "media"
+        return [{"name": f.name, "size": f.stat().st_size,
+                 "url": f"/media/{f.name}"}
+                for f in sorted(d.iterdir(), reverse=True) if f.is_file()] \
+            if d.is_dir() else []
+
+    data = {
+        "health": {"shell": "ok", "kernel": "protocol",
+                   "accounts": len(accts)},
+        "accounts": accts,
+        "quota": safe(lambda: console.quota_overview(accts)),
+        "groups": safe(lambda: len(console.load_groups())),
+        "proxy": {"has_global": bool(_global_proxy()),
+                  "global_masked": _mask_proxy(_global_proxy())},
+        "tasks": safe(lambda: console.list_tasks()[:100], []),
+        "media": safe(media_items, []),
+        "cleanup": safe(cleanup.status),
+    }
+    _SUMMARY_CACHE.update(at=now, data=data)
+    return data
 
 
 @app.post("/api/console/quota/refresh")
@@ -1056,14 +1041,22 @@ async def readyz():
     return {"status": "ok", "kernel": "protocol"}
 
 
-# 画布不再做独立单页：直达 /canvas.html 跳回工作台侧边栏画布页，
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+async def index_page():
+    # 本地 css/js 注入版本指纹防中间层旧缓存；响应 no-store 不缓存
+    return HTMLResponse(perf.render_index(WEB))
+
+
+# 画布不再做独立单页：直达 /canvas.html 跳回工作台画布页，
 # 只有工作台 iframe 带 ?embed=1 时才真正吐出 canvas.html 本体。
 @app.get("/canvas.html")
 @app.get("/canvas")
 async def canvas_page(request: Request):
     if request.query_params.get("embed"):
-        return FileResponse(WEB / "canvas.html", media_type="text/html")
-    return RedirectResponse("/#canvas", status_code=302)
+        return FileResponse(WEB / "canvas.html", media_type="text/html",
+                            headers={"Cache-Control": "no-store"})
+    return RedirectResponse("/#/canvas", status_code=302)
 
 
 if WEB.is_dir():

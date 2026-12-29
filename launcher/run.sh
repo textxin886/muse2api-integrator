@@ -22,7 +22,7 @@ s.close()
   sleep 1
 done
 cd "$ROOT/shell"
-"$PY" -m uvicorn api.main:app --host 127.0.0.1 --port 18610 &
+"$PY" -m uvicorn api.main:app --host 127.0.0.1 --port 18610 --timeout-keep-alive 30 --backlog 2048 --no-access-log &
 SHELL_PID=$!
 echo "$SHELL_PID" >"$ROOT/logs/shell.pid"
 wait "$SHELL_PID"

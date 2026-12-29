@@ -10,12 +10,14 @@ import TasksPage from "./components/TasksPage.js";
 import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
-import KernelsPage from "./components/KernelsPage.js";
 import LoginPage from "./components/LoginPage.js";
 import HomeGrid from "./components/HomeGrid.js";
 import ProxyPage from "./components/ProxyPage.js";
 
 const { createApp } = Vue;
+// 画布 iframe 带版本参数：每次发版 URL 变化，浏览器不会拿旧画布缓存
+const ASSET_V = new URL(import.meta.url).searchParams.get("v") || "dev";
+const CANVAS_SRC = `canvas.html?embed=1&v=${ASSET_V}`;
 // 路由表：[内部key, 侧栏图标, 名称]。规范 hash 为 #/<key>（首页 #/），
 // 旧 hash #<key> 与旧别名（见 ALIAS）继续兼容，跳转时统一写规范形式。
 const NAV = [
@@ -27,7 +29,6 @@ const NAV = [
   ["canvas", "canvas", "创作画布"],
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
-  ["kernels", "kernels", "内核 / 技能"],
   ["tasks", "tasks", "任务记录"],
   ["media", "media", "媒体库"],
   ["cleanup", "cleanup", "清理任务"],
@@ -35,7 +36,7 @@ const NAV = [
 ];
 const ALIAS = {
   console: "chat",        // 旧「多账号控制台」= 私聊
-  skills: "kernels", skill: "kernels",  // 技能已合并进内核管理分类
+  skills: "home", skill: "home", kernels: "home",  // 内核/技能已下线（全自研）
   overview: "home", bigscreen: "home", dashboard: "home",
   group: "groups", api: "docs", im: "chat", private: "chat",
 };
@@ -49,10 +50,10 @@ const pageFromHash = () => {
 
 const App = {
   components: { BigScreen, AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage, LoginPage, HomeGrid, ProxyPage },
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeGrid, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
-    loading: true, err: "", sideOpen: false, update: null, updateDlg: false,
-    authChecked: false, needSetup: false, authed: false, updating: false }),
+    loading: true, err: "", update: null, updateDlg: false,
+    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); });
     try {
@@ -96,7 +97,6 @@ const App = {
     go(k) {
       const key = ALIAS[k] || k;
       this.page = NAV.some(n => n[0] === key) ? key : "home";
-      this.sideOpen = false;
       // 用 location.hash 写入规范路由（#/xxx），可分享/可前进后退；
       // hashchange 会再同步一次 page，结果一致。
       if (location.hash !== hashOf(this.page)) location.hash = hashOf(this.page);
@@ -105,8 +105,9 @@ const App = {
     async refresh() {
       this.loading = true; this.err = "";
       try {
-        const [h, a] = await Promise.all([api.health(), api.accounts()]);
-        this.health = h; this.accounts = a.accounts || [];
+        const sum = await api.homeSummary();  // 一次聚合，替代多接口等待
+        this.summary = sum;
+        this.health = sum.health; this.accounts = sum.accounts || [];
       } catch (e) { this.err = "数据加载失败：" + e.message; }
       finally { this.loading = false; }
     },
@@ -115,22 +116,9 @@ const App = {
   <div v-if="!authChecked" class="login-wrap"><div class="muted">加载中…</div></div>
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
-    <div v-if="sideOpen" class="wb-mask" @click="sideOpen=false"></div>
-    <aside class="wb-side" :class="{open: sideOpen}">
-      <div class="wb-brand"><div class="wb-logo"><img class="wb-logo-img" src="assets/icons/logo.png" alt=""></div>
-        <div><div class="wb-title">Muse 工作台</div>
-        </div>
-      </div>
-      <nav>
-        <a v-for="[k,icon,label] in nav" :key="k" href="javascript:void 0"
-           :class="{active: page===k}" @click="go(k)">
-          <img class="wb-icon" :src="'assets/icons/'+icon+'.png'" alt="">{{ label }}</a>
-      </nav>
-      <div class="wb-side-foot muted">Vue 3 + Element Plus<br>协议直连 · 全自研<br v-if="update">本体 v{{ update?.current }}</div>
-    </aside>
     <main class="wb-main">
       <header class="wb-header">
-        <button class="wb-menu-btn" @click="sideOpen=true" aria-label="菜单"><img class="wb-icon" src="assets/icons/menu.png" alt=""></button>
+        <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
         <div class="spacer"></div>
         <el-badge v-if="update?.has_update" is-dot type="danger">
@@ -149,10 +137,10 @@ const App = {
       </nav>
 
       <template v-if="page==='home'">
-        <home-grid :accounts="accounts" :health="health" @go="go" />
-        <big-screen />
+        <home-grid :accounts="accounts" :health="health" :summary="summary" @go="go" />
+        <big-screen :summary="summary" />
       </template>
-      <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html?embed=1" title="创作画布"></iframe>
+      <iframe v-else-if="page==='canvas'" class="canvas-frame" :src="canvasSrc" title="创作画布"></iframe>
       <account-console v-else-if="page==='chat'" />
       <quota-board v-else-if="page==='quota'" />
       <group-chat v-else-if="page==='groups'" />
@@ -162,7 +150,6 @@ const App = {
       <media-library v-else-if="page==='media'" />
       <api-docs v-else-if="page==='docs'" />
       <cleanup-panel v-else-if="page==='cleanup'" />
-      <kernels-page v-else-if="page==='kernels'" />
       <settings-page v-else-if="page==='settings'" />
     </main>
     <el-dialog v-model="updateDlg" title="本体有新版本" width="min(560px,94vw)">

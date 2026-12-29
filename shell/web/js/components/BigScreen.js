@@ -16,8 +16,26 @@ function countUp(el, to, dur = 1100) {
   requestAnimationFrame(step);
 }
 
+// ECharts/Three 体积大且只有大屏用：首页首屏不加载，挂载后懒加载
+const _lazy = {};
+function loadScript(src) {
+  if (!_lazy[src]) _lazy[src] = new Promise((res, rej) => {
+    const el = document.createElement("script");
+    el.src = src; el.onload = res; el.onerror = rej;
+    document.head.appendChild(el);
+  });
+  return _lazy[src];
+}
+async function loadChartsLib() {
+  if (!window.echarts)
+    await loadScript("https://unpkg.com/echarts@5/dist/echarts.min.js");
+  if (!window.THREE)
+    await loadScript("https://unpkg.com/three@0.160.0/build/three.min.js");
+}
+
 export default {
   name: "BigScreen",
+  props: { summary: { type: Object, default: null } },
   data: () => ({
     now: new Date(), health: null, accounts: [], tasks: [], media: [],
     cleanup: null, err: "", timer: null, charts: [],
@@ -73,17 +91,17 @@ export default {
     resize() { this.charts.forEach(c => c.resize && c.resize()); },
     async load(silent) {
       try {
-        const [h, a, t, m, c] = await Promise.allSettled([
-          api.health(), api.accounts(), api.tasks(), api.media(),
-          api.cleanupStatus()]);
-        if (h.status === "fulfilled") this.health = h.value;
-        if (a.status === "fulfilled") this.accounts = a.value.accounts || [];
-        if (t.status === "fulfilled") this.tasks = t.value.tasks || t.value.items || [];
-        if (m.status === "fulfilled") this.media = m.value.media || [];
-        if (c.status === "fulfilled") this.cleanup = c.value;
+        const sum = (!silent && this.summary) || await api.homeSummary();
+        this.health = sum.health; this.accounts = sum.accounts || [];
+        this.tasks = sum.tasks || []; this.media = sum.media || [];
+        this.cleanup = sum.cleanup;
         this.err = "";
       } catch (e) { if (!silent) this.err = e.message; }
-      this.$nextTick(() => { this.animateNums(); this.drawCharts(); this.initThree(); });
+      this.$nextTick(async () => {
+        this.animateNums();
+        try { await loadChartsLib(); } catch { return; }
+        this.drawCharts(); this.initThree();
+      });
     },
     animateNums() {
       this.$el.querySelectorAll("[data-count]").forEach(el =>

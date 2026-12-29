@@ -9,20 +9,14 @@ body{margin:0;background:var(--wb-bg);color:var(--wb-text);
   font:14px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh}
 a{color:var(--wb-accent);text-decoration:none}
 .wb-layout{display:flex;min-height:100vh}
-.wb-side{width:216px;flex:0 0 216px;background:#fff;border-right:1px solid var(--wb-border);
-  padding:18px 14px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
 .wb-brand{display:flex;gap:12px;align-items:center;padding:2px 6px}
 .wb-logo{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-size:21px;
   background:linear-gradient(135deg,#409eff,#9b5bff);color:#fff}
 .wb-title{font-size:17px;font-weight:700}
 .wb-sub{color:var(--wb-muted);font-size:12px}
-.wb-side nav{display:flex;flex-direction:column;gap:4px}
-.wb-side nav a{display:flex;gap:10px;align-items:center;padding:10px 12px;border-radius:9px;
-  color:var(--wb-text);font-size:14px}
-.wb-side nav a:hover{background:#ecf5ff}
-.wb-side nav a.active{background:#ecf5ff;color:var(--wb-accent);font-weight:700}
-.wb-side-foot{margin-top:auto;padding:0 6px}
 .wb-main{flex:1;min-width:0;padding:20px 24px 48px;max-width:1400px;margin:0 auto;width:100%}
+.wb-home-btn{border:1px solid var(--wb-border);background:#fff;border-radius:8px;padding:6px 12px;cursor:pointer;font-size:14px}
+.wb-home-btn:hover{border-color:var(--wb-accent);color:var(--wb-accent)}
 .wb-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
 .wb-page-title{font-size:21px;font-weight:700}
 .wb-header .spacer{flex:1}
@@ -35,8 +29,7 @@ a{color:var(--wb-accent);text-decoration:none}
 .col-6{grid-column:span 6}.col-7{grid-column:span 7}.col-8{grid-column:span 8}
 .col-12{grid-column:span 12}
 @media(max-width:1000px){.col-3,.col-4,.col-5,.col-6,.col-7,.col-8{grid-column:span 12}
-  .wb-side{width:64px;flex-basis:64px}.wb-side nav a{font-size:0;justify-content:center}
-  .wb-brand div:last-child,.wb-side-foot{display:none}}
+}
 .stat-num{font-size:30px;font-weight:800;line-height:1.15}
 .stat-label{color:var(--wb-muted);font-size:12px;margin-top:4px}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:1px}
@@ -70,8 +63,6 @@ pre.out{background:#f7f8fa;border:1px solid var(--wb-border);border-radius:10px;
 .wb-card h3 .wb-icon{width:22px;height:22px}
 .quick .qi .wb-icon{width:34px;height:34px;border-radius:9px}
 .wb-logo{background:none}.wb-logo-img{width:40px;height:40px;border-radius:11px;display:block}
-.wb-menu-btn{display:none;border:0;background:none;padding:4px;cursor:pointer}
-.wb-mask{display:none}
 /* 表格横滚与弹窗适配 */
 .el-table{width:100%}
 .el-table__body-wrapper,.el-table__header-wrapper{overflow-x:auto}
@@ -82,15 +73,8 @@ img{max-width:100%}
   .col-3,.col-4{grid-column:span 6}.col-5,.col-6,.col-7,.col-8{grid-column:span 12}
   .wb-main{padding:16px 16px 40px}
 }
-/* 手机：导航抽屉 */
+/* 手机 */
 @media(max-width:768px){
-  .wb-side{position:fixed;left:0;top:0;z-index:1000;width:230px;flex-basis:230px;
-    transform:translateX(-105%);transition:transform .25s;box-shadow:2px 0 16px rgba(0,0,0,.12)}
-  .wb-side.open{transform:none}
-  .wb-side nav a{font-size:14px;justify-content:flex-start}
-  .wb-brand div:last-child,.wb-side-foot{display:block}
-  .wb-mask{display:block;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:999}
-  .wb-menu-btn{display:block}
   .wb-main{padding:12px 12px 36px}
   .wb-grid{gap:12px}
   .col-3,.col-4,.col-5,.col-6,.col-7,.col-8,.col-12{grid-column:span 12}
