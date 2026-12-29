@@ -4,19 +4,75 @@
 [![Release](https://img.shields.io/github/v/release/textxin886/muse2api-integrator)](https://github.com/textxin886/muse2api-integrator/releases/latest)
 [![Build](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml/badge.svg)](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml)
 
-muse2api 整合包：在上游 [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api)
-（账号池转 OpenAI 兼容 API 内核）之上聚合自有功能的工作台与启动器，
-仿秋叶整合包思路——上游只读跟更新，自有功能全部长在外层，更新不冲突。
+**把 Muse 账号变成你自己的 OpenAI 兼容 API，再配一个好看的工作台。**
+
+在上游 [czg86389-hub/muse2api](https://github.com/czg86389-hub/muse2api)
+（账号池转 API 内核）之上聚合自有功能：Vue 工作台数据大屏、节点画布、
+账号登录器 exe、内核管理、旁聊自动清理。仿秋叶整合包思路——
+**上游只读跟更新，自有功能全部长在外层，更新永不冲突。**
 
 > ⭐ **觉得有用欢迎点个 Star！** 你的星标是持续更新的最大动力，
 > 也方便以后在自己的 Star 列表里找到本项目。
 
-<!-- 截图占位：工作台大屏 / 账号池 / 节点画布截图放 docs/screenshots/ 后取消注释
+<!-- 截图：把工作台大屏 / 账号池 / 节点画布截图放 docs/screenshots/ 后取消注释
 ![工作台大屏](docs/screenshots/dashboard.png)
 ![账号池](docs/screenshots/accounts.png)
 ![节点画布](docs/screenshots/canvas.png)
 -->
 📸 界面截图即将补充（工作台大屏 / 账号池 / 节点画布）。
+
+## 痛点
+
+用 Muse 账号做产能，常见几个麻烦：
+
+- **上号麻烦**：原版要装浏览器扩展/油猴同步 cookie，多账号还要隔离容器手动折腾。
+- **面板简陋**：只有运维面板，没有额度总览、媒体库、任务记录一体的好用工作台。
+- **改了不能更新**：在上游代码上改功能，下次上游更新就冲突，越改越不敢更新。
+- **旁聊爆炸**：每次 API 调用都在账号里新建一个旁聊，几天就刷满几百个。
+- **部署折腾**：装 Python、装依赖、配环境变量、占 C 盘，换台机器又来一遍。
+- **给 AI 调用不方便**：别的 AI/Agent 想查额度、生图生视频，没有现成封装。
+
+## 优势
+
+| 能力 | 原版 muse2api | 叠号（桌面多账号） | **本整合包** |
+|---|---|---|---|
+| 账号池转 OpenAI API | ✅ | ❌ 桌面聊天 | ✅ |
+| 对话/生图/生视频接口 | ✅ | ❌ | ✅ |
+| 上号方式 | 扩展/油猴同步 | 应用内登录 | **exe 登录器，隔离容器自动同步** |
+| 工作台面板 | 运维面板 | 微信式聊天界面 | **Vue 大屏+账号/任务/媒体/文档/设置全功能** |
+| 节点画布（提示词→首帧→视频） | ❌ | ❌ | ✅ |
+| 旁聊自动清理 | ❌ | ❌ | ✅ 每天一次删 7 天未用 |
+| 内核管理/一键更新 | 手动 git | 应用更新 | ✅ 面板检测/批量更新，备份后更新 |
+| 改功能与跟更新冲突 | 改了就冲突 | — | **外层聚合，上游只读零冲突** |
+| 绿色包（不占 C 盘） | ❌ | 安装包 | ✅ 解压即用，删文件夹卸载 |
+| 给其他 AI 的 skill 封装 | ❌ | ❌ | ✅ muse-media skill |
+| Win / Linux | Linux 为主 | 四端应用 | ✅ 双平台绿色包 |
+
+一句话：**原版的产能 + 叠号的上号体验 + 自己的工作台和画布，
+而且永远能跟上游更新。**
+
+## 功能清单
+
+- **数据大屏**：Three.js 粒子背景 + ECharts 额度仪表/趋势/分布，
+  账号、额度、任务、媒体、清理状态一屏总览，60 秒自动刷新。
+- **账号池管理**：列表、新增（cookie 导入/批量）、删除、启停、
+  绑/解代理、验活、刷额度、清视频冷却、下载登录器。
+- **账号登录器 exe**（Windows）：隔离浏览器容器登录 muse.ai，
+  自动同步会话，同标签覆盖更新不重复建号，支持批量 txt 导入，
+  代理一并绑定。不用浏览器扩展。
+- **节点画布**：提示词 → 首帧生图 → 生视频 → 预览，
+  拖拽连线、单节点/整链运行、工作流保存加载，侧边栏内打开。
+- **任务记录 / 媒体库**：生成任务列表、媒体预览与批量删除。
+- **接口文档页**：chat/image/video/quota/cleanup 示例带一键复制。
+- **OpenAI 兼容接口**：`/v1/chat/completions`、`/v1/responses`、
+  `/v1/images/generations`、`/v1/videos`，Trae/Codex 等客户端直接接。
+- **旁聊清理任务**：每天检查一次（调用时也可触发，一天最多一次），
+  只删超过 7 天未更新的旁聊，保留主对话；面板状态 + API。
+- **内核管理**：一内核一清单隔离，检测最新版、有新版才显示更新、
+  批量更新，更新前自动备份 data/.env。
+- **系统设置**：并发/超时/媒体保留/清理开关面板读改，密钥不回显。
+- **muse-media skill**：给其他 AI 用的封装（查额度/对话/生图/生视频）。
+- **白色主题 + 响应式**：手机抽屉导航，图片图标。
 
 ## 下载
 
@@ -26,87 +82,51 @@ muse2api 整合包：在上游 [czg86389-hub/muse2api](https://github.com/czg863
 |---|---|
 | `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器 |
 | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
-| `Muse-account-login-windows.zip` | Windows 账号登录器 exe，填自己的服务地址与密钥上号 |
+| `Muse-account-login-windows.zip` | Windows 账号登录器 exe |
 
 绿色包所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，
 删文件夹即卸载干净。首次运行自动下载上游内核并生成管理密钥。
 
-## 功能
-
-- **工作台**（Vue 3 + Element Plus，白色主题、响应式）：首页数据大屏、
-  账号池管理（新增/删除/启停/绑代理/验活/刷额度）、任务记录、媒体库、
-  接口文档、系统设置、技能列表、接口测试、侧边栏节点画布
-  （提示词 → 首帧生图 → 生视频 → 预览）。
-- **OpenAI 兼容接口**：`/v1/chat/completions`、`/v1/responses`、
-  `/v1/images/generations`、`/v1/videos`（上游内核提供，shell 反向代理）。
-- **账号登录器**（Windows exe）：隔离浏览器容器登录 muse.ai，
-  自动同步会话到账号池，同标签覆盖更新，支持批量 txt 导入；
-  不用浏览器扩展。
-- **旁聊清理任务**：每天检查一次（调用时也可触发，一天最多一次），
-  自动删除超过 7 天未更新的旁聊，保留主对话与近期对话；
-  提供 `/api/cleanup/status|list|run` 接口与面板手动触发。
-- **内核管理**：一内核一清单隔离（`kernels/`），面板查看内核列表、
-  检测最新版本、有新版才显示更新、支持批量更新；
-  仓库不带内核本体，用户首次运行/面板内自行下载。
-- **muse-media skill**：给其他 AI 用的技能封装
-  （查额度 / 对话 / 生图 / 生视频），见 `skills/muse-media/`。
-
-## 架构
-
-```
-upstream/   上游内核（git，只读，永不改文件；不进本仓库，首次运行下载）
-shell/      自有工程
-  web/      工作台页面（Vue CDN，组件拆分）
-  api/      后端（FastAPI），服务端带密钥代理上游，前端不带钥
-  adapter/  适配层，唯一碰 upstream 的地方
-launcher/   启动器（绿色包原生启动器 + 账号登录器 + 清理脚本）
-kernels/    内核清单（只放 kernel.json，不带本体）
-skills/     技能插槽，一技能一文件夹
-data/       运行时数据与密钥（不进 git，更新永不覆盖）
-```
-
-原则：上游的东西不能改，改了就不能跟更新。自有功能经 adapter 调
-upstream 的 HTTP 接口聚合；上游接口变化只改 adapter 一层。
-
-端口：shell 工作台 `18610` 对外，upstream `18611` 只绑本机，
-浏览器调试端口只绑本机。公网部署建议域名 + HTTPS 反代到 18610，
-不要把端口直接暴露公网。
-
 ## 快速开始
 
-### 绿色包（推荐，Windows / Linux）
+### 绿色包（推荐）
 
-从 [Releases](https://github.com/textxin886/muse2api-integrator/releases/latest)
-下载对应平台绿色包（见上方「下载」表），解压后运行
-启动器即可。所有环境依赖都在包目录内（包内 Python、缓存、配置、
-日志），不占 C 盘、不写系统环境变量，删文件夹即卸载干净。
-首次运行自动下载上游内核并生成管理密钥，浏览器打开
-http://127.0.0.1:18610 进入工作台。
+下载对应平台绿色包，解压运行启动器，浏览器打开
+http://127.0.0.1:18610 进入工作台。首次运行自动下载内核、
+生成 `.env` 与随机管理密钥（`.env` 不用自己建，已在 `.gitignore`）。
+
+上号：运行账号登录器 exe，填服务地址、API Key、账号标签，
+登录 muse.ai 后自动同步到账号池；也可在工作台粘贴 cookie 导入。
+
+接客户端：接口地址 `http://127.0.0.1:18610/v1`，模型 `muse-spark`，
+密钥填管理密钥。生图 `muse-image`，生视频 `muse-video-2.0`。
 
 ### 源码运行
 
 ```bash
 git clone https://github.com/textxin886/muse2api-integrator.git
 cd muse2api-integrator
-python launcher/launcher.py          # 首次运行下载内核、生成 .env、拉起双进程
-# 或手动：pip install -r shell/requirements.txt 后 bash launcher/run.sh
+python launcher/launcher.py   # 首次下载内核、生成 .env、拉起双进程
 ```
 
-账号上号：运行账号登录器 exe，填服务地址（默认
-http://127.0.0.1:18610）、API Key、账号标签，登录后自动同步；
-也可在工作台账号池页粘贴 cookie 导入。
+## 架构
 
-### 配置（.env）
+```
+upstream/   上游内核（git，只读，永不改；不进本仓库，首次运行下载）
+shell/      自有工程
+  web/      工作台（Vue 3 + Element Plus CDN，组件拆分）
+  api/      后端 FastAPI，服务端带密钥代理上游，前端不带钥
+  adapter/  适配层，唯一碰 upstream 的地方
+launcher/   启动器 + 账号登录器 + 清理脚本
+kernels/    内核清单（只放 kernel.json，不带本体）
+skills/     技能插槽，一技能一文件夹
+data/       运行时数据与密钥（不进 git，更新永不覆盖）
+```
 
-`.env` 不用自己建：首次运行启动器自动生成（含随机管理密钥），
-且已在 `.gitignore` 名单内，不会进仓库。需要手动改配置时，
-参考 [.env.example](.env.example) 模板说明，改包目录内的 `.env` 即可，
-不要把真实密钥提交到 git。
+端口：工作台 `18610` 对外，上游 `18611` 与浏览器调试端口只绑本机。
+公网部署建议域名 + HTTPS 反代到 18610，不要直接暴露端口。
 
 ## 内核管理
-
-`kernels/` 下一内核一文件夹，只放 `kernel.json` 清单
-（名称/来源/版本/路径/更新方式）：
 
 | 内核 | 类型 | 说明 |
 |---|---|---|
@@ -114,26 +134,39 @@ http://127.0.0.1:18610）、API Key、账号标签，登录后自动同步；
 | muse-cli | pip | 旁聊清理用的 VM 网关协议包，独立 venv |
 | muse-media-skill | local | 自有技能，随仓库走 |
 
-工作台「内核管理」页可检测最新版本、单更新或批量更新，
-更新前自动备份 `data/` 与 `.env`，有本地改动时中止。
+仓库不带内核本体，用户首次运行/面板内自行下载；
+更新前备份，有本地改动中止。
 
-## 旁聊清理
+## FAQ
 
-接口调用会在账号里不断新建旁聊。清理任务每天最多执行一次，
-只删 `is_thread` 且非主对话、超过 7 天未更新的旁聊：
+**账号会过期要反复登录吗？**
+保活守护每 15 分钟静默续签（48h 租约 + 30 天会话 + 90 天免密令牌
+滚动续），服务一直跑、代理通，长期不用重新登录。
 
-- `GET /api/cleanup/status` 状态
-- `GET /api/cleanup/list` 只读清单（不删）
-- `POST /api/cleanup/run` 手动触发
+**支持工具调用吗？**
+`/v1/chat/completions` 有协议适配层可返回结构化 `tool_calls`；
+`/v1/responses`、`/v1/messages` 为纯文本。
 
-环境变量 `CLEANUP_ENABLED=0` 可关闭。
+**聊天慢/超时怎么办？**
+生成要驱动 muse.ai 页面，机器内存小会慢。建议流式调用、
+服务器内存 4G 起，或把服务挪到性能更好的机器。
+
+**旁聊清理会误删我的对话吗？**
+只删旁聊（is_thread）且非主对话、超过 7 天未更新的；
+清单接口可先只读查看。专用账号最稳妥。
+
+**更新会覆盖我的账号和配置吗？**
+不会。`data/` 与 `.env` 不进 git、更新不覆盖，内核更新前自动备份。
+
+**能部署到公网吗？**
+可以，域名 + HTTPS 反代 18610，管理密钥上线前换强密钥；
+18611 等内部端口不要暴露。
 
 ## 开发
 
 开发看 [开发说明.md](开发说明.md)，扩展看 [扩展说明.md](扩展说明.md)。
-打包：`.github/workflows/build.yml` 双平台（Windows / Linux）
-构建绿色包 + 账号登录器 exe，手动触发只出 artifact；
-打 `v*` tag 自动创建 GitHub Release 并上传全部产物。
+打包：GitHub Actions 双平台构建绿色包 + 登录器，打 `v*` tag
+自动创建 Release 上传产物。
 
 ## 免责声明
 
