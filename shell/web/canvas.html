@@ -168,7 +168,7 @@ render();
 <button onclick="cleanupRun()" style="margin-left:6px">立即清理</button></div>
 <script>
 async function cleanupLoad(){try{const d=await(await fetch("/api/cleanup/status")).json();
-document.getElementById("cleanup-status").textContent=d.running?"执行中…":(d.last_run?("上次 "+new Date(d.last_run*1000).toLocaleString()):"尚未执行")+" · 每天一次，删7天未用旁聊";
+document.getElementById("cleanup-status").textContent=d.running?"执行中…":(d.last_run?("上次 "+new Date(d.last_run*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})):"尚未执行")+" · 每天一次，删7天未用旁聊";
 }catch(e){document.getElementById("cleanup-status").textContent="状态读取失败"}}
 async function cleanupRun(){document.getElementById("cleanup-status").textContent="执行中…";
 await fetch("/api/cleanup/run",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});cleanupLoad()}

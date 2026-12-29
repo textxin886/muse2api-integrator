@@ -1,4 +1,4 @@
-import { api, fmtTime, fmtLeft } from "../api.js";
+import { api, fmtTime, fmtLeft, fmtClock, fmtDate } from "../api.js";
 
 // 首页大屏总览：白色浅色风，只做总览，不堆功能模块。
 function countUp(el, to, dur = 1100) {
@@ -47,13 +47,8 @@ export default {
     taskFail() {
       return this.tasks.filter(t => /fail|error/i.test(t.status || "")).length;
     },
-    clock() {
-      return this.now.toLocaleTimeString("zh-CN", { hour12: false });
-    },
-    dateStr() {
-      return this.now.toLocaleDateString("zh-CN",
-        { year: "numeric", month: "long", day: "numeric", weekday: "long" });
-    },
+    clock() { return fmtClock(this.now); },
+    dateStr() { return fmtDate(this.now); },
   },
   async mounted() {
     await this.load();

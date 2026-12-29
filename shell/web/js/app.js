@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, fmtDateTime } from "./api.js";
 import BigScreen from "./components/BigScreen.js";
 import AccountPool from "./components/AccountPool.js";
 import CleanupPanel from "./components/CleanupPanel.js";
@@ -40,6 +40,7 @@ const App = {
     api.updateCheck().then(u => { this.update = u; }).catch(() => {});
   },
   methods: {
+    fmtDateTime,
     go(k) {
       this.page = k; this.sideOpen = false;
       history.replaceState(null, "", "#" + k);
@@ -93,11 +94,8 @@ const App = {
     </main>
     <el-dialog v-model="updateDlg" title="本体有新版本" width="min(560px,94vw)">
       <p>当前 v{{ update?.current }} → 最新 <b>v{{ update?.latest }}</b>
-        <span class="muted">{{ update?.published_at }}</span></p>
+        <span class="muted">{{ fmtDateTime(update?.published_at) }}</span></p>
       <pre style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#f5f7fa;padding:12px;border-radius:8px">{{ update?.notes || "无更新说明" }}</pre>
-      <div v-if="update?.assets?.length" style="display:flex;flex-direction:column;gap:6px">
-        <a v-for="a in update.assets" :key="a.name" :href="a.url" target="_blank">{{ a.name }}（{{ (a.size/1048576).toFixed(1) }} MB）</a>
-      </div>
       <template #footer>
         <el-button @click="updateDlg=false">稍后</el-button>
         <el-button type="primary" @click="window.open(update.url,'_blank')">去 GitHub 下载</el-button>

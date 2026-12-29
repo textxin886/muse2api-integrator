@@ -1,4 +1,6 @@
 // 统一接口层：页面只调自家 /api/*，密钥在服务端，前端不带钥。
+import { fmtDateTime } from "./utils/time.js";
+export { fmtDateTime, fmtDate, fmtClock } from "./utils/time.js";
 async function req(path, opt = {}) {
   const r = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -71,8 +73,7 @@ export async function downloadLogin() {
   URL.revokeObjectURL(a.href);
 }
 
-export const fmtTime = (ts) =>
-  ts ? new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
+export const fmtTime = fmtDateTime; // 全站统一东八区，见 utils/time.js
 export const fmtLeft = (ts) => {
   if (!ts) return "—";
   const s = ts - Math.floor(Date.now() / 1000);
