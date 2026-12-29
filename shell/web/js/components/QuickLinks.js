@@ -4,7 +4,7 @@ export default {
   <div class="wb-card">
     <h3><img class="wb-icon" src="assets/icons/rocket.png" alt=""> 快捷入口</h3>
     <div class="quick">
-      <a href="canvas.html"><div class="qi"><img class="wb-icon" src="assets/icons/canvas.png" alt=""></div><div class="qt">节点画布</div>
+      <a href="/#canvas"><div class="qi"><img class="wb-icon" src="assets/icons/canvas.png" alt=""></div><div class="qt">节点画布</div>
         <div class="qd">提示词 → 首帧生图 → 视频 → 预览</div></a>
       <a href="/admin" target="_blank"><div class="qi"><img class="wb-icon" src="assets/icons/admin.png" alt=""></div><div class="qt">管理面板</div>
         <div class="qd">账号导入、代理、任务记录（上游原版）</div></a>

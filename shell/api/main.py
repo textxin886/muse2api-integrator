@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -446,6 +446,16 @@ async def proxy_healthz(request: Request):
 @app.get("/readyz")
 async def proxy_readyz(request: Request):
     return await _proxy(request, "readyz")
+
+
+# 画布不再做独立单页：直达 /canvas.html 跳回工作台侧边栏画布页，
+# 只有工作台 iframe 带 ?embed=1 时才真正吐出 canvas.html 本体。
+@app.get("/canvas.html")
+@app.get("/canvas")
+async def canvas_page(request: Request):
+    if request.query_params.get("embed"):
+        return FileResponse(WEB / "canvas.html", media_type="text/html")
+    return RedirectResponse("/#canvas", status_code=302)
 
 
 if WEB.is_dir():

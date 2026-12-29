@@ -26,13 +26,25 @@ const NAV = [
   ["settings", "settings", "系统设置"],
 ];
 
+const pageFromHash = () => {
+  const k = location.hash.replace(/^#\/?/, "");
+  return NAV.some(n => n[0] === k) ? k : "home";
+};
+
 const App = {
   components: { BigScreen, AccountPool, CleanupPanel, QuickLinks, SkillList,
     ApiTest, TasksPage, MediaLibrary, ApiDocs, SettingsPage, KernelsPage },
-  data: () => ({ page: "home", nav: NAV, health: null, accounts: [],
+  data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", sideOpen: false }),
-  async mounted() { await this.refresh(); },
+  async mounted() {
+    addEventListener("hashchange", () => { this.page = pageFromHash(); });
+    await this.refresh();
+  },
   methods: {
+    go(k) {
+      this.page = k; this.sideOpen = false;
+      history.replaceState(null, "", "#" + k);
+    },
     async refresh() {
       this.loading = true; this.err = "";
       try {
@@ -52,7 +64,7 @@ const App = {
       </div>
       <nav>
         <a v-for="[k,icon,label] in nav" :key="k" href="javascript:void 0"
-           :class="{active: page===k}" @click="page=k;sideOpen=false">
+           :class="{active: page===k}" @click="go(k)">
           <img class="wb-icon" :src="'assets/icons/'+icon+'.png'" alt="">{{ label }}</a>
         <a href="/admin" target="_blank"><img class="wb-icon" src="assets/icons/admin.png" alt="">上游管理面板</a>
       </nav>
@@ -68,7 +80,7 @@ const App = {
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
 
       <big-screen v-if="page==='home'" />
-      <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html" title="节点画布"></iframe>
+      <iframe v-else-if="page==='canvas'" class="canvas-frame" src="canvas.html?embed=1" title="节点画布"></iframe>
       <account-pool v-else-if="page==='accounts'" :accounts="accounts" :loading="loading" @refresh="refresh" />
       <tasks-page v-else-if="page==='tasks'" />
       <media-library v-else-if="page==='media'" />
