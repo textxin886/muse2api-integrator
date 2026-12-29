@@ -80,12 +80,24 @@
 
 | 文件 | 说明 |
 |---|---|
-| `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器 |
+| `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器（上号器在包内，见下） |
 | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
-| `Muse-account-login-windows.zip` | Windows 账号登录器 exe |
 
 绿色包所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，
 删文件夹即卸载干净。首次运行自动下载上游内核并生成管理密钥。
+
+### 上号器在哪
+
+不用单独下载：**Windows 绿色包根目录**里就有
+`Muse账号登录器.exe` 和 `config.example.json`，解压后直接双击 exe
+即可（`config.example.json` 是空配置示例，api_key/proxy 为空；
+exe 首次同步会在同目录自动生成 `config.json` 保存你填的服务地址/
+密钥/代理，想预填也可把示例复制改名为 `config.json` 再编辑）。
+
+服务跑起来后，工作台「账号池」页（地址栏 `#accounts`）也有
+「下载登录器 exe」按钮，远程部署/换电脑时从那里下同一份上号器。
+Linux 绿色包不带 exe，上号请在 Windows 电脑上运行上号器，
+服务地址填 Linux 服务的工作台地址即可。
 
 ## 快速开始
 
@@ -111,7 +123,7 @@ http://127.0.0.1:18610 进入工作台。首次运行自动下载内核、
 的密钥，填的都是这个管理密钥。服务地址填工作台地址
 （如 `http://127.0.0.1:18610`，部署服务器则填你的域名）。
 
-上号：运行账号登录器 exe，填服务地址、API Key（管理密钥）、账号标签，
+上号：运行绿色包根目录（或工作台 `#accounts` 页下载）的账号登录器 exe，填服务地址、API Key（管理密钥）、账号标签，
 登录 muse.ai 后自动同步到账号池；也可在工作台粘贴 cookie 导入。
 
 接客户端：接口地址 `http://127.0.0.1:18610/v1`，模型 `muse-spark`，
@@ -181,8 +193,8 @@ data/       运行时数据与密钥（不进 git，更新永不覆盖）
 ## 开发
 
 开发看 [开发说明.md](开发说明.md)，扩展看 [扩展说明.md](扩展说明.md)。
-打包：GitHub Actions 双平台构建绿色包 + 登录器，打 `v*` tag
-自动创建 Release 上传产物。
+打包：GitHub Actions 双平台构建绿色包（Windows 包根目录含上号器 exe），
+打 `v*` tag 自动创建 Release 上传双平台绿色包。
 
 ## 免责声明
 

@@ -117,6 +117,27 @@ def build_native(out: Path, platform: str):
             print("[build] 无 g++，跳过原生启动器")
 
 
+def build_account_login(out: Path, platform: str):
+    """Windows 绿色包根目录带上号器：Muse账号登录器.exe + config.example.json。
+    Release 不再单独发上号器 zip，用户解压绿色包即可在根目录找到。"""
+    if platform != "windows":
+        return
+    src = ROOT / "launcher" / "account-login" / "main.cpp"
+    dst = out / "Muse账号登录器.exe"
+    zig = shutil.which("zig")
+    if zig:
+        subprocess.run([zig, "c++", "-target", "x86_64-windows-gnu", "-O2",
+                        "-std=c++17", "-o", str(dst), str(src),
+                        "-lws2_32", "-lwinhttp", "-lshell32", "-lgdi32",
+                        "-luser32", "-lkernel32",
+                        "-Wl,--subsystem,windows", "-static"], check=True)
+    else:
+        print("[build] 无 zig，跳过上号器 exe（CI 上构建）")
+    ex = ROOT / "launcher" / "account-login" / "config.example.json"
+    if ex.exists():
+        shutil.copy2(ex, out / "config.example.json")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--platform", choices=["linux", "windows"],
@@ -128,6 +149,7 @@ def main():
     assemble(out)
     install_python(out, a.platform, a.skip_python)
     build_native(out, a.platform)
+    build_account_login(out, a.platform)
     shutil.rmtree(out / "tmp", ignore_errors=True)
     (out / "tmp").mkdir(exist_ok=True)
     if a.platform == "windows":
