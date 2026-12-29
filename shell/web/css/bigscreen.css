@@ -81,3 +81,7 @@
 .bs-three{position:absolute;inset:0;pointer-events:none;opacity:.55}
 .bs-three canvas{display:block}
 .bs>*{z-index:1}
+
+/* 画布全屏：贴边铺满，无边框圆角 */
+.wb-main.full .canvas-frame{width:100%;height:auto;min-height:0;border:0;border-radius:0;display:block}
+@media(max-width:768px){.wb-main.full .canvas-frame{height:auto;min-height:0}}

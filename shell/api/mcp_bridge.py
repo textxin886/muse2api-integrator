@@ -357,15 +357,23 @@ async def _canvas_generate(doc, w, n, account_id):
     acct = _pick(account_id)
     if not acct:
         raise ValueError("没有可用账号")
-    spec = "，".join(x for x in [
-        f"画面比例 {n['ratio']}" if n.get("ratio") else "",
-        f"清晰度 {n['res']}" if n.get("res") else "",
-        f"时长 {n['dur']} 秒" if n.get("dur") else ""] if x)
+    mode = n.get("mode") if n.get("type") == "gen" else n.get("type")
+    if mode == "video":
+        parts = [f"画面比例 {n['ratio']}" if n.get("ratio") else "",
+                 f"清晰度 {n['res']}" if n.get("res") else "",
+                 f"时长 {n['dur']} 秒" if n.get("dur") else ""]
+    elif mode == "image":
+        parts = [f"画面比例 {n['ratio']}" if n.get("ratio") else "",
+                 f"尺寸 {n['size']}px" if n.get("size") else ""]
+    elif mode == "audio":
+        parts = [f"音色 {n['voice']}" if n.get("voice") else ""]
+    else:
+        parts = []
+    spec = "，".join(x for x in parts if x)
     if spec:
         prompt += f"\n（{spec}）"
-    if n.get("neg"):
+    if n.get("neg") and mode in ("image", "video"):
         prompt += f"\n避免：{n['neg']}"
-    mode = n.get("mode") if n.get("type") == "gen" else n.get("type")
     if mode == "image":
         r = await protocol_kernel.protocol_image(acct, prompt, refs=refs or None)
     elif mode == "video":

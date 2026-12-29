@@ -60,6 +60,10 @@ const App = {
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC, chatTab: chatTabFromHash() }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); this.chatTab = chatTabFromHash(); });
+    const setVvh = () => document.documentElement.style.setProperty(
+      "--vvh", (window.visualViewport?.height || innerHeight) + "px");
+    setVvh(); addEventListener("resize", setVvh);
+    window.visualViewport?.addEventListener("resize", setVvh);
     try {
       const st = await api.authStatus();
       this.needSetup = !st.has_password;
@@ -125,7 +129,7 @@ const App = {
   <div v-if="!authChecked" class="login-wrap"><div class="muted">加载中…</div></div>
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
-    <main class="wb-main">
+    <main class="wb-main" :class="{ full: page==='canvas' || page==='chat' }">
       <header class="wb-header">
         <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
@@ -138,7 +142,7 @@ const App = {
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" />
 
-      <nav v-if="page!=='home'" class="wb-crumb" aria-label="面包屑">
+      <nav v-if="page!=='home' && page!=='canvas' && page!=='chat'" class="wb-crumb" aria-label="面包屑">
         <a href="#/" @click.prevent="go('home')">首页</a>
         <span class="sep">/</span>
         <span class="cur">{{ nav.find(n=>n[0]===page)?.[2] }}</span>

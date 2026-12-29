@@ -36,3 +36,9 @@ pre.ad-code{background:#101116;color:#e2e8f0;border:1px solid var(--wb-border);b
 .ad-resp{margin-top:10px}
 .ad-status{font-weight:800}.ad-status.ok{color:#7ee2a8}.ad-status.err{color:#fca5a5}
 @media(max-width:900px){.ad-wrap{flex-direction:column;height:auto}.ad-side{width:auto;flex:none;max-height:240px;border-right:none;border-bottom:1px solid var(--wb-border)}.ad-main{max-height:none;padding:16px}}
+
+/* 响应式 */
+.ad-wrap{height:calc(100dvh - 140px)}
+.ad-table{display:block;overflow-x:auto}
+@media(max-width:900px){.ad-wrap{height:auto;min-height:0}.ad-main{padding:14px 12px;overflow:visible}
+ .ad-side{max-height:200px}.ad-head h2{font-size:19px}.ad-auth .el-input{max-width:none;flex:1}}

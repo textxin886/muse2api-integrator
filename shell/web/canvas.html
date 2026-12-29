@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101114">
 <title>Muse 专业画布</title>
 <meta name="canvas-version" content="pro-dark-v2">
 <style>
@@ -145,7 +146,23 @@ width:640px;max-width:94vw;max-height:88vh;overflow:auto}
 #status{position:fixed;left:14px;bottom:16px;z-index:39;color:var(--mut);font-size:12px;
 background:rgba(27,28,32,.9);border:1px solid var(--line);border-radius:999px;padding:5px 12px;max-width:46vw}
 #zoomctl{position:fixed;right:14px;bottom:16px;z-index:39;display:flex;gap:4px;align-items:center}
-@media(max-width:760px){.gen{width:340px}#status{display:none}}
+@media(max-width:760px){.gen{width:min(340px,86vw)}#status{display:none}
+ #top{flex-wrap:nowrap;overflow-x:auto;padding:7px 8px;scrollbar-width:none}
+ #top::-webkit-scrollbar{display:none}
+ #top>*{flex:0 0 auto}#brand{font-size:14px}
+ #dock{left:0;right:0;transform:none;bottom:0;border-radius:0;border-left:0;border-right:0;
+  border-bottom:0;max-width:none;flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start;
+  padding:7px 8px calc(7px + env(safe-area-inset-bottom));scrollbar-width:none}
+ #dock::-webkit-scrollbar{display:none}#dock button{flex:0 0 auto;padding:9px 11px}
+ #zoomctl{right:8px;bottom:64px}
+ #agent{width:100vw;max-width:100vw}
+ #pool{top:48px;left:0;right:0;width:auto;max-width:none;max-height:82dvh;border-radius:0 0 16px 16px}
+ .modal .box{width:100vw;max-width:100vw;max-height:92dvh;border-radius:16px 16px 0 0}
+ .modal{align-items:flex-end}
+ input,textarea,select{font-size:16px}
+ .port{width:22px;height:22px;margin-top:-11px;line-height:18px}
+ .port.in{left:-12px}.port.out{right:-12px}
+ #timeline{padding:8px 10px calc(8px + env(safe-area-inset-bottom))}}
 </style></head><body>
 <div id="top">
   <span id="brand">Muse <i>专业画布</i></span>
@@ -249,7 +266,7 @@ const TYPES={
 function mkNode(type,x,y,extra={}){return{id:uid("n"),type,x:x??160,y:y??160,
  title:extra.title||TYPES[type].label,text:"",neg:"",media:"",result:"",history:[],
  mode:type==="video"?"video":type==="audio"?"audio":"image",
- ratio:"16:9",res:"720p",dur:15,
+ ratio:"16:9",res:"720p",dur:15,size:"1024",count:1,voice:"旁白",
  model:type==="video"?"muse-video":type==="audio"?"muse-spark":"muse-image",
  count:1,...extra}}
 function newWorkspace(name,copy){
@@ -309,28 +326,41 @@ function renderTabs(){$("tabs").innerHTML=doc.workspaces.map(w=>
 function segHtml(n,field,opts){return `<div class="seg">${opts.map(o=>
  `<button class="${String(n[field])===String(o.v)?"on":""}" data-seg="${field}:${o.v}">${o.t}</button>`).join("")}</div>`}
 function refsOf(n){return upstream(n).filter(u=>u.media)}
-function genBody(n){const refs=refsOf(n);
+function genBody(n){const refs=refsOf(n),mode=n.mode||"image";
  const modes=[["image","生图"],["text","文本"],["video","视频"],["audio","音频"]];
- return `<div class="meta">参考素材 ${refs.length} 项 · 连线可增删</div>
+ const models={image:["muse-image"],video:["muse-video"],
+   text:["muse-spark"],audio:["muse-spark"]}[mode]||["muse-image"];
+ if(!models.includes(n.model))n.model=models[0];
+ const meta={image:`${esc(n.ratio)} · ${esc(n.size||"1024")}px · ${n.count||1} 张`,
+   video:`${esc(n.res)} · ${esc(n.ratio)} · ${n.dur}s · 全能参考模式`,
+   text:"分镜/文案生成",audio:`音色 ${esc(n.voice||"旁白")}`}[mode];
+ const opts=
+  mode==="image"?`${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"},{v:"4:3",t:"4:3"},{v:"3:4",t:"3:4"}])}
+   ${segHtml(n,"size",[{v:"1024",t:"1024px"},{v:"1536",t:"1536px"},{v:"2048",t:"2048px"}])}
+   ${segHtml(n,"count",[1,2,4].map(v=>({v,t:v+" 张"})))}`
+  :mode==="video"?`${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"}])}
+   ${segHtml(n,"res",[{v:"480p",t:"480p"},{v:"720p",t:"720p"},{v:"1080p",t:"1080p"}])}
+   ${segHtml(n,"dur",[5,10,15,20,25,30].map(v=>({v,t:v+"s"})))}`
+  :mode==="audio"?`${segHtml(n,"voice",[{v:"旁白",t:"旁白"},{v:"男声",t:"男声"},{v:"女声",t:"女声"},{v:"童声",t:"童声"}])}`
+  :"";
+ const showRefs=mode==="image"||mode==="video";
+ return `${showRefs?`<div class="meta">参考素材 ${refs.length} 项 · 连线可增删</div>
  <div class="refs">${refs.map((u,i)=>`<figure>${thumbHtml(u.media)}
    <figcaption>@图片${i+1} ${esc(u.title||"")}</figcaption></figure>`).join("")}
-  <button class="add" data-act="uploadRef" title="上传素材并连入">＋</button></div>
+  <button class="add" data-act="uploadRef" title="上传素材并连入">＋</button></div>`:""}
  <div class="row" style="margin:0"><select data-f="model">
-   ${["muse-video","muse-image","muse-spark"].map(m=>
-     `<option ${n.model===m?"selected":""}>${m}</option>`).join("")}</select>
-  <span class="meta">${esc(n.res)} · ${esc(n.ratio)} · ${n.dur}s · 全能参考模式</span></div>
- ${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"}])}
- ${segHtml(n,"res",[{v:"480p",t:"480p"},{v:"720p",t:"720p"},{v:"1080p",t:"1080p"}])}
- ${segHtml(n,"dur",[5,10,15,20,25,30].map(v=>({v,t:v+"s"})))}
- <div class="meta">分镜提示词 · ${(n.text||"").length} 字</div>
- <textarea class="prompt" data-f="text" placeholder="写分镜提示词：景别、动作、台词、声音…">${esc(n.text)}</textarea>
- <textarea data-f="neg" style="height:38px;margin-top:6px" placeholder="负面提示词（可选）">${esc(n.neg)}</textarea>
+   ${models.map(m=>`<option ${n.model===m?"selected":""}>${m}</option>`).join("")}</select>
+  <span class="meta">${meta}</span></div>
+ ${opts}
+ <div class="meta">${mode==="text"?"文本提示词":mode==="audio"?"配音文本":"分镜提示词"} · ${(n.text||"").length} 字</div>
+ <textarea class="prompt" data-f="text" placeholder="${mode==="audio"?"写配音台词…":mode==="text"?"写文本需求…":"写分镜提示词：景别、动作、台词、声音…"}">${esc(n.text)}</textarea>
+ ${showRefs?`<textarea data-f="neg" style="height:38px;margin-top:6px" placeholder="负面提示词（可选）">${esc(n.neg)}</textarea>`:""}
  ${n.result?`<div class="out">${n.running?'<span class="spin"></span> ':""}${esc(n.result)}</div>`:""}
  <div class="row"><button class="primary" data-act="run" ${n.running?"disabled":""}>
    ${n.running?"生成中…":"▶ 开始生成"}</button>
   <button data-act="history">历史结果 (${(n.history||[]).length})</button></div>
- <div class="modes" style="margin-top:8px">${modes.map(([v,t])=>
-   `<button class="${n.mode===v?"on":""}" data-seg="mode:${v}">${t}</button>`).join("")}</div>`}
+ <div class="modes" style="margin-top:8px">${modes.map(([v,t2])=>
+   `<button class="${mode===v?"on":""}" data-seg="mode:${v}">${t2}</button>`).join("")}</div>`}
 function nodeBody(n){const ups=upstream(n),upMedia=ups.map(u=>u.media).filter(Boolean);
  if(n.type==="gen")return genBody(n);
  if(n.type==="scene"||n.type==="ref"||n.type==="upload")return `
@@ -354,7 +384,14 @@ function nodeBody(n){const ups=upstream(n),upMedia=ups.map(u=>u.media).filter(Bo
      <figcaption>参考${i+1}</figcaption></figure>`).join("")||'<span class="meta">连参考图进来</span>'}</div>
    <textarea data-f="text" style="height:74px" placeholder="提示词">${esc(n.text)}</textarea>
    ${segHtml(n,"ratio",[{v:"16:9",t:"16:9"},{v:"9:16",t:"9:16"},{v:"1:1",t:"1:1"}])}
-   <div class="meta">Muse 生成 · 比例 ${esc(n.ratio)} · ${n.count||1} 张</div>
+   ${n.type==="video"
+     ?segHtml(n,"res",[{v:"480p",t:"480p"},{v:"720p",t:"720p"},{v:"1080p",t:"1080p"}])
+      +segHtml(n,"dur",[5,10,15,20,25,30].map(v=>({v,t:v+"s"})))
+     :segHtml(n,"size",[{v:"1024",t:"1024px"},{v:"1536",t:"1536px"},{v:"2048",t:"2048px"}])
+      +segHtml(n,"count",[1,2,4].map(v=>({v,t:v+" 张"})))}
+   <div class="meta">Muse 生成 · ${n.type==="video"
+     ?`${esc(n.res)} · 比例 ${esc(n.ratio)} · ${n.dur}s`
+     :`比例 ${esc(n.ratio)} · ${esc(n.size||"1024")}px · ${n.count||1} 张`}</div>
    ${n.media?mediaHtml(n.media):""}
    ${n.result?`<div class="out">${n.running?'<span class="spin"></span> ':""}${esc(n.result)}</div>`:""}
    <div class="row" style="display:flex;gap:7px;margin-top:8px">
@@ -387,7 +424,7 @@ function nodeEl(n){const d=document.createElement("div");
   el.addEventListener("change",()=>{n[el.dataset.f]=el.value;
    if(el.dataset.f==="kind"){n.type=el.value;render()}scheduleSave()})});
  d.querySelectorAll("[data-seg]").forEach(b=>b.onclick=()=>{
-   const[f,v]=b.dataset.seg.split(":");n[f]=f==="dur"?Number(v):v;
+   const[f,v]=b.dataset.seg.split(":");n[f]=(f==="dur"||f==="count")?Number(v):v;
    if(f==="mode")n.model=v==="video"?"muse-video":v==="image"?"muse-image":"muse-spark";
    render();scheduleSave()});
  d.querySelectorAll("[data-act]").forEach(b=>b.onclick=()=>nodeAction(n,b.dataset.act));
@@ -493,6 +530,32 @@ $("view").addEventListener("pointerdown",e=>{
   view.removeEventListener("pointercancel",up);scheduleSave()};
  view.addEventListener("pointermove",mv);view.addEventListener("pointerup",up);
  view.addEventListener("pointercancel",up)});
+/* 双指捏合：手机触摸缩放/平移 */
+const pinchPts=new Map();let pinchBase=null;
+$("view").addEventListener("pointerdown",e=>{
+ if(e.pointerType!=="touch")return;
+ pinchPts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(pinchPts.size===2){const w=ws();if(!w)return;
+  const [a,b]=[...pinchPts.values()];
+  pinchBase={d:Math.hypot(a.x-b.x,a.y-b.y),cx:(a.x+b.x)/2,cy:(a.y+b.y)/2,
+   zoom:w.zoom,pan:{...w.pan}}}});
+$("view").addEventListener("pointermove",e=>{
+ if(e.pointerType!=="touch"||!pinchPts.has(e.pointerId))return;
+ pinchPts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(pinchPts.size!==2||!pinchBase)return;
+ const w=ws();if(!w)return;e.preventDefault();
+ const [a,b]=[...pinchPts.values()];
+ const d=Math.hypot(a.x-b.x,a.y-b.y),cx=(a.x+b.x)/2,cy=(a.y+b.y)/2;
+ const r=$("view").getBoundingClientRect();
+ const nz=Math.min(2.2,Math.max(.12,pinchBase.zoom*d/Math.max(1,pinchBase.d)));
+ const mx=pinchBase.cx-r.left,my=pinchBase.cy-r.top;
+ w.pan.x=(cx-r.left)-(mx-pinchBase.pan.x)*nz/pinchBase.zoom;
+ w.pan.y=(cy-r.top)-(my-pinchBase.pan.y)*nz/pinchBase.zoom;
+ w.zoom=nz;applyView()});
+const pinchEnd=e=>{pinchPts.delete(e.pointerId);
+ if(pinchPts.size<2&&pinchBase){pinchBase=null;scheduleSave()}};
+$("view").addEventListener("pointerup",pinchEnd);
+$("view").addEventListener("pointercancel",pinchEnd);
 $("view").addEventListener("wheel",e=>{e.preventDefault();const w=ws();if(!w)return;
  const r=$("view").getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top;
  const old=w.zoom,nz=Math.min(2.2,Math.max(.12,old*(e.deltaY<0?1.1:.9)));
@@ -616,8 +679,10 @@ function nodeMenu(e,n){showMenu(e.clientX,e.clientY,[
    w.edges=w.edges.filter(x=>x.from!==n.id&&x.to!==n.id);render();scheduleSave()}},
  "hr",{cap:"批量（已选 "+sel.size+" 个）"},
  {t:"批量生成选中",fn:runSelected},
- {t:"批量统一 16:9·720p·15s",fn:()=>{for(const id of sel){const m=node(id);
-   if(m){m.ratio="16:9";m.res="720p";m.dur=15}}render();scheduleSave();status("已统一配置")}},
+ {t:"批量统一 16:9（视频卡 720p·15s）",fn:()=>{for(const id of sel){const m=node(id);
+   if(!m)continue;m.ratio="16:9";
+   if(m.type==="video"||(m.type==="gen"&&m.mode==="video")){m.res="720p";m.dur=15}}
+  render();scheduleSave();status("已统一配置")}},
  {t:"删除选中",fn:()=>delNodes([...sel])}])}
 function openModal(html){$("modalBox").innerHTML=html;$("modal").classList.add("open")}
 function closeModal(){$("modal").classList.remove("open")}
@@ -639,10 +704,14 @@ function promptOf(n){const ups=upstream(n);
    (u.type==="prompt"||u.type==="note")?u.text:"").filter(Boolean).join("\n");
  const neg=[n.neg,...ups.filter(u=>u.type==="neg").map(u=>u.text)].filter(Boolean).join("，");
  let p=(n.text||"").trim()||upText;
- const spec=[n.ratio?`画面比例 ${n.ratio}`:"",n.res?`清晰度 ${n.res}`:"",
-   (n.mode==="video"||n.type==="video")&&n.dur?`时长 ${n.dur} 秒`:""].filter(Boolean).join("，");
+ const md=n.type==="gen"?n.mode:n.type;
+ const spec=(md==="video"?[n.ratio?`画面比例 ${n.ratio}`:"",n.res?`清晰度 ${n.res}`:"",
+     n.dur?`时长 ${n.dur} 秒`:""]
+   :md==="image"?[n.ratio?`画面比例 ${n.ratio}`:"",
+     n.size?`尺寸 ${n.size}px`:"",(n.count||1)>1?`生成 ${n.count} 张`:""]
+   :md==="audio"?[n.voice?`音色 ${n.voice}`:""]:[]).filter(Boolean).join("，");
  if(spec)p+=`\n（${spec}）`;
- if(neg)p+=`\n避免：${neg}`;
+ if(neg&&(md==="image"||md==="video"))p+=`\n避免：${neg}`;
  return p}
 async function runNode(n){
  if(["prompt","neg","note","scene","ref","upload"].includes(n.type)){

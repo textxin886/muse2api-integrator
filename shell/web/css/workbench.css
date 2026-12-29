@@ -152,3 +152,36 @@ img{max-width:100%}
 ::-webkit-scrollbar-thumb{background:#3a3c46;border-radius:6px}
 ::-webkit-scrollbar-track{background:transparent}
 input,textarea,select{color-scheme:dark}
+
+/* ===== 响应式 + 画布/聊天全屏（左右不留边距，顶底贴边） ===== */
+html,body{height:100%}
+body{overflow-x:hidden;-webkit-tap-highlight-color:transparent}
+.wb-main.full{max-width:none;margin:0;padding:0;height:var(--vvh,100dvh);
+  display:flex;flex-direction:column;overflow:hidden}
+.wb-main.full .wb-header{margin:0;padding:8px 12px;flex:0 0 auto;flex-wrap:nowrap;
+  background:var(--wb-panel);border-bottom:1px solid var(--wb-border)}
+.wb-main.full .wb-page-title{font-size:16px;white-space:nowrap}
+.wb-main.full .el-alert{margin:0!important;border-radius:0}
+.canvas-frame{flex:1;min-height:0}
+.chat-tabs{flex:0 0 auto}
+.im-shell{flex:1;min-height:0}
+/* 触摸目标与防缩放 */
+button,.el-button{touch-action:manipulation}
+@media(max-width:768px){
+  input,textarea,select,.el-input__inner,.el-textarea__inner{font-size:16px!important}
+  .wb-header{flex-wrap:wrap}
+  .wb-main.full .wb-header .el-button{padding:6px 9px}
+  .wb-main{padding:12px 10px 32px}
+  .ry-search .ry-item{flex:1 1 100%}
+  .ry-search .el-input,.ry-search .el-select{width:100%;flex:1}
+  .ry-toolbar .ry-right{margin-left:0}
+  .stat-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))!important}
+  .el-table{font-size:13px}
+  .el-pagination{flex-wrap:wrap;justify-content:center}
+  .login-wrap{padding:12px;min-height:var(--vvh,100dvh)}
+  .login-card{padding:22px 18px}
+}
+@media(max-width:420px){
+  .wb-page-title{font-size:16px}
+  .hg-grid{gap:9px}
+}
