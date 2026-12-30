@@ -1,17 +1,26 @@
-name: build-green-package
-# 绿色包双平台构建：Win exe + Linux 版 + 安卓 APK
-# 打 v* tag 时自动创建 GitHub Release，上传双平台绿色包 + 工作台 APK（上号器/工作台桌面版 exe 在 Windows 绿色包根目录内）
-# 仓库不带内核本体/data/.env/密钥/代理，内核首次运行由启动器下载
+name: build
+# 统一构建流水线（只维护一套代码，编译全在 GitHub Actions，不本地编译）：
+# - push main / 手动触发：编译全部产物做验证，产物在该次运行 Artifacts 下载，不发 Release
+# - 打 v* tag：同上 + 自动创建 GitHub Release 上传全部资产
+# 产物：Windows 绿色包（含工作台 exe + 上号器 exe）、Linux 绿色包、
+#       工作台 APK（本地模式+连服务器双模式）、安卓上号器 APK
+# 仓库不带 data/.env/密钥/代理/账号，运行时数据在用户自己设备上生成。
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  build:
+  green:
+    name: Green package (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,9 +42,9 @@ jobs:
           version: 0.13.0
       - name: Build green package
         env:
-          PYTHONUTF8: "1"   # Windows runner 控制台 cp1252，构建脚本中文输出不崩
+          PYTHONUTF8: "1"
         run: python packaging/build_green.py --platform ${{ matrix.platform }}
-      - name: Verify no secrets / kernel body
+      - name: Verify no secrets / account data
         shell: bash
         run: |
           pkg="dist/muse2api-green-${{ matrix.platform }}"
@@ -58,9 +67,8 @@ jobs:
             dist/muse2api-green-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
 
-
-  android:
-    name: Build workbench APK
+  android-workbench:
+    name: Workbench APK (local + server modes)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -71,12 +79,20 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      # runner 自带 Android SDK（ANDROID_HOME），装齐 platform/build-tools 再构建
       - name: Install Android SDK packages
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" > /dev/null
-      - name: Build APK
+      - name: Local protocol kernel self-test (JVM)
+        run: |
+          mkdir -p /tmp/localtest
+          javac -encoding UTF-8 -source 8 -target 8 -d /tmp/localtest \
+            $(find launcher/workbench-android/src/com/muse2api/workbench/local -name '*.java' \
+              ! -name 'LocalServer.java' ! -name 'LocalStore.java' \
+              ! -name 'LocalEngine.java' ! -name 'LoginActivity.java')
+          java -cp /tmp/localtest \
+            com.muse2api.workbench.local.tests.LocalSelfTest
+      - name: Build workbench APK
         run: python launcher/workbench-android/build_apk.py --out dist/muse2api-workbench.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -84,10 +100,32 @@ jobs:
           path: dist/muse2api-workbench.apk
           if-no-files-found: error
 
+  android-login:
+    name: Account login APK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build account login APK
+        working-directory: launcher/account-login-android
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          cp app/build/outputs/apk/debug/app-debug.apk \
+             "$GITHUB_WORKSPACE/muse2api-account-login.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse2api-account-login-apk
+          path: muse2api-account-login.apk
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, android]
+    needs: [green, android-workbench, android-login]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -104,7 +142,6 @@ jobs:
           body: |
             ## 更新日志
 
-            <!-- 发版必填：同步 CHANGELOG.md 本版本段落 -->
             - 本版本变更见仓库 CHANGELOG.md 对应版本段落
 
             ## 下载
@@ -113,7 +150,8 @@ jobs:
             |---|---|
             | `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `Muse2API工作台.exe` 开工作台（无黑窗）；上号器 `Muse账号登录器.exe` 也在包根目录 |
             | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
-            | `muse2api-workbench.apk` | 安卓版，装手机填服务器地址连工作台（记住登录） |
+            | `muse2api-workbench.apk` | 安卓工作台：本地模式不连服务器、账号存手机本地；也可填服务器地址连接使用 |
+            | `muse2api-account-login.apk` | 安卓上号器：WebView 登录抓 cookie 同步账号池 |
 
             首次运行自动生成管理密钥并打开工作台窗口（协议内核直连，无需无头浏览器）。
             所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，删文件夹即卸载干净。
@@ -123,3 +161,4 @@ jobs:
             release-assets/muse2api-green-windows.zip
             release-assets/muse2api-green-linux.tar.gz
             release-assets/muse2api-workbench.apk
+            release-assets/muse2api-account-login.apk

@@ -41,6 +41,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.muse2api.workbench.local.LocalServer;
+import com.muse2api.workbench.local.LoginActivity;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -50,11 +53,15 @@ import java.net.UnknownHostException;
 import java.util.regex.Pattern;
 
 /**
- * Muse2API 工作台安卓壳：填服务器地址，WebView 全屏连服务器工作台。
+ * Muse2API 工作台安卓壳：两种模式，记住上次选择。
  *
+ * 本地模式（不连服务器）：手机内跑本地服务（只绑 127.0.0.1），
+ * 账号 cookie/画布/聊天/媒体存 App 私有目录，聊天生图生视频经
+ * 协议内核直连 muse.ai；WebView 打开本机地址，免密进工作台。
+ * 连接服务器：填服务器地址，WebView 全屏连服务器工作台（原行为不变）。
  * 记住登录：Cookie 持久化（CookieManager.flush）+ DOM Storage 开，
- * 工作台「记住密码 30 天」的登录态关 App 再开还在；服务器地址存
- * SharedPreferences，下次打开直达工作台。换服务器走顶栏菜单。
+ * 工作台「记住密码 30 天」的登录态关 App 再开还在；服务器地址与
+ * 模式存 SharedPreferences。切换模式走顶栏菜单。
  * 画布上传图片走系统文件选择器，下载走 DownloadManager（带登录 Cookie）。
  */
 public class MainActivity extends Activity {
@@ -77,6 +84,9 @@ public class MainActivity extends Activity {
     private EditText serverInput;
     private Button connectBtn;
     private String server = "";
+    private String mode = "";  // "local" / "server" / ""（未选）
+    private String currentBase = "";  // 当前 WebView 打开的基址
+    private static LocalServer localServer;  // 进程内单例，生成任务不随界面销毁
     private ValueCallback<Uri[]> fileCallback;
     private long lastBackAt = 0;
 
@@ -150,12 +160,15 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         prefs = getSharedPreferences("workbench", MODE_PRIVATE);
         server = prefs.getString("server", "");
+        mode = prefs.getString("mode", "");
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.addView(buildSetup());
         root.addView(buildWebWrap());
         setContentView(root);
-        if (!server.isEmpty()) {
+        if ("local".equals(mode)) {
+            openLocal();  // 记住上次模式：本地直达
+        } else if (!server.isEmpty()) {
             openWorkbench(server);  // 记住的服务器直达，登录态靠持久 Cookie
         } else {
             showSetup("");
@@ -176,19 +189,47 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(8), 0, dp(4));
         setupView.addView(title);
-        TextView sub = text("填你部署的工作台地址，手机上随时看额度、管账号、跑画布",
+        TextView sub = text("手机上随时看额度、管账号、跑画布：本地模式不连服务器，"
+                + "或连接你部署的工作台",
                 14, MUTED, false);
         sub.setGravity(Gravity.CENTER);
         sub.setPadding(0, 0, 0, dp(28));
         setupView.addView(sub);
 
+        // 入口一：本地模式（手机内跑服务，账号 cookie 只存本机）
+        LinearLayout localCard = new LinearLayout(this);
+        localCard.setOrientation(LinearLayout.VERTICAL);
+        localCard.setBackground(rounded(CARD, 16));
+        localCard.setPadding(dp(20), dp(20), dp(20), dp(20));
+        setupView.addView(localCard);
+        localCard.addView(text("本地模式（不连服务器）", 17, TEXT, true));
+        TextView localHint = text("账号、画布、聊天、媒体全存手机本地，"
+                + "聊天/生图/生视频直连 muse.ai。顶栏菜单可上号、切模式。",
+                12, MUTED, false);
+        localHint.setPadding(0, dp(8), 0, dp(14));
+        localCard.addView(localHint);
+        Button localBtn = button("进入本地模式", true);
+        localBtn.setOnClickListener(v -> openLocal());
+        localCard.addView(localBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView orText = text("或", 13, MUTED, false);
+        orText.setGravity(Gravity.CENTER);
+        orText.setPadding(0, dp(16), 0, dp(16));
+        setupView.addView(orText);
+
+        // 入口二：连接服务器（原行为）
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(rounded(CARD, 16));
         card.setPadding(dp(20), dp(20), dp(20), dp(20));
         setupView.addView(card);
 
-        card.addView(text("服务器地址", 14, MUTED, false));
+        card.addView(text("连接服务器", 17, TEXT, true));
+        TextView addrLabel = text("服务器地址", 14, MUTED, false);
+        addrLabel.setPadding(0, dp(10), 0, 0);
+        card.addView(addrLabel);
         serverInput = new EditText(this);
         serverInput.setHint("192.168.1.5 或 https://你的域名");
         serverInput.setHintTextColor(Color.rgb(0x5B, 0x6B, 0x84));
@@ -270,13 +311,40 @@ public class MainActivity extends Activity {
 
     private void showMenu(View anchor) {
         PopupMenu m = new PopupMenu(this, anchor);
-        m.getMenu().add(0, 1, 0, "换服务器");
-        m.getMenu().add(0, 2, 1, "在浏览器打开");
-        m.getMenu().add(0, 3, 2, "清除缓存（保留登录）");
-        m.getMenu().add(0, 4, 3, "退出登录并清除数据");
-        m.getMenu().add(0, 5, 4, "关于 v" + versionName());
+        boolean local = "local".equals(mode);
+        if (local) {
+            m.getMenu().add(0, 11, 0, "本地上号（登录 muse.ai 入池）");
+            m.getMenu().add(0, 12, 1, "账号池（粘贴 cookie / 导入 JSON）");
+            m.getMenu().add(0, 13, 2, "切换到连接服务器");
+            m.getMenu().add(0, 3, 3, "清除缓存");
+            m.getMenu().add(0, 5, 4, "关于 v" + versionName());
+        } else {
+            m.getMenu().add(0, 14, 0, "切换到本地模式（不连服务器）");
+            m.getMenu().add(0, 1, 1, "换服务器");
+            m.getMenu().add(0, 2, 2, "在浏览器打开");
+            m.getMenu().add(0, 3, 3, "清除缓存（保留登录）");
+            m.getMenu().add(0, 4, 4, "退出登录并清除数据");
+            m.getMenu().add(0, 5, 5, "关于 v" + versionName());
+        }
         m.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
+                case 11:
+                    startActivity(new Intent(this, LoginActivity.class));
+                    break;
+                case 12:
+                    if (!currentBase.isEmpty()) {
+                        web.loadUrl(currentBase + "/#/accounts");
+                    }
+                    break;
+                case 13:
+                    // 明确切走：清模式记忆，杀 App 重开停在选择页不回本地
+                    mode = "";
+                    prefs.edit().remove("mode").apply();
+                    showSetup(server);
+                    break;
+                case 14:
+                    openLocal();
+                    break;
                 case 1:
                     showSetup(server);
                     break;
@@ -297,8 +365,10 @@ public class MainActivity extends Activity {
                                 CookieManager.getInstance().flush();
                                 web.clearCache(true);
                                 web.clearHistory();
-                                prefs.edit().remove("server").apply();
+                                prefs.edit().remove("server")
+                                        .remove("mode").apply();
                                 server = "";
+                                mode = "";
                                 showSetup("");
                             })
                             .setNegativeButton("取消", null)
@@ -307,7 +377,10 @@ public class MainActivity extends Activity {
                 case 5:
                     new AlertDialog.Builder(this)
                             .setTitle("Muse2API 工作台 v" + versionName())
-                            .setMessage("服务器：" + server + "\n\n"
+                            .setMessage(("local".equals(mode)
+                                    ? "本地模式：" + currentBase
+                                    + "（只绑本机回环，数据存手机本地）"
+                                    : "服务器：" + server) + "\n\n"
                                     + "把 Muse 账号变成你自己的 OpenAI 兼容 API，"
                                     + "工作台管账号池、额度、画布和任务。\n"
                                     + "非官方社区工具，与 Meta / Muse 官方无关。")
@@ -331,6 +404,9 @@ public class MainActivity extends Activity {
 
     private void openWorkbench(String addr) {
         server = addr;
+        mode = "server";
+        currentBase = addr;
+        prefs.edit().putString("mode", "server").apply();
         ((View) setupView.getParent()).setVisibility(View.GONE);
         webWrap.setVisibility(View.VISIBLE);
         try {
@@ -339,6 +415,39 @@ public class MainActivity extends Activity {
             titleView.setText("工作台");
         }
         web.loadUrl(addr + "/");
+    }
+
+    /** 本地模式：启动手机内服务（只绑 127.0.0.1）后 WebView 打开本机地址。 */
+    private void openLocal() {
+        mode = "local";
+        prefs.edit().putString("mode", "local").apply();
+        ((View) setupView.getParent()).setVisibility(View.GONE);
+        webWrap.setVisibility(View.VISIBLE);
+        titleView.setText("工作台 · 本地模式");
+        new Thread(() -> {
+            try {
+                if (localServer == null) {
+                    localServer = new LocalServer(this, versionName());
+                }
+                int port = localServer.start();
+                String base = localServer.baseUrl();
+                runOnUiThread(() -> {
+                    currentBase = base;
+                    titleView.setText("工作台 · 本地模式（127.0.0.1:"
+                            + port + "）");
+                    web.loadUrl(base + "/");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> new AlertDialog.Builder(this)
+                        .setTitle("本地服务启动失败")
+                        .setMessage("手机内服务没起来（" + e.getMessage()
+                                + "）。重试，或切换到连接服务器。")
+                        .setPositiveButton("重试", (d, w) -> openLocal())
+                        .setNegativeButton("连接服务器",
+                                (d, w) -> showSetup(server))
+                        .show());
+            }
+        }).start();
     }
 
     // ---------------------------------------------------------------- 连接
@@ -432,7 +541,10 @@ public class MainActivity extends Activity {
                 if ("http".equals(scheme) || "https".equals(scheme)) {
                     String host = uri.getHost();
                     try {
-                        if (host != null && host.equals(new URL(server).getHost())) {
+                        String base = currentBase.isEmpty()
+                                ? server : currentBase;
+                        if (host != null && !base.isEmpty()
+                                && host.equals(new URL(base).getHost())) {
                             return false;  // 工作台内跳转留在 App 里
                         }
                     } catch (Exception ignored) {
@@ -457,6 +569,18 @@ public class MainActivity extends Activity {
                                         WebResourceError err) {
                 if (!req.isForMainFrame()) return;
                 progress.setVisibility(View.GONE);
+                if ("local".equals(mode)) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("本地服务没响应")
+                            .setMessage("打开 " + currentBase + " 失败（"
+                                    + err.getDescription() + "）。\n"
+                                    + "点重试会重启手机内服务。")
+                            .setPositiveButton("重试", (d, w) -> openLocal())
+                            .setNegativeButton("连接服务器",
+                                    (d, w) -> showSetup(server))
+                            .show();
+                    return;
+                }
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("连不上工作台")
                         .setMessage("打开 " + server + " 失败（"

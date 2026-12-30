@@ -2,6 +2,10 @@
 
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
+## 未发布
+- 工作台 APK 本地模式：手机内跑协议内核+账号池+画布/聊天，不连服务器，账号 cookie 存手机本地，内嵌 WebView 上号，每号/全局 S5·HTTP 代理，生图生视频直连，额度冷却换号；与连服务器模式同一 APK 双入口
+- 构建流水线统一：只维护一套代码，编译全走 GitHub Actions（push main 编译验证全部产物、打 tag 发 Release），Windows/Linux 绿色包、工作台 APK、安卓上号器 APK 全 CI 出，不再本地编译
+
 ## v0.2.0
 - 上号器商业化单窗口 exe：双击开大窗口无终端黑窗，右侧内嵌 WebView2 登录 muse.ai 自动抓 cookie 同步（每号隔离 profile、过期旧 cookie 不误同步，无 WebView2 回退隔离容器）；文本批量上号（一行一号、自动填账密、队列间隔防风控、失败跳过重试，`--batch/--status` 供 Muse 操控，密码不落日志）；代理防风控（每号 S5/HTTP 代理、文本代理池导入去重测活、提取链接每次取一个 ip:端口分配、失效自动换下一个、带账密本地转发、先测连通不静默直连）；暗色主题、图标、版本信息、后台查更新
 - 安卓上号器 APK：原生暗色 GUI、WebView 登录抓 cookie 同步、批量文本导入逐个登录、每号独立代理先测后登（手动触发 Actions 构建）

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Muse2API 工作台安卓壳：连服务器工作台的 WebView 客户端。
+<!-- Muse2API 工作台安卓版：本地模式（手机内服务+协议直连）与连服务器两种模式。
      版本号由 build_apk.py 按仓库根 VERSION 注入（aapt2 version-code/name），
      清单里不写占位，否则会盖住注入值。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -29,5 +29,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- 本地模式上号：WebView 登录 muse.ai 抓 cookie 入本地账号池。
+             本地服务只绑 127.0.0.1、生成在进程内线程，不加前台服务
+             （targetSdk34 前台服务类型要求严；切后台可能被系统杀，
+             生成任务中断会在任务记录里如实标记，见 README）。 -->
+        <activity
+            android:name=".local.LoginActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

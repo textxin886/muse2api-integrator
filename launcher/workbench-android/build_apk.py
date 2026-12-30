@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """构建 Muse2API 工作台安卓 APK（原生 Java + WebView，无 Gradle/AndroidX）。
 
+本地模式前端：构建时把 ../../shell/web 拷贝到 build/assets/web，
+aapt2 link -A 打进 APK assets，手机内本地服务从 assets/web 提供，
+与服务器版同一套前端零改动复用。
+
 为什么不用 Gradle：壳只有一个 Activity、零第三方依赖，直接用 Android SDK
 build-tools（aapt2 → javac → d8 → zipalign → apksigner）构建，
 不用下载 AGP/Gradle 发行包，CI 和本机都快且可复现。
@@ -150,12 +154,25 @@ def main() -> int:
     (BUILD / "classes").mkdir()
     (BUILD / "dex").mkdir()
 
-    # 1) 资源编译 + 链接（生成 R.java，注入版本号）
+    # 0) 本地模式前端：shell/web -> build/assets/web（APK assets/web/）
+    web_src = ROOT / "shell" / "web"
+    assets_dir = BUILD / "assets"
+    if web_src.is_dir():
+        shutil.copytree(web_src, assets_dir / "web")
+        n = sum(1 for p in (assets_dir / "web").rglob("*") if p.is_file())
+        print(f"[build] 本地模式前端：{web_src} -> assets/web（{n} 个文件）")
+    else:
+        print(f"[build] 警告：没找到 {web_src}，APK 不含本地模式前端"
+              "（只能连服务器）。在完整仓库里构建可带上。")
+        assets_dir.mkdir(parents=True)
+
+    # 1) 资源编译 + 链接（生成 R.java，注入版本号，-A 打 assets）
     run([aapt2, "compile", "--dir", HERE / "res", "-o", BUILD / "res.zip"])
     unsigned = BUILD / "unsigned.apk"
     run([aapt2, "link", "-o", unsigned,
          "--manifest", HERE / "AndroidManifest.xml",
          "-I", android_jar,
+         "-A", assets_dir,
          "--java", BUILD / "gen",
          "--version-code", str(code), "--version-name", ver,
          "--min-sdk-version", "26", "--target-sdk-version", "34",
