@@ -1,0 +1,37 @@
+// Muse2API 工作台桌面版资源：图标 + 版本信息 + 清单
+// 版本号由 build_exe.py 生成 version.inc 注入（源头是仓库根 VERSION），
+// 缺省值保证单独 rc 编译也能过。
+#include <windows.h>
+#include "version.inc"
+
+1 ICON "assets/icon.ico"
+1 24 "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION WB_VER_MAJOR,WB_VER_MINOR,WB_VER_PATCH,0
+ PRODUCTVERSION WB_VER_MAJOR,WB_VER_MINOR,WB_VER_PATCH,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "muse2api-integrator"
+            VALUE "FileDescription", "Muse2API 工作台桌面版（本地单机）"
+            VALUE "FileVersion", WB_VER_STR
+            VALUE "InternalName", "Muse2APIWorkbench"
+            VALUE "LegalCopyright", "非官方社区工具，与 Meta / Muse 官方无关"
+            VALUE "OriginalFilename", "Muse2API工作台.exe"
+            VALUE "ProductName", "Muse2API 工作台"
+            VALUE "ProductVersion", WB_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

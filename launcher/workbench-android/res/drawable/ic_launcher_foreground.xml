@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：金色四角星 + 轨道环（与桌面版 icon.png 同意象） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:rotation="-18">
+        <path
+            android:pathData="M14,54 a40,15 0 1,0 80,0 a40,15 0 1,0 -80,0"
+            android:strokeColor="#60A5FA" android:strokeWidth="2.2"
+            android:fillColor="#00000000" />
+    </group>
+    <path
+        android:pathData="M54,16 L61,47 L92,54 L61,61 L54,92 L47,61 L16,54 L47,47 Z"
+        android:fillColor="#F5B731" />
+    <path
+        android:pathData="M84,24 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0"
+        android:fillColor="#93C5FD" />
+</vector>

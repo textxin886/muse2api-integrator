@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 暗色壳主题：与桌面版同色板（深蓝黑底 + 金色点缀） -->
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0D111C</item>
+        <item name="android:statusBarColor">#0D111C</item>
+        <item name="android:navigationBarColor">#0D111C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#F5B731</item>
+        <item name="android:textColorPrimary">#E6EAF2</item>
+        <item name="android:textColorSecondary">#93A1B8</item>
+    </style>
+</resources>

@@ -18,3 +18,10 @@ launcher/account-login/data/
 *.exe
 __pycache__/
 *.pyc
+
+# 工作台桌面版/安卓版构建产物与签名（绝不进仓库）
+webview2_loader_bytes.h
+app.res
+*.keystore
+*.apk
+launcher/workbench-android/build/

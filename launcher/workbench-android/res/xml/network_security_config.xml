@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 放行明文 http：工作台常部署在局域网/家用服务器（http://192.168.x.x:18610）。
+     公网访问请给服务器配域名 + HTTPS 反代，不要把 18610 直接暴露公网。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

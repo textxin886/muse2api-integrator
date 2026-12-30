@@ -66,6 +66,10 @@ Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 
   查看密钥需管理密码，可修改管理密码。
 - **muse-media skill**：给其他 AI 用的封装（查额度/对话/生图/生视频）。
 - **白色主题 + 响应式**：手机抽屉导航，图片图标。
+- **工作台桌面版 exe**（Windows）：绿色包根目录 `Muse2API工作台.exe` 双击即开，
+  无黑窗拉起本地服务 + WebView2 窗口，关窗收托盘服务不断，自动查新版。
+- **工作台安卓版 APK**：装手机填服务器地址连工作台，全屏暗色、记住登录，
+  画布上传/下载/外链都通。
 
 ## 下载
 
@@ -73,8 +77,9 @@ Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 
 
 | 文件 | 说明 |
 |---|---|
-| `muse2api-green-windows.zip` | Windows 绿色包，解压运行启动器（上号器在包内，见下） |
+| `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `Muse2API工作台.exe` 开工作台（上号器也在包内，见下） |
 | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
+| `muse2api-workbench.apk` | 安卓版，装手机填服务器地址连工作台（记住登录） |
 
 绿色包所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，
 删文件夹即卸载干净。首次运行生成管理密钥，协议内核随包自研、无需下载。
@@ -96,8 +101,10 @@ Linux 绿色包不带 exe，上号请在 Windows 电脑上运行上号器，
 
 ### 绿色包（推荐）
 
-下载对应平台绿色包，解压运行启动器，浏览器打开
-http://127.0.0.1:18610 进入工作台。首次运行自动下载内核、
+下载对应平台绿色包：Windows 解压后双击根目录 `Muse2API工作台.exe`
+（无黑窗、自动开工作台窗口，关窗收托盘；想看日志用控制台版 `Muse2API.exe`），
+Linux 解压运行启动器后浏览器打开 http://127.0.0.1:18610 进入工作台。
+手机装安卓版 APK，填服务器地址（局域网 IP 或域名）即可连同一工作台。首次运行自动下载内核、
 生成 `.env` 与随机管理密钥（`.env` 不用自己建，已在 `.gitignore`）。
 首次打开工作台会让你设置**通用管理密码（自己定，不限格式）**（登录与查看密钥用它，
 可勾选记住密码），设置后没密码进不了工作台；
@@ -140,7 +147,7 @@ python launcher/launcher.py   # 生成 .env、单进程拉起 shell
 shell/      自有工程（全原创）
   web/      工作台（Vue 3 + Element Plus CDN，组件拆分）
   api/      后端 FastAPI + 协议直连内核 + /v1 接口 + 账号池，前端不带钥
-launcher/   启动器 + 账号登录器 + 清理脚本
+launcher/   启动器 + 账号登录器 + 工作台桌面版 exe + 安卓版 APK + 清理脚本
 kernels/    内核清单（只放 kernel.json，不带本体）
 skills/     技能插槽，一技能一文件夹
 data/       运行时数据与密钥（不进 git，更新永不覆盖）
@@ -192,8 +199,10 @@ data/       运行时数据与密钥（不进 git，更新永不覆盖）
 ## 开发
 
 开发看 [开发说明.md](开发说明.md)，扩展看 [扩展说明.md](扩展说明.md)。
-打包：GitHub Actions 双平台构建绿色包（Windows 包根目录含上号器 exe），
-打 `v*` tag 自动创建 Release 上传双平台绿色包。
+打包：GitHub Actions 双平台构建绿色包（Windows 包根目录含上号器 + 工作台桌面版 exe）
+与安卓 APK，打 `v*` tag 自动创建 Release 上传双平台绿色包 + APK。
+桌面版/安卓版单独构建见 `launcher/workbench-desktop/README.md`、
+`launcher/workbench-android/README.md`。
 
 ## Docker
 

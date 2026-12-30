@@ -36,7 +36,8 @@ EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-a
 
 def copy_tree(src: Path, dst: Path):
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns(
-        "__pycache__", "*.pyc", ".git", "data", "downloads", "*.zip", "*.exe"))
+        "__pycache__", "*.pyc", ".git", "data", "downloads", "*.zip", "*.exe",
+        "*.apk", "*.keystore", "build", "app.res", "webview2_loader_bytes.h"))
 
 
 def assemble(out: Path):
@@ -51,6 +52,9 @@ def assemble(out: Path):
         if (ROOT / "launcher" / f).exists():
             shutil.copy2(ROOT / "launcher" / f, out / "launcher" / f)
     copy_tree(ROOT / "launcher" / "account-login", out / "launcher" / "account-login")
+    # 工作台桌面壳/安卓壳源码随包（可自己重编；产物 exe 在包根目录，APK 单独发 Release）
+    copy_tree(ROOT / "launcher" / "workbench-desktop", out / "launcher" / "workbench-desktop")
+    copy_tree(ROOT / "launcher" / "workbench-android", out / "launcher" / "workbench-android")
     for f in ("README.md", "开发说明.md", "扩展说明.md", "VERSION", ".env.example"):
         if (ROOT / f).exists():
             shutil.copy2(ROOT / f, out / f)
@@ -138,6 +142,20 @@ def build_account_login(out: Path, platform: str):
         shutil.copy2(ex, out / "config.example.json")
 
 
+def build_workbench_desktop(out: Path, platform: str):
+    """Windows 绿色包根目录带工作台桌面版：Muse2API工作台.exe。
+    双击无黑窗拉起包内服务 + WebView2 窗口开工作台，关窗收托盘。
+    复用 launcher 嵌入 Python 方案，壳本身单文件（WebView2Loader 内嵌）。"""
+    if platform != "windows":
+        return
+    if not (shutil.which("zig") or shutil.which("cl")):
+        print("[build] 无 zig/cl，跳过工作台桌面版 exe（CI 上构建）")
+        return
+    subprocess.run([sys.executable,
+                    str(ROOT / "launcher" / "workbench-desktop" / "build_exe.py"),
+                    "--out", str(out / "Muse2API工作台.exe")], check=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--platform", choices=["linux", "windows"],
@@ -150,6 +168,7 @@ def main():
     install_python(out, a.platform, a.skip_python)
     build_native(out, a.platform)
     build_account_login(out, a.platform)
+    build_workbench_desktop(out, a.platform)
     shutil.rmtree(out / "tmp", ignore_errors=True)
     (out / "tmp").mkdir(exist_ok=True)
     if a.platform == "windows":
