@@ -38,7 +38,7 @@
 #include <vector>
 
 #ifndef WORKBENCH_VERSION
-#define WORKBENCH_VERSION "0.1.7"
+#define WORKBENCH_VERSION "0.2.0"
 #endif
 #define WB_WIDE2(x) L##x
 #define WB_WIDE(x) WB_WIDE2(x)

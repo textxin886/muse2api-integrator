@@ -2,4 +2,4 @@
 #define WB_VER_MAJOR 0
 #define WB_VER_MINOR 1
 #define WB_VER_PATCH 7
-#define WB_VER_STR "0.1.7"
+#define WB_VER_STR "0.2.0"
