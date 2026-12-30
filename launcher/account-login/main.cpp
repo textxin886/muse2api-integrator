@@ -1,8 +1,16 @@
-// Muse 账号登录器（原生 Win32 单文件 exe，不嵌 webview）
+// Muse 账号登录器（原生 Win32 单文件 exe）
 // 界面四项：服务地址、API Key、账号标签、代理地址；白色卡片主题、DPI 自适应。
-// 流程：开隔离 Edge/Chrome 容器登录 muse.ai -> CDP 取 cookie -> 同步服务器账号池。
+// 流程：内置 WebView2 窗口登录 muse.ai（系统 Edge WebView2 运行时，
+// 不打包 Chromium；每号独立 userDataFolder 隔离）-> CookieManager 取
+// cookie（含 HttpOnly）-> 检测到登录自动同步服务器账号池。
+// WebView2Loader.dll 构建时嵌入 exe（见 fetch_webview2_loader.ps1 生成的
+// webview2_loader_bytes.h，运行时释放到 %LOCALAPPDATA% 再加载）；
+// 没有 loader 或系统无 WebView2 运行时时，回退旧的隔离 Edge/Chrome
+// 容器 + CDP 取 cookie。批量模式仍走容器。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <functional>
 #include <winhttp.h>
 #include <shellapi.h>
 #include <winsock2.h>
@@ -565,8 +573,390 @@ static void resetIdle(const std::string& status) {
     lockInputs(false);
     if (!status.empty()) SetWindowTextW(g_status, u8w(status).c_str());
 }
+static void onCancel();
+// ------------------------------------------------------------ 内置浏览器 (WebView2)
+// 最小 COM 声明：只用 vtable 索引调用，不依赖 WebView2 SDK 头文件。
+// 索引按官方 WebView2.idl 顺序（IUnknown 占 0..2）：
+//   Environment::CreateCoreWebView2Controller = 3
+//   Controller::put_IsVisible=4, put_Bounds=6, Close=24, get_CoreWebView2=25
+//   WebView::get_Source=4, Navigate=5
+//   WebView2_2::get_CookieManager = 66
+//   CookieManager::GetCookies = 5
+//   CookieList::get_Count=3, GetValueAtIndex=4
+//   Cookie::get_Name=3, get_Value=4, get_Domain=6, get_Expires=8
+#if defined(__has_include)
+#  if __has_include("webview2_loader_bytes.h")
+#    include "webview2_loader_bytes.h"
+#    define HAVE_EMBEDDED_WV2_LOADER 1
+#  endif
+#endif
+
+static HWND g_mainWnd = nullptr, g_browserWnd = nullptr;
+static void* g_wvEnv = nullptr;        // ICoreWebView2Environment
+static void* g_wvController = nullptr; // ICoreWebView2Controller
+static void* g_wvView = nullptr;       // ICoreWebView2
+static bool g_useWebView = false;
+static bool g_cookieBusy = false;
+static bool g_sessSnapshotDone = false;
+static std::string g_initialSess;
+static std::string g_loginServer, g_loginKey, g_loginProxy;
+
+static void** vtblOf(void* obj) { return *reinterpret_cast<void***>(obj); }
+template <typename Fn>
+static Fn vfn(void* obj, int idx) { return reinterpret_cast<Fn>(vtblOf(obj)[idx]); }
+static ULONG comRelease(void* obj) {
+    if (!obj) return 0;
+    return vfn<ULONG(STDMETHODCALLTYPE*)(void*)>(obj, 2)(obj);
+}
+static HRESULT comQI(void* obj, const GUID& iid, void** out) {
+    return vfn<HRESULT(STDMETHODCALLTYPE*)(void*, const GUID&, void**)>(obj, 0)(
+        obj, iid, out);
+}
+static const GUID IID_IUnknown_ = {0x00000000,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+static const GUID IID_WV2_2 = {0x9E8F0CF8,0xE670,0x4B5E,{0xB2,0xBC,0x73,0xE0,0x61,0xE3,0x18,0x4C}};
+static const GUID IID_EnvDone = {0x4E8A3389,0xC9D8,0x4BD2,{0xB6,0xB5,0x12,0x4F,0xEE,0x6C,0xC1,0x4D}};
+static const GUID IID_CtrlDone = {0x6C4819F3,0xC9B7,0x4260,{0x81,0x27,0xC9,0xF5,0xBD,0xE7,0xF6,0x8C}};
+static const GUID IID_CookiesDone = {0x5A4F5069,0x5C15,0x47C3,{0x86,0x46,0xF4,0xDE,0x1C,0x11,0x66,0x70}};
+static const GUID IID_EnvOptions = {0x2FDE08A8,0x1E9A,0x4766,{0x8C,0x05,0x95,0xA9,0xCE,0xB9,0xD1,0xC5}};
+
+// 通用完成回调对象（IUnknown + Invoke）
+struct WvHandler {
+    const void* vtbl;
+    LONG ref = 1;
+    GUID iid;
+    std::function<HRESULT(HRESULT, void*)> cb;
+    static HRESULT STDMETHODCALLTYPE QI(WvHandler* s, const GUID& iid, void** out) {
+        if (!out) return E_POINTER;
+        if (IsEqualGUID(iid, IID_IUnknown_) || IsEqualGUID(iid, s->iid)) {
+            *out = s; InterlockedIncrement(&s->ref); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    static ULONG STDMETHODCALLTYPE AddRef(WvHandler* s) {
+        return InterlockedIncrement(&s->ref);
+    }
+    static ULONG STDMETHODCALLTYPE Release(WvHandler* s) {
+        ULONG r = InterlockedDecrement(&s->ref);
+        if (!r) delete s;
+        return r;
+    }
+    static HRESULT STDMETHODCALLTYPE Invoke(WvHandler* s, HRESULT hr, void* arg) {
+        return s->cb ? s->cb(hr, arg) : S_OK;
+    }
+    static const void* makeVtbl() {
+        static const void* v[] = {(const void*)&QI, (const void*)&AddRef,
+                                  (const void*)&Release, (const void*)&Invoke};
+        return v;
+    }
+    explicit WvHandler(const GUID& i,
+                       std::function<HRESULT(HRESULT, void*)> c)
+        : vtbl(makeVtbl()), iid(i), cb(std::move(c)) {}
+};
+
+// ICoreWebView2EnvironmentOptions 自实现（代理走 AdditionalBrowserArguments）
+struct WvEnvOptions {
+    const void* vtbl;
+    LONG ref = 1;
+    std::wstring args;
+    static HRESULT STDMETHODCALLTYPE QI(WvEnvOptions* s, const GUID& iid, void** out) {
+        if (!out) return E_POINTER;
+        if (IsEqualGUID(iid, IID_IUnknown_) || IsEqualGUID(iid, IID_EnvOptions)) {
+            *out = s; InterlockedIncrement(&s->ref); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    static ULONG STDMETHODCALLTYPE AddRef(WvEnvOptions* s) {
+        return InterlockedIncrement(&s->ref);
+    }
+    static ULONG STDMETHODCALLTYPE Release(WvEnvOptions* s) {
+        ULONG r = InterlockedDecrement(&s->ref);
+        if (!r) delete s;
+        return r;
+    }
+    static HRESULT dupStr(const std::wstring& v, LPWSTR* out) {
+        if (!out) return E_POINTER;
+        size_t bytes = (v.size() + 1) * sizeof(wchar_t);
+        *out = (LPWSTR)CoTaskMemAlloc(bytes);
+        if (!*out) return E_OUTOFMEMORY;
+        memcpy(*out, v.c_str(), bytes);
+        return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE getArgs(WvEnvOptions* s, LPWSTR* v) {
+        return dupStr(s->args, v);
+    }
+    static HRESULT STDMETHODCALLTYPE putArgs(WvEnvOptions* s, LPCWSTR v) {
+        s->args = v ? v : L""; return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE getEmpty(WvEnvOptions*, LPWSTR* v) {
+        return dupStr(L"", v);
+    }
+    static HRESULT STDMETHODCALLTYPE putIgnore(WvEnvOptions*, LPCWSTR) { return S_OK; }
+    static HRESULT STDMETHODCALLTYPE getBool(WvEnvOptions*, BOOL* v) {
+        if (v) *v = FALSE; return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE putBool(WvEnvOptions*, BOOL) { return S_OK; }
+    static const void* makeVtbl() {
+        static const void* v[] = {
+            (const void*)&QI, (const void*)&AddRef, (const void*)&Release,
+            (const void*)&getArgs, (const void*)&putArgs,      // AdditionalBrowserArguments
+            (const void*)&getEmpty, (const void*)&putIgnore,   // Language
+            (const void*)&getEmpty, (const void*)&putIgnore,   // TargetCompatibleBrowserVersion
+            (const void*)&getBool, (const void*)&putBool};     // AllowSingleSignOn...
+        return v;
+    }
+    WvEnvOptions() : vtbl(makeVtbl()) {}
+};
+
+using CreateEnvFn = HRESULT(STDMETHODCALLTYPE*)(PCWSTR, PCWSTR, void*, void*);
+using GetVersionFn = HRESULT(STDMETHODCALLTYPE*)(PCWSTR, LPWSTR*);
+
+static CreateEnvFn loadWebView2Loader() {
+    static CreateEnvFn fn = nullptr;
+    static bool tried = false;
+    if (tried) return fn;
+    tried = true;
+    std::vector<std::string> paths = {
+        exeDir() + "\\WebView2Loader.dll",
+        appDataDir() + "\\WebView2Loader.dll"};
+#ifdef HAVE_EMBEDDED_WV2_LOADER
+    {   // 嵌入的 loader 释放到 %LOCALAPPDATA%（单文件分发）
+        ensureDir(appDataDir());
+        std::string dst = paths[1];
+        if (GetFileAttributesW(u8w(dst).c_str()) == INVALID_FILE_ATTRIBUTES) {
+            FILE* f = _wfopen(u8w(dst).c_str(), L"wb");
+            if (f) {
+                fwrite(kWebView2LoaderDll, 1, sizeof(kWebView2LoaderDll), f);
+                fclose(f);
+            }
+        }
+    }
+#endif
+    for (auto& p : paths) {
+        HMODULE m = LoadLibraryW(u8w(p).c_str());
+        if (!m) continue;
+        auto ver = (GetVersionFn)GetProcAddress(
+            m, "GetAvailableCoreWebView2BrowserVersionString");
+        LPWSTR v = nullptr;
+        if (!ver || FAILED(ver(nullptr, &v)) || !v) continue; // 无运行时
+        CoTaskMemFree(v);
+        fn = (CreateEnvFn)GetProcAddress(
+            m, "CreateCoreWebView2EnvironmentWithOptions");
+        if (fn) return fn;
+    }
+    return nullptr;
+}
+
+static void closeWebView() {
+    if (g_browserWnd) KillTimer(g_browserWnd, 1);
+    if (g_wvController) {
+        vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(g_wvController, 24)(g_wvController);
+    }
+    comRelease(g_wvView); g_wvView = nullptr;
+    comRelease(g_wvController); g_wvController = nullptr;
+    comRelease(g_wvEnv); g_wvEnv = nullptr;
+    if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
+    g_useWebView = false;
+    g_cookieBusy = false;
+}
+
+static void syncCookiesAndClose(std::vector<Cookie> cookies) {
+    g_state = 2;
+    lockInputs(true);
+    EnableWindow(g_btn, FALSE);
+    SetWindowTextW(g_btn, u8w("同步中…").c_str());
+    SetWindowTextW(g_status, u8w("检测到登录，正在同步 cookie…").c_str());
+    std::string server = g_loginServer, key = g_loginKey,
+                label = g_curLabel, proxy = g_loginProxy;
+    std::thread([server, key, label, proxy, cookies]() {
+        std::string err, note;
+        std::string msg = syncToServer(server, key, label, cookies, err, note, proxy)
+            ? "✓ " + label + " " + note + "（" +
+              std::to_string(cookies.size()) + " 条 cookie），登录态保存在本地内置浏览器。"
+            : "✗ " + err;
+        setStatus(msg);
+        PostMessageW(g_mainWnd, WM_SYNC_DONE, 0, 0);
+    }).detach();
+}
+
+// 取 cookie；manual=true 为用户点「登录完成，同步」，
+// 否则轮询：hatch_sess 出现且与打开时快照不同（新登录/换号）才自动同步，
+// 避免把过期旧 cookie 当新登录同步掉。
+static void requestWebViewCookies(bool manual) {
+    if (!g_wvView || g_cookieBusy || g_state != 1) return;
+    void* view2 = nullptr;
+    if (FAILED(comQI(g_wvView, IID_WV2_2, &view2)) || !view2) return;
+    void* mgr = nullptr;
+    HRESULT hr = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void**)>(view2, 66)(
+        view2, &mgr);
+    comRelease(view2);
+    if (FAILED(hr) || !mgr) return;
+    g_cookieBusy = true;
+    auto* handler = new WvHandler(IID_CookiesDone,
+        [manual, mgr](HRESULT hr2, void* list) -> HRESULT {
+            g_cookieBusy = false;
+            comRelease(mgr);
+            std::vector<Cookie> cookies;
+            if (SUCCEEDED(hr2) && list) {
+                UINT count = 0;
+                vfn<HRESULT(STDMETHODCALLTYPE*)(void*, UINT*)>(list, 3)(list, &count);
+                for (UINT i = 0; i < count; i++) {
+                    void* c = nullptr;
+                    if (FAILED(vfn<HRESULT(STDMETHODCALLTYPE*)(void*, UINT, void**)>(
+                            list, 4)(list, i, &c)) || !c) continue;
+                    auto getStr = [&](int idx) {
+                        LPWSTR s = nullptr;
+                        std::string out;
+                        if (SUCCEEDED(vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*)>(
+                                c, idx)(c, &s)) && s) {
+                            out = wu8(s); CoTaskMemFree(s);
+                        }
+                        return out;
+                    };
+                    Cookie ck;
+                    ck.name = getStr(3); ck.value = getStr(4);
+                    std::string domain = getStr(6);
+                    double exp = -1;
+                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, double*)>(c, 8)(c, &exp);
+                    if (exp > 0) ck.expires = (long long)exp;
+                    comRelease(c);
+                    if (!ck.name.empty() &&
+                        (domain.find("muse.ai") != std::string::npos ||
+                         ck.name.rfind("hatch", 0) == 0))
+                        cookies.push_back(ck);
+                }
+            }
+            std::string sess;
+            for (auto& c : cookies) if (c.name == "hatch_sess") sess = c.value;
+            if (!g_sessSnapshotDone) {
+                g_sessSnapshotDone = true;
+                g_initialSess = sess;
+                if (!manual) return S_OK; // 先记快照，下一轮再判新登录
+            }
+            if (sess.empty()) {
+                if (manual)
+                    setStatus("✗ 还没读到登录 cookie，请在内置浏览器里登录 muse.ai 后再点同步。");
+                return S_OK;
+            }
+            if (!manual && sess == g_initialSess) return S_OK; // 旧登录态，等手动/换号
+            syncCookiesAndClose(cookies);
+            return S_OK;
+        });
+    hr = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, void*)>(mgr, 5)(
+        mgr, L"https://muse.ai/", handler);
+    handler->Release(handler);
+    if (FAILED(hr)) { g_cookieBusy = false; comRelease(mgr); }
+}
+
+static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_SIZE:
+            if (g_wvController) {
+                RECT rc; GetClientRect(hwnd, &rc);
+                vfn<HRESULT(STDMETHODCALLTYPE*)(void*, RECT)>(g_wvController, 6)(
+                    g_wvController, rc);
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == 1) requestWebViewCookies(false);
+            return 0;
+        case WM_CLOSE:
+            if (g_state == 1) onCancel();
+            else closeWebView();
+            return 0;
+        case WM_DESTROY:
+            if (hwnd == g_browserWnd) g_browserWnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// 打开内置浏览器登录；返回 false 表示无 loader/运行时，调用方回退容器。
+static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
+                                const std::string& proxy) {
+    CreateEnvFn createEnv = loadWebView2Loader();
+    if (!createEnv) return false;
+    static bool classReg = false;
+    if (!classReg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = BrowserWndProc; wc.hInstance = hi;
+        wc.lpszClassName = L"MuseLoginBrowser";
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        RegisterClassW(&wc);
+        classReg = true;
+    }
+    int bw = MulDiv(1100, g_dpi, 96), bh = MulDiv(800, g_dpi, 96);
+    int x = (GetSystemMetrics(SM_CXSCREEN) - bw) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - bh) / 2;
+    g_browserWnd = CreateWindowExW(0, L"MuseLoginBrowser",
+        u8w("登录 muse.ai（内置浏览器 · " + label + "）").c_str(),
+        WS_OVERLAPPEDWINDOW, x, y, bw, bh, nullptr, nullptr, hi, nullptr);
+    if (!g_browserWnd) return false;
+    ShowWindow(g_browserWnd, SW_SHOWNORMAL);
+    UpdateWindow(g_browserWnd);
+
+    std::string userData = appDataDir() + "\\profiles-webview2\\" + label;
+    ensureDir(userData);
+    auto* options = new WvEnvOptions();
+    // 代理：Chromium --proxy-server 不支持 URL 内账密，带账密时不传，
+    // 避免登录页直接打不开（代理仍按原流程绑定到服务器账号）。
+    if (!proxy.empty() && proxy.find('@') == std::string::npos)
+        options->args = u8w("--proxy-server=" + proxy);
+    g_sessSnapshotDone = false;
+    g_initialSess.clear();
+    auto* envHandler = new WvHandler(IID_EnvDone,
+        [](HRESULT hr, void* env) -> HRESULT {
+            if (FAILED(hr) || !env || !g_browserWnd) {
+                setStatus("✗ 内置浏览器环境创建失败，请重试或检查 WebView2 运行时。");
+                if (g_state == 1) onCancel();
+                return S_OK;
+            }
+            g_wvEnv = env;
+            // env 引用由回调转移给我们，closeWebView 时释放
+            auto* ctrlHandler = new WvHandler(IID_CtrlDone,
+                [](HRESULT hr2, void* ctrl) -> HRESULT {
+                    if (FAILED(hr2) || !ctrl || !g_browserWnd) {
+                        setStatus("✗ 内置浏览器创建失败，请重试。");
+                        if (g_state == 1) onCancel();
+                        return S_OK;
+                    }
+                    g_wvController = ctrl;
+                    RECT rc; GetClientRect(g_browserWnd, &rc);
+                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, RECT)>(ctrl, 6)(ctrl, rc);
+                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, BOOL)>(ctrl, 4)(ctrl, TRUE);
+                    void* view = nullptr;
+                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void**)>(ctrl, 25)(
+                        ctrl, &view);
+                    g_wvView = view;
+                    if (view)
+                        vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(view, 5)(
+                            view, L"https://muse.ai");
+                    SetTimer(g_browserWnd, 1, 3000, nullptr);
+                    return S_OK;
+                });
+            HRESULT hr3 = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*)>(
+                env, 3)(env, g_browserWnd, ctrlHandler);
+            ctrlHandler->Release(ctrlHandler);
+            if (FAILED(hr3)) {
+                setStatus("✗ 内置浏览器创建失败，请重试。");
+                if (g_state == 1) onCancel();
+            }
+            return S_OK;
+        });
+    HRESULT hr = createEnv(nullptr, u8w(userData).c_str(), options, envHandler);
+    envHandler->Release(envHandler);
+    options->Release(options);
+    if (FAILED(hr)) {
+        DestroyWindow(g_browserWnd); g_browserWnd = nullptr;
+        return false;
+    }
+    g_useWebView = true;
+    return true;
+}
+
 static void onCancel() {
     if (g_state != 1) return;
+    if (g_useWebView || g_browserWnd) closeWebView();
     if (g_proc.hProcess) {
         TerminateProcess(g_proc.hProcess, 0);
         CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
@@ -628,6 +1018,17 @@ static void onButton(HWND hwnd) {
         }
         SetWindowTextW(g_label, u8w(label).c_str());
         saveConfig(server, key, proxy);
+        g_curLabel = label;
+        g_loginServer = server; g_loginKey = key; g_loginProxy = proxy;
+        // 优先内置浏览器（WebView2）；无 loader/运行时回退隔离容器
+        if (openEmbeddedBrowser(GetModuleHandleW(nullptr), label, proxy)) {
+            g_state = 1;
+            lockInputs(true);
+            SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
+            SetWindowTextW(g_status, u8w("已打开内置浏览器，请登录 muse.ai，"
+                "检测到登录会自动同步，也可回来点「登录完成，同步」。").c_str());
+            return;
+        }
         std::string browser = findBrowser();
         if (browser.empty()) {
             SetWindowTextW(g_status, u8w("✗ 未找到 Edge/Chrome，请先安装。").c_str());
@@ -652,6 +1053,8 @@ static void onButton(HWND hwnd) {
         SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
         SetWindowTextW(g_status, u8w("已打开隔离容器，请在窗口里登录 muse.ai，"
             "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
+    } else if (g_state == 1 && g_useWebView) {
+        requestWebViewCookies(true); // 内置浏览器手动同步
     } else if (g_state == 1) {
         g_state = 2;
         lockInputs(true);
@@ -929,6 +1332,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_statusColor = u.rfind("✓", 0) == 0 ? RGB(0x00,0xB4,0x2A)
                           : RGB(0xF5,0x3F,0x3F);
             InvalidateRect(g_status, nullptr, TRUE);
+            if (g_useWebView || g_browserWnd) closeWebView();
             resetIdle("");
             return 0;
         }
@@ -940,6 +1344,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // WebView2 需要 STA
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
     {   // 命令行批量模式
         int argc = 0;
@@ -985,6 +1390,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     int y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
     HWND hwnd = CreateWindowExW(0, L"MuseLogin", u8w("Muse 账号登录器").c_str(),
         style, x, y, ww, wh, nullptr, nullptr, hi, nullptr);
+    g_mainWnd = hwnd;
     HFONT font = makeFont(15, FW_NORMAL);
     HFONT small = makeFont(13, FW_NORMAL);
     HFONT titleFont = makeFont(23, FW_SEMIBOLD);
@@ -1018,7 +1424,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     };
     Config cfg = loadConfig();
     label("Muse 账号登录器", 34, 201, titleFont);
-    label("隔离容器登录 muse.ai，自动同步到工作台账号池", 68, 202, small);
+    label("内置浏览器登录 muse.ai，自动同步到工作台账号池", 68, 202, small);
     label("服务地址", 108, 203, small);
     g_server = edit(cfg.server.c_str(), 132, false,
                     "http://127.0.0.1:18610 或你的域名");

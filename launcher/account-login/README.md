@@ -58,3 +58,17 @@ PyInstaller 不能跨系统打包，exe 必须在 Windows 上生成：
 - 构建：`zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse账号登录器.exe main.cpp -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 -Wl,--subsystem,windows -static`
 - 界面四项：服务地址/API Key/账号标签/代理地址。服务地址、API Key、代理存 exe 同目录 config.json，启动自动预填、同步时保存。标签留空自动生成 muse-XXXX 并回填。同步新增/覆盖后自动 PATCH 绑代理（代理为空不绑）。批量 --proxy 可选，缺省读 config.json 的 proxy。zip 内 config.json 含代理凭据，勿外传。
 - 容器目录（2026-12-29 改）：浏览器隔离 profile 放 `%LOCALAPPDATA%\Muse账号登录器\profiles\<标签>`，batch.log 也在该目录；exe 同目录只留 exe 和 config.json。旧版 exe 同目录 `data/` 不自动迁移，换新版后每个号需重新登录一次，旧 data 可手动删除。
+
+## 内置浏览器（WebView2，2026-12-30）
+- exe 版「登录并同步」优先打开内置 WebView2 窗口登录 muse.ai：用系统
+  Edge WebView2 运行时，不打包 Chromium；每号独立
+  `%LOCALAPPDATA%\Muse账号登录器\profiles-webview2\<标签>` 隔离登录态，
+  CookieManager 取 cookie（含 HttpOnly），检测到新登录自动同步，
+  也可手动点「登录完成，同步」。与旧容器 profile 格式不同，换内置后每号需重新登录一次。
+- 构建前先跑 `fetch_webview2_loader.ps1` 从微软官方 NuGet 取
+  WebView2Loader.dll 生成嵌入头文件，再 zig 构建（命令加 `-lole32`），
+  保持单文件；或把 WebView2Loader.dll 放 exe 同目录。
+- 没有 loader 或系统无 WebView2 运行时时，自动回退旧的隔离
+  Edge/Chrome 容器 + CDP。批量模式仍走容器。
+- 代理带账密时不传给内置浏览器（Chromium --proxy-server 不支持 URL 账密），
+  代理仍按原流程绑定到服务器账号；无账密代理会传 --proxy-server。
