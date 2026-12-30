@@ -6,13 +6,15 @@
 // WebView2Loader.dll 构建时嵌入 exe（见 fetch_webview2_loader.ps1 生成的
 // webview2_loader_bytes.h，运行时释放到 %LOCALAPPDATA% 再加载）；
 // 没有 loader 或系统无 WebView2 运行时时，回退旧的隔离 Edge/Chrome
-// 容器 + CDP 取 cookie。批量模式仍走容器。
+// 容器 + CDP 取 cookie。批量模式逐个走内置浏览器队列（无 WebView2 回退容器），
+// 命令行 --batch 供 Muse 操控，状态写 batch-status.json，密码不进日志。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
 #include <functional>
 #include <winhttp.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <string>
@@ -28,7 +30,7 @@
 #pragma comment(lib, "shell32.lib")
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
-static HWND g_test, g_open, g_show, g_cancel;
+static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
 static int g_dpi = 96;
 static COLORREF g_statusColor = RGB(0x4E, 0x59, 0x69);
 static bool g_keyVisible = false;
@@ -562,7 +564,8 @@ static void syncWorker(std::string server, std::string key, std::string label, i
 }
 
 static void lockInputs(bool lock) {
-    for (HWND h : {g_server, g_key, g_label, g_proxy, g_test, g_open, g_show})
+    for (HWND h : {g_server, g_key, g_label, g_proxy, g_test, g_open, g_show,
+                   g_batchFile, g_batchPaste})
         if (h) EnableWindow(h, !lock);
     if (g_cancel) EnableWindow(g_cancel, lock && g_state == 1);
 }
@@ -600,6 +603,11 @@ static bool g_cookieBusy = false;
 static bool g_sessSnapshotDone = false;
 static std::string g_initialSess;
 static std::string g_loginServer, g_loginKey, g_loginProxy;
+// 批量队列上下文（命令行 --batch / GUI 批量按钮共用）
+static bool g_batchActive = false, g_batchDone = false, g_batchOk = false;
+static std::string g_batchMsg, g_batchEmail, g_batchPassword;
+static int g_batchFillTries = 0;
+static const GUID IID_ExecScriptDone = {0x49511172,0xCC67,0x4BCA,{0x99,0x23,0x13,0x71,0x12,0xF4,0xC4,0xCC}};
 
 static void** vtblOf(void* obj) { return *reinterpret_cast<void***>(obj); }
 template <typename Fn>
@@ -778,6 +786,35 @@ static void syncCookiesAndClose(std::vector<Cookie> cookies) {
     }).detach();
 }
 
+// 批量自动填邮箱/密码（ExecuteScript vtable 29）；验证码/Google 仍需人工。
+static void webViewAutofill() {
+    if (!g_wvView || g_batchEmail.empty() || g_batchFillTries >= 8) return;
+    g_batchFillTries++;
+    auto esc = [](std::string v) {
+        std::string o;
+        for (char c : v) {
+            if (c == '\\' || c == '\'') o += '\\';
+            if (c == '\n' || c == '\r') continue;
+            o += c;
+        }
+        return o;
+    };
+    std::string js =
+        "(function(){function set(el,v){if(!el||!v||el.value)return;"
+        "var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
+        "d.set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));"
+        "el.dispatchEvent(new Event('change',{bubbles:true}));}"
+        "set(document.querySelector('input[type=email],input[name*=email i],input[autocomplete*=email]'),'" +
+        esc(g_batchEmail) + "');"
+        "set(document.querySelector('input[type=password]'),'" +
+        esc(g_batchPassword) + "');})()";
+    auto* handler = new WvHandler(IID_ExecScriptDone,
+        [](HRESULT, void*) -> HRESULT { return S_OK; });
+    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, void*)>(g_wvView, 29)(
+        g_wvView, u8w(js).c_str(), handler);
+    handler->Release(handler);
+}
+
 // 取 cookie；manual=true 为用户点「登录完成，同步」，
 // 否则轮询：hatch_sess 出现且与打开时快照不同（新登录/换号）才自动同步，
 // 避免把过期旧 cookie 当新登录同步掉。
@@ -827,6 +864,17 @@ static void requestWebViewCookies(bool manual) {
             }
             std::string sess;
             for (auto& c : cookies) if (c.name == "hatch_sess") sess = c.value;
+            if (g_batchActive) {
+                if (sess.empty()) return S_OK; // 还没登录，继续轮询等人工完成
+                std::string err, note;
+                g_batchOk = syncToServer(g_loginServer, g_loginKey, g_curLabel,
+                                         cookies, err, note, g_loginProxy);
+                g_batchMsg = g_batchOk
+                    ? note + "（" + std::to_string(cookies.size()) + " 条 cookie）"
+                    : err;
+                g_batchDone = true;
+                return S_OK;
+            }
             if (!g_sessSnapshotDone) {
                 g_sessSnapshotDone = true;
                 g_initialSess = sess;
@@ -857,10 +905,18 @@ static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         case WM_TIMER:
-            if (wp == 1) requestWebViewCookies(false);
+            if (wp == 1) {
+                if (g_batchActive) webViewAutofill();
+                requestWebViewCookies(false);
+            }
             return 0;
         case WM_CLOSE:
-            if (g_state == 1) onCancel();
+            if (g_batchActive) {
+                g_batchOk = false; g_batchDone = true;
+                g_batchMsg = "窗口被关闭，已跳过";
+                closeWebView();
+            }
+            else if (g_state == 1) onCancel();
             else closeWebView();
             return 0;
         case WM_DESTROY:
@@ -907,8 +963,9 @@ static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
     auto* envHandler = new WvHandler(IID_EnvDone,
         [](HRESULT hr, void* env) -> HRESULT {
             if (FAILED(hr) || !env || !g_browserWnd) {
-                setStatus("✗ 内置浏览器环境创建失败，请重试或检查 WebView2 运行时。");
-                if (g_state == 1) onCancel();
+                if (g_batchActive) { g_batchMsg = "内置浏览器环境创建失败"; g_batchDone = true; }
+                else { setStatus("✗ 内置浏览器环境创建失败，请重试或检查 WebView2 运行时。");
+                       if (g_state == 1) onCancel(); }
                 return S_OK;
             }
             g_wvEnv = env;
@@ -916,8 +973,9 @@ static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
             auto* ctrlHandler = new WvHandler(IID_CtrlDone,
                 [](HRESULT hr2, void* ctrl) -> HRESULT {
                     if (FAILED(hr2) || !ctrl || !g_browserWnd) {
-                        setStatus("✗ 内置浏览器创建失败，请重试。");
-                        if (g_state == 1) onCancel();
+                        if (g_batchActive) { g_batchMsg = "内置浏览器创建失败"; g_batchDone = true; }
+                        else { setStatus("✗ 内置浏览器创建失败，请重试。");
+                               if (g_state == 1) onCancel(); }
                         return S_OK;
                     }
                     g_wvController = ctrl;
@@ -938,8 +996,9 @@ static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                 env, 3)(env, g_browserWnd, ctrlHandler);
             ctrlHandler->Release(ctrlHandler);
             if (FAILED(hr3)) {
-                setStatus("✗ 内置浏览器创建失败，请重试。");
-                if (g_state == 1) onCancel();
+                if (g_batchActive) { g_batchMsg = "内置浏览器创建失败"; g_batchDone = true; }
+                else { setStatus("✗ 内置浏览器创建失败，请重试。");
+                       if (g_state == 1) onCancel(); }
             }
             return S_OK;
         });
@@ -1069,14 +1128,22 @@ static void onButton(HWND hwnd) {
 }
 
 
-// ------------------------------------------------------------ 批量模式（命令行，无窗口）
-// 用法: Muse账号登录器.exe --batch accounts.txt --server <url> --key <key> [--timeout 秒]
-// txt 一行一个账号：
-//   标签|邮箱|密码        开隔离容器登录 muse.ai，自动填邮箱/密码，
-//                         验证码/Google 需人工时在弹出窗口里完成，
-//                         检测到 hatch_sess 即自动同步（覆盖同标签）
+// ------------------------------------------------------------ 批量模式（Muse 操控接口）
+// 用法: Muse账号登录器.exe --batch accounts.txt [--server <url>] [--key <key>]
+//       [--proxy <url>] [--timeout 秒] [--interval 秒] [--retries 次]
+//       [--engine auto|webview|container] [--status-file <path>] [--delete-input]
+//       Muse账号登录器.exe --status   打印最近一次批量状态 JSON
+// server/key/proxy 缺省读 exe 同目录 config.json，Muse 只需传账号文本文件。
+// txt 一行一个账号，# 注释，支持（分隔符 | 、Tab、逗号、空格均可）：
+//   标签|邮箱|密码|代理        代理可空，缺省用全局代理
+//   邮箱|密码|代理             标签自动取邮箱前缀
+//   邮箱 密码                  最简格式
 //   标签|hatch_sess=...; 其他=...   cookie 行，不登录直接同步
-// 结果逐行输出 stdout 并写 %LOCALAPPDATA%\Muse账号登录器\batch.log；退出码=失败数。
+// 逐个开内置浏览器登录（自动填邮箱/密码，验证码/Google 在窗口人工完成），
+// 检测到 hatch_sess 自动同步；无 WebView2 回退隔离容器。
+// 队列：失败跳过继续下一个，整轮后失败号按 --retries 重试；号间隔
+// --interval 秒防风控。进度逐行 stdout + batch.log（邮箱脱敏、绝不写密码），
+// 状态 JSON 写 batch-status.json（Muse 轮询查进度），退出码=最终失败数。
 static FILE* g_log = nullptr;
 static void blog(const std::string& s) {
     printf("%s\n", s.c_str()); fflush(stdout);
@@ -1097,7 +1164,80 @@ static std::vector<std::string> split(const std::string& s, char sep) {
     }
     return out;
 }
-// CDP 执行 JS（自动填表用，尽力而为）
+static std::string maskEmail(const std::string& e) {
+    size_t at = e.find('@');
+    if (at == std::string::npos || at == 0) return e.empty() ? "" : "***";
+    return e.substr(0, 1) + "***" + e.substr(at);
+}
+struct BatchItem {
+    std::string label, email, password, proxy, cookieLine;
+    int lineNo = 0;
+    std::string status = "pending"; // pending|running|ok|fail
+    std::string msg;
+    int attempts = 0;
+};
+static std::string g_statusFile;
+static void writeBatchStatus(const std::vector<BatchItem>& items,
+                             const std::string& phase) {
+    if (g_statusFile.empty()) return;
+    int okN = 0, failN = 0, doneN = 0;
+    std::string cur;
+    for (auto& it : items) {
+        if (it.status == "ok") { okN++; doneN++; }
+        else if (it.status == "fail") { failN++; doneN++; }
+        else if (it.status == "running") cur = it.label;
+    }
+    std::string out = "{\"phase\":\"" + phase + "\",\"total\":" +
+        std::to_string(items.size()) + ",\"done\":" + std::to_string(doneN) +
+        ",\"ok\":" + std::to_string(okN) + ",\"fail\":" + std::to_string(failN) +
+        ",\"current\":\"" + jsonEscape(cur) + "\",\"items\":[";
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i) out += ",";
+        out += "{\"label\":\"" + jsonEscape(items[i].label) +
+               "\",\"email\":\"" + jsonEscape(maskEmail(items[i].email)) +
+               "\",\"status\":\"" + items[i].status +
+               "\",\"attempts\":" + std::to_string(items[i].attempts) +
+               ",\"msg\":\"" + jsonEscape(items[i].msg) + "\"}";
+    }
+    out += "]}\n";
+    std::string tmp = g_statusFile + ".tmp";
+    FILE* f = _wfopen(u8w(tmp).c_str(), L"wb");
+    if (!f) return;
+    fwrite(out.c_str(), 1, out.size(), f); fclose(f);
+    MoveFileExW(u8w(tmp).c_str(), u8w(g_statusFile).c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+}
+// 解析一行；返回 false 表示格式不对（不回显原文，防密码进日志）
+static bool parseBatchLine(const std::string& line, BatchItem& it) {
+    std::vector<std::string> parts;
+    if (line.find('|') != std::string::npos) parts = split(line, '|');
+    else if (line.find('\t') != std::string::npos) parts = split(line, '\t');
+    else if (line.find(',') != std::string::npos) parts = split(line, ',');
+    else parts = split(line, ' ');
+    std::vector<std::string> f;
+    for (auto& x : parts) { x = trim(x); if (!x.empty()) f.push_back(x); }
+    if (f.empty()) return false;
+    if (f.size() >= 2 && f[1].find("hatch_sess=") != std::string::npos) {
+        it.label = safeLabel(f[0]); it.cookieLine = f[1];
+        return !it.label.empty();
+    }
+    auto isEmail = [](const std::string& v) {
+        size_t at = v.find('@');
+        return at != std::string::npos && at > 0 &&
+               v.find('.', at) != std::string::npos;
+    };
+    size_t base = 0;
+    if (isEmail(f[0])) {
+        it.email = f[0];
+        it.label = safeLabel(f[0].substr(0, f[0].find('@')));
+    } else if (f.size() >= 2 && isEmail(f[1])) {
+        it.label = safeLabel(f[0]); it.email = f[1]; base = 1;
+    } else return false;
+    if (f.size() > base + 1) it.password = f[base + 1];
+    if (f.size() > base + 2) it.proxy = f[base + 2];
+    return !it.label.empty();
+}
+// CDP 执行 JS（容器自动填表用，尽力而为）
 static void cdpEval(int port, const std::string& expr) {
     std::string list = httpGetLocal(port, "/json/list");
     bool found;
@@ -1113,7 +1253,7 @@ static void cdpEval(int port, const std::string& expr) {
         if (resp.find("\"id\":7") != std::string::npos) break;
     ws.close();
 }
-static bool batchOne(const std::string& server, const std::string& key,
+static bool batchOneContainer(const std::string& server, const std::string& key,
                      const std::string& label, const std::string& email,
                      const std::string& password, int timeoutSec,
                      std::string& msg, const std::string& proxy = "") {
@@ -1123,8 +1263,10 @@ static bool batchOne(const std::string& server, const std::string& key,
     int port = freePort();
     std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
         u8w(profile) + L"\" --remote-debugging-port=" + std::to_wstring(port) +
-        L" --remote-allow-origins=* --no-first-run --no-default-browser-check "
-        L"https://muse.ai";
+        L" --remote-allow-origins=* --no-first-run --no-default-browser-check ";
+    if (!proxy.empty() && proxy.find('@') == std::string::npos)
+        cmd += L"--proxy-server=" + u8w(proxy) + L" ";
+    cmd += L"https://muse.ai";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION proc{};
     if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
@@ -1132,18 +1274,29 @@ static bool batchOne(const std::string& server, const std::string& key,
         msg = "浏览器容器启动失败"; return false;
     }
     bool ok = false;
+    auto esc = [](std::string v) {
+        std::string o;
+        for (char c : v) {
+            if (c == '\\' || c == '\'') o += '\\';
+            if (c == '\n' || c == '\r') continue;
+            o += c;
+        }
+        return o;
+    };
     std::string js =
-        "(function(){function set(el,v){if(!el||!v)return;"
+        "(function(){function set(el,v){if(!el||!v||el.value)return;"
         "var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
         "d.set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));"
         "el.dispatchEvent(new Event('change',{bubbles:true}));}"
         "set(document.querySelector('input[type=email],input[name*=email i],input[autocomplete*=email]'),'" +
-        jsonEscape(email) + "');"
+        esc(email) + "');"
         "set(document.querySelector('input[type=password]'),'" +
-        jsonEscape(password) + "');})()";
+        esc(password) + "');})()";
     DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
     int tries = 0;
-    while (GetTickCount() < deadline) {
+    msg = "超时未检测到登录（" + std::to_string(timeoutSec) +
+          " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
+    while ((int)(deadline - GetTickCount()) > 0) {
         Sleep(3000);
         if (tries < 6) { cdpEval(port, js); tries++; }
         std::vector<Cookie> cookies; std::string err, note;
@@ -1153,15 +1306,52 @@ static bool batchOne(const std::string& server, const std::string& key,
                      : err;
             break;
         }
-        msg = "超时未检测到登录（" + std::to_string(timeoutSec) +
-              " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
     }
     TerminateProcess(proc.hProcess, 0);
     CloseHandle(proc.hProcess); CloseHandle(proc.hThread);
     return ok;
 }
+// 内置浏览器逐个登录；返回 -1 表示无 WebView2，调用方回退容器
+static int batchOneWebView(const std::string& server, const std::string& key,
+                           BatchItem& it, int timeoutSec,
+                           const std::string& proxy) {
+    g_batchActive = true; g_batchDone = false; g_batchOk = false;
+    g_batchMsg.clear(); g_batchEmail = it.email;
+    g_batchPassword = it.password; g_batchFillTries = 0;
+    g_curLabel = it.label;
+    g_loginServer = server; g_loginKey = key; g_loginProxy = proxy;
+    g_state = 1;
+    if (!openEmbeddedBrowser(GetModuleHandleW(nullptr), it.label, proxy)) {
+        g_batchActive = false; g_state = 0;
+        g_batchPassword.assign(g_batchPassword.size(), 0);
+        g_batchPassword.clear();
+        return -1;
+    }
+    DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
+    while (!g_batchDone && (int)(deadline - GetTickCount()) > 0) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m); DispatchMessageW(&m);
+        }
+        Sleep(100);
+    }
+    bool ok = g_batchDone && g_batchOk;
+    it.msg = g_batchDone ? g_batchMsg
+        : "超时未检测到登录（" + std::to_string(timeoutSec) +
+          " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
+    closeWebView();
+    g_batchActive = false; g_state = 0;
+    g_batchPassword.assign(g_batchPassword.size(), 0);
+    g_batchPassword.clear(); g_batchEmail.clear();
+    return ok ? 1 : 0;
+}
+struct BatchOpts {
+    int timeoutSec = 300, intervalSec = 8, retries = 1;
+    std::string engine = "auto"; // auto|webview|container
+    bool deleteInput = false;
+};
 static int runBatch(const std::string& txtPath, const std::string& server,
-                    const std::string& key, int timeoutSec,
+                    const std::string& key, const BatchOpts& opts,
                     const std::string& proxy = "") {
     if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
         FILE* f;
@@ -1170,50 +1360,136 @@ static int runBatch(const std::string& txtPath, const std::string& server,
     }
     ensureDir(appDataDir());
     g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
-    FILE* in = _wfopen(u8w(txtPath).c_str(), L"rb");
-    if (!in) { blog("✗ 打不开 txt：" + txtPath); return 1; }
-    std::string content; char buf[8192]; size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) content.append(buf, n);
-    fclose(in);
+    if (g_statusFile.empty())
+        g_statusFile = appDataDir() + "\\batch-status.json";
+    std::string content;
+    if (txtPath == "-") { // stdin，Muse 管道传账号文本
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0)
+            content.append(buf, n);
+    } else {
+        FILE* in = _wfopen(u8w(txtPath).c_str(), L"rb");
+        if (!in) { blog("✗ 打不开 txt：" + txtPath); return 1; }
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+            content.append(buf, n);
+        fclose(in);
+        if (opts.deleteInput) DeleteFileW(u8w(txtPath).c_str());
+    }
     if (content.size() >= 3 && (unsigned char)content[0] == 0xEF)
         content.erase(0, 3); // BOM
-    int okN = 0, failN = 0;
+    std::vector<BatchItem> items;
+    int lineNo = 0, badN = 0;
     for (auto& rawLine : split(content, '\n')) {
+        lineNo++;
         std::string line = trim(rawLine);
         if (line.empty() || line[0] == '#') continue;
-        auto parts = split(line, '|');
-        std::string label = safeLabel(trim(parts[0]));
-        if (label.empty() || parts.size() < 2) {
-            blog("✗ " + line.substr(0, 40) + " 格式不对（应为 标签|邮箱|密码 或 标签|cookie）");
-            failN++; continue;
+        BatchItem it; it.lineNo = lineNo;
+        if (!parseBatchLine(line, it)) {
+            blog("✗ 第 " + std::to_string(lineNo) +
+                 " 行格式不对（应为 标签|邮箱|密码 或 邮箱|密码），已跳过");
+            badN++; continue;
         }
-        std::string second = trim(parts[1]);
-        std::string msg; bool ok;
-        if (second.find("hatch_sess=") != std::string::npos) {
-            std::vector<Cookie> cookies;
-            for (auto& kv : split(second, ';')) {
-                kv = trim(kv);
-                size_t eq = kv.find('=');
-                if (eq != std::string::npos)
-                    cookies.push_back({trim(kv.substr(0, eq)),
-                                       trim(kv.substr(eq + 1)), -1});
-            }
-            std::string err, note;
-            ok = syncToServer(server, key, label, cookies, err, note, proxy);
-            msg = ok ? note + "（cookie 行直同步）" : err;
-        } else {
-            blog("… " + label + " 打开容器登录 " + second +
-                 "（验证码/Google 需在窗口里人工完成）");
-            ok = batchOne(server, key, label, second,
-                          parts.size() > 2 ? trim(parts[2]) : "",
-                          timeoutSec, msg, proxy);
+        bool dup = false;
+        for (auto& x : items)
+            if (x.label == it.label) { dup = true; break; }
+        if (dup) {
+            blog("… " + it.label + " 标签重复，跳过第 " +
+                 std::to_string(lineNo) + " 行");
+            continue;
         }
-        blog(std::string(ok ? "✓ " : "✗ ") + label + " " + msg);
-        ok ? okN++ : failN++;
+        items.push_back(it);
     }
-    blog("完成：成功 " + std::to_string(okN) + "，失败 " + std::to_string(failN));
+    content.assign(content.size(), 0); content.clear(); // 含密码，尽快清内存
+    blog("批量上号：共 " + std::to_string(items.size()) + " 个账号，引擎 " +
+         opts.engine + "，间隔 " + std::to_string(opts.intervalSec) +
+         " 秒，失败重试 " + std::to_string(opts.retries) + " 次");
+    writeBatchStatus(items, "running");
+    for (int round = 0; round <= opts.retries; round++) {
+        bool anyPending = false;
+        for (size_t i = 0; i < items.size(); i++) {
+            BatchItem& it = items[i];
+            if (it.status == "ok") continue;
+            if (round > 0 && it.status != "fail") continue;
+            anyPending = true;
+            if (it.attempts > 0 || i > 0) {
+                if (opts.intervalSec > 0) Sleep(opts.intervalSec * 1000);
+            }
+            it.status = "running"; it.attempts++;
+            writeBatchStatus(items, "running");
+            std::string useProxy = it.proxy.empty() ? proxy : it.proxy;
+            bool ok = false;
+            if (!it.cookieLine.empty()) {
+                std::vector<Cookie> cookies;
+                for (auto& kv : split(it.cookieLine, ';')) {
+                    kv = trim(kv);
+                    size_t eq = kv.find('=');
+                    if (eq != std::string::npos)
+                        cookies.push_back({trim(kv.substr(0, eq)),
+                                           trim(kv.substr(eq + 1)), -1});
+                }
+                std::string err, note;
+                ok = syncToServer(server, key, it.label, cookies, err, note,
+                                  useProxy);
+                it.msg = ok ? note + "（cookie 行直同步）" : err;
+            } else {
+                blog("… [" + std::to_string(i + 1) + "/" +
+                     std::to_string(items.size()) + "] " + it.label + " " +
+                     maskEmail(it.email) +
+                     " 打开内置浏览器登录（验证码/Google 需在窗口人工完成）");
+                int r = -1;
+                if (opts.engine != "container")
+                    r = batchOneWebView(server, key, it, opts.timeoutSec,
+                                        useProxy);
+                if (r < 0) {
+                    if (opts.engine == "webview") {
+                        it.msg = "无 WebView2 运行时/loader";
+                    } else {
+                        blog("… " + it.label + " 无内置浏览器，回退隔离容器");
+                        ok = batchOneContainer(server, key, it.label, it.email,
+                                               it.password, opts.timeoutSec,
+                                               it.msg, useProxy);
+                    }
+                } else ok = r == 1;
+            }
+            it.status = ok ? "ok" : "fail";
+            blog(std::string(ok ? "✓ " : "✗ ") + it.label + " " + it.msg);
+            writeBatchStatus(items, "running");
+        }
+        if (!anyPending) break;
+        bool allOk = true;
+        for (auto& it : items) if (it.status != "ok") allOk = false;
+        if (allOk) break;
+        if (round < opts.retries)
+            blog("… 本轮有失败，间隔后重试失败号");
+    }
+    int okN = 0, failN = badN;
+    for (auto& it : items) {
+        it.password.assign(it.password.size(), 0); it.password.clear();
+        it.cookieLine.assign(it.cookieLine.size(), 0); it.cookieLine.clear();
+        if (it.status == "ok") okN++; else failN++;
+    }
+    writeBatchStatus(items, "done");
+    blog("完成：成功 " + std::to_string(okN) + "，失败 " +
+         std::to_string(failN) + "。状态文件：" + g_statusFile);
     if (g_log) fclose(g_log);
-    return failN;
+    return failN > 125 ? 125 : failN;
+}
+static int printBatchStatus() {
+    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+        FILE* f;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+    std::string path = g_statusFile.empty()
+        ? appDataDir() + "\\batch-status.json" : g_statusFile;
+    FILE* in = _wfopen(u8w(path).c_str(), L"rb");
+    if (!in) { printf("{\"phase\":\"none\"}\n"); return 1; }
+    char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+        fwrite(buf, 1, n, stdout);
+    fclose(in);
+    return 0;
 }
 
 // ------------------------------------------------------------ 窗口
@@ -1223,6 +1499,67 @@ static HFONT makeFont(int px, int weight) {
     return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH, L"Microsoft YaHei UI");
+}
+// GUI 批量：选文件或粘贴剪贴板文本，另起本 exe --batch 队列进程。
+// server/key/proxy 先存 config.json，命令行不带密钥；粘贴文本落临时文件
+// 并传 --delete-input，批量进程读完即删，密码不进日志。
+static void spawnBatch(const std::string& txtPath, bool deleteInput) {
+    std::string server = normalizeServer(getText(g_server));
+    std::string key = trimCopy(getText(g_key));
+    std::string proxy = trimCopy(getText(g_proxy));
+    if (server.empty() || key.empty()) {
+        SetWindowTextW(g_status, u8w("批量上号要先填服务地址和 API Key。").c_str());
+        return;
+    }
+    saveConfig(server, key, proxy);
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --batch \"" +
+        u8w(txtPath) + L"\"" + (deleteInput ? L" --delete-input" : L"");
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION proc{};
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE,
+                       CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &proc)) {
+        CloseHandle(proc.hProcess); CloseHandle(proc.hThread);
+        SetWindowTextW(g_status, u8w("批量队列已启动：逐个开内置浏览器登录，"
+            "进度看弹出的控制台窗口，失败会自动跳过并重试。").c_str());
+    } else {
+        SetWindowTextW(g_status, u8w("✗ 批量进程启动失败。").c_str());
+    }
+}
+static void onBatchFile() {
+    wchar_t path[MAX_PATH] = {};
+    OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_mainWnd;
+    ofn.lpstrFilter = L"账号文本 (*.txt)\0*.txt\0所有文件\0*.*\0";
+    ofn.lpstrFile = path; ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"选择账号文本（一行一个：标签|邮箱|密码）";
+    if (GetOpenFileNameW(&ofn)) spawnBatch(wu8(path), false);
+}
+static void onBatchPaste() {
+    if (!OpenClipboard(g_mainWnd)) return;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    std::string text;
+    if (h) {
+        const wchar_t* w = (const wchar_t*)GlobalLock(h);
+        if (w) { text = wu8(w); GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    if (trimCopy(text).empty()) {
+        SetWindowTextW(g_status, u8w("剪贴板是空的：先复制账号文本（一行一个）再点粘贴批量。").c_str());
+        return;
+    }
+    ensureDir(appDataDir());
+    std::string tmp = appDataDir() + "\\batch-input.txt";
+    FILE* f = _wfopen(u8w(tmp).c_str(), L"wb");
+    if (!f) {
+        SetWindowTextW(g_status, u8w("✗ 临时文件写失败。").c_str());
+        return;
+    }
+    fwrite(text.c_str(), 1, text.size(), f); fclose(f);
+    text.assign(text.size(), 0);
+    spawnBatch(tmp, true);
 }
 static void drawButton(DRAWITEMSTRUCT* d) {
     HDC dc = d->hDC; RECT r = d->rcItem;
@@ -1301,6 +1638,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (id == 101) onTestConnection(hwnd);
             else if (id == 102) onOpenWorkbench();
             else if (id == 103) onCancel();
+            else if (id == 105) onBatchFile();
+            else if (id == 106) onBatchPaste();
             else if (id == 104) {
                 g_keyVisible = !g_keyVisible;
                 SendMessageW(g_key, EM_SETPASSWORDCHAR,
@@ -1351,17 +1690,27 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         Config cfg = loadConfig();
         std::string txt, server = cfg.server, key = cfg.key, proxy = cfg.proxy;
-        int timeoutSec = 300; bool batch = false;
+        BatchOpts opts; bool batch = false, statusOnly = false;
         for (int i = 1; argv && i < argc; i++) {
             std::string a = wu8(argv[i]);
             auto next = [&]() { return i + 1 < argc ? wu8(argv[++i]) : std::string(); };
             if (a == "--batch") { batch = true; txt = next(); }
+            else if (a == "--status") statusOnly = true;
             else if (a == "--server") server = next();
             else if (a == "--key") key = next();
-            else if (a == "--timeout") timeoutSec = atoi(next().c_str());
+            else if (a == "--timeout") opts.timeoutSec = atoi(next().c_str());
+            else if (a == "--interval") opts.intervalSec = atoi(next().c_str());
+            else if (a == "--retries") opts.retries = atoi(next().c_str());
+            else if (a == "--engine") opts.engine = next();
+            else if (a == "--status-file") g_statusFile = next();
+            else if (a == "--delete-input") opts.deleteInput = true;
             else if (a == "--proxy") proxy = next();
         }
-        if (batch) return runBatch(txt, server, key, timeoutSec > 0 ? timeoutSec : 300, proxy);
+        if (opts.timeoutSec <= 0) opts.timeoutSec = 300;
+        if (opts.intervalSec < 0) opts.intervalSec = 0;
+        if (opts.retries < 0) opts.retries = 0;
+        if (statusOnly) return printBatchStatus();
+        if (batch) return runBatch(txt, normalizeServer(server), key, opts, proxy);
     }
     // DPI 自适应：高分屏不糊（动态加载，旧系统自动降级）
     if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
@@ -1381,7 +1730,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
-    const int W = 480, H = 592;
+    const int W = 480, H = 640;
     RECT wr = {0, 0, S(W), S(H)};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&wr, style, FALSE);
@@ -1443,10 +1792,13 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     g_open = button("打开工作台", X + bw + 8, 484, bw, 38, 102);
     g_cancel = button("取消登录", X + (bw + 8) * 2, 484, bw, 38, 103);
     EnableWindow(g_cancel, FALSE);
+    int hw = (CW - 8) / 2;
+    g_batchFile = button("批量文件上号", X, 532, hw, 38, 105);
+    g_batchPaste = button("粘贴批量上号", X + hw + 8, 532, hw, 38, 106);
     g_status = CreateWindowExW(0, L"STATIC",
         u8w("填好点「登录并同步」；配置会保存在 exe 同目录 config.json。").c_str(),
         WS_CHILD | WS_VISIBLE | SS_LEFT,
-        S(X), S(534), S(CW), S(42), hwnd, nullptr, hi, nullptr);
+        S(X), S(580), S(CW), S(42), hwnd, nullptr, hi, nullptr);
     SendMessageW(g_status, WM_SETFONT, (WPARAM)small, TRUE);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);

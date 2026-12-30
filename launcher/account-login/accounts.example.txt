@@ -1,0 +1,5 @@
+# 一行一个账号，# 为注释。复制为 accounts.txt 填真实账号，勿进 git、勿外传。
+# 标签|邮箱|密码|代理（代理可空）
+muse-01|name1@example.com|password1|socks5://host:port
+muse-02|name2@example.com|password2|
+name3@example.com|password3

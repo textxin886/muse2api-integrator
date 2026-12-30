@@ -5,3 +5,8 @@ data/
 # WebView2 loader 嵌入字节（构建时由 fetch_webview2_loader.ps1 生成）
 webview2_loader_bytes.h
 WebView2Loader.dll
+# 批量账号文本含密码，绝不进 git（示例 accounts.example.txt 除外）
+accounts.txt
+batch-input.txt
+batch-status.json
+batch.log

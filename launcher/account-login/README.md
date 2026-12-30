@@ -72,3 +72,33 @@ PyInstaller 不能跨系统打包，exe 必须在 Windows 上生成：
   Edge/Chrome 容器 + CDP。批量模式仍走容器。
 - 代理带账密时不传给内置浏览器（Chromium --proxy-server 不支持 URL 账密），
   代理仍按原流程绑定到服务器账号；无账密代理会传 --proxy-server。
+
+## 批量上号 + Muse 操控（2026-12-30）
+一个文本很多账号，逐个内置浏览器登录同步。三种入口：
+- 界面：「批量文件上号」选 txt；或复制账号文本后点「粘贴批量上号」
+  （粘贴文本落临时文件，批量进程读完即删）。
+- 命令行（Muse 操控）：`Muse账号登录器.exe --batch accounts.txt`
+  server/key/proxy 缺省读 exe 同目录 config.json，Muse 只传账号文件即可；
+  也可管道传文本 `--batch -`。可选参数：
+  `--interval 秒` 号间隔防风控（默认 8）、`--retries 次` 失败整轮重试
+  （默认 1）、`--timeout 秒` 单号等登录（默认 300）、
+  `--engine auto|webview|container`、`--status-file 路径`、`--delete-input`
+  读完删账号文件、`--server/--key/--proxy` 覆盖配置。
+- 查进度：`Muse账号登录器.exe --status` 打印状态 JSON
+  （phase/total/done/ok/fail/current/items，邮箱脱敏）；
+  默认状态文件 `%LOCALAPPDATA%\Muse账号登录器\batch-status.json`，
+  Muse 轮询它即可。退出码=最终失败数。
+
+txt 一行一个（`#` 注释，分隔符 `|`/Tab/逗号/空格均可）：
+```
+标签|邮箱|密码|代理
+邮箱|密码|代理
+邮箱 密码
+标签|hatch_sess=...; 其他=...
+```
+代理可空（缺省全局代理），每号可绑不同代理。队列逐个开内置浏览器
+（每号隔离 profile、自动填邮箱/密码，验证码/Google 在窗口人工完成），
+检测到登录自动同步；失败跳过继续下一个，整轮后重试失败号；
+无 WebView2 回退隔离容器。密码绝不写日志/状态文件，日志邮箱脱敏；
+账号文本主人自备，含密码勿外传、勿进 git，用完建议删。
+构建命令在原基础上加 `-lole32 -lcomdlg32`。
