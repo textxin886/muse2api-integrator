@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Windows runner 控制台 cp1252 打印中文不崩
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent

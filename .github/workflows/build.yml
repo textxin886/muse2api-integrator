@@ -32,6 +32,8 @@ jobs:
         with:
           version: 0.13.0
       - name: Build green package
+        env:
+          PYTHONUTF8: "1"   # Windows runner 控制台 cp1252，构建脚本中文输出不崩
         run: python packaging/build_green.py --platform ${{ matrix.platform }}
       - name: Verify no secrets / kernel body
         shell: bash

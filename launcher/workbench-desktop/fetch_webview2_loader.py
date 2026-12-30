@@ -12,6 +12,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Windows runner 控制台 cp1252 打印中文不崩
 
 VERSION = "1.0.2903.40"
 HERE = Path(__file__).resolve().parent
