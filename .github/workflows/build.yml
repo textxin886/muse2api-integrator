@@ -91,7 +91,7 @@ jobs:
               ! -name 'LocalServer.java' ! -name 'LocalStore.java' \
               ! -name 'LocalEngine.java' ! -name 'LoginActivity.java')
           java -cp /tmp/localtest \
-            com.muse2api.workbench.local.tests.LocalSelfTest
+            com.muse2api.workbench.local.LocalSelfTest
       - name: Build workbench APK
         run: python launcher/workbench-android/build_apk.py --out dist/muse2api-workbench.apk
       - uses: actions/upload-artifact@v4
