@@ -3,3 +3,5 @@
 muse-01|name1@example.com|password1|socks5://host:port
 muse-02|name2@example.com|password2|
 name3@example.com|password3
+# 代理列可留空：留空时按上号器代理来源自动分配（单个代理/文本代理池/提取链接），
+# 每号分配测活通过的代理，失效自动换下一个；自带代理失效且配了代理池也会自动换。

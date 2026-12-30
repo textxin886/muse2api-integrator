@@ -1,0 +1,12 @@
+# 构建产物与本地状态（账号/密钥/代理绝不进 git）
+.gradle/
+.gradle-dist/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+accounts.txt
+config.json

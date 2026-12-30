@@ -1,0 +1,7 @@
+# 一行一个账号，# 为注释。复制内容粘贴到 App 批量框，或存为 txt 在 App 里导入文件。
+# 标签|邮箱|密码|代理（代理可空，缺省用全局代理；每号独立代理防风控）
+muse-01|name1@example.com|password1|socks5://user:pass@proxy-host:1080
+muse-02|name2@example.com|password2|http://proxy-host:8080
+name3@example.com|password3
+# cookie 行（不登录直接同步）：标签|hatch_sess=...; 其他cookie=...
+# muse-03|hatch_sess=xxxx

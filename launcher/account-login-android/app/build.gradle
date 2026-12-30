@@ -1,0 +1,49 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.muse2api.accountlogin"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.muse2api.accountlogin"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    // 可选 release 签名：设置环境变量后 assembleRelease 直接出可安装包，
+    // 不设置则 release 为未签名包，debug 包始终可直接安装（见 README）。
+    signingConfigs {
+        release {
+            if (System.getenv("ANDROID_KEYSTORE")) {
+                storeFile file(System.getenv("ANDROID_KEYSTORE"))
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv("ANDROID_KEYSTORE")) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// 唯一依赖：官方 androidx.webkit，只为 ProxyController 给 WebView 设每号代理
+// （系统 WebView 无公开代理 API）。其余原生 Java + HttpURLConnection + org.json。
+dependencies {
+    implementation "androidx.webkit:webkit:1.11.0"
+}

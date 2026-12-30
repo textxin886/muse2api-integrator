@@ -1,0 +1,4 @@
+// Muse 账号登录器（安卓版）根工程：只有 Android Gradle Plugin，无第三方依赖。
+plugins {
+    id "com.android.application" version "8.5.2" apply false
+}

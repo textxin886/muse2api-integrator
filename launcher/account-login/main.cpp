@@ -1,13 +1,22 @@
 // Muse 账号登录器（原生 Win32 单文件 exe）
-// 界面四项：服务地址、API Key、账号标签、代理地址；白色卡片主题、DPI 自适应。
-// 流程：内置 WebView2 窗口登录 muse.ai（系统 Edge WebView2 运行时，
-// 不打包 Chromium；每号独立 userDataFolder 隔离）-> CookieManager 取
-// cookie（含 HttpOnly）-> 检测到登录自动同步服务器账号池。
+// 单窗口完成全部操作：左侧面板（服务地址/API Key/标签/代理、登录并同步、
+// 测试连接/代理、批量文件/粘贴批量、账号列表、日志区），右侧内嵌
+// WebView2 登录 muse.ai（系统 Edge WebView2 运行时，不打包 Chromium；
+// 每号独立 userDataFolder 隔离）-> CookieManager 取 cookie（含 HttpOnly）
+// -> 检测到登录自动同步服务器账号池。暗色主题（深灰底 + 橙色强调，与
+// 工作台一致），DPI 自适应，冷启动不初始化 WebView2（首次登录才加载）。
 // WebView2Loader.dll 构建时嵌入 exe（见 fetch_webview2_loader.ps1 生成的
 // webview2_loader_bytes.h，运行时释放到 %LOCALAPPDATA% 再加载）；
-// 没有 loader 或系统无 WebView2 运行时时，回退旧的隔离 Edge/Chrome
-// 容器 + CDP 取 cookie。批量模式逐个走内置浏览器队列（无 WebView2 回退容器），
-// 命令行 --batch 供 Muse 操控，状态写 batch-status.json，密码不进日志。
+// 没有 loader 或系统无 WebView2 运行时时，右侧明确提示并回退旧的隔离
+// Edge/Chrome 容器 + CDP 取 cookie（回退才会开外部浏览器窗口）。
+// 代理防风控：每号独立代理（批量文本可逐号带），登录浏览器走代理——
+// 带账密 S5/HTTP 代理经进程内本地转发（浏览器只连 127.0.0.1 无账密
+// SOCKS5，转发层带账密连上游，绕开 Chromium --proxy-server 不支持
+// URL 账密的限制），同步后绑定到服务器账号；「测试代理」真连
+// muse.ai:443 验证并显示延迟/出口 IP。
+// GUI 批量在同一进程同一窗口内跑队列（不 spawn 终端），日志进日志区 +
+// batch.log，状态写 batch-status.json；命令行 --batch/--status 保留供
+// Muse 操控。密码不进日志/状态文件，邮箱脱敏。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
@@ -20,6 +29,9 @@
 #include <string>
 #include <vector>
 #include <thread>
+#include <mutex>
+#include <memory>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -29,18 +41,43 @@
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
 
+// 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
+static const char* kAppVersion = "0.1.7";
+
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
+static HWND g_testProxy, g_list, g_logEdit, g_browserTitle;
+static HWND g_modeBtn[3] = {}; // 代理来源切换：单个/文本池/提取链接
 static int g_dpi = 96;
-static COLORREF g_statusColor = RGB(0x4E, 0x59, 0x69);
+static COLORREF g_statusColor = RGB(0x9A, 0xA0, 0xA6);
 static bool g_keyVisible = false;
+static bool g_guiMode = false; // true=双击 GUI 单窗口；false=命令行 --batch/--status
 static std::atomic<int> g_state{0}; // 0 idle, 1 waiting login, 2 syncing
 static PROCESS_INFORMATION g_proc{};
 static int g_port = 0;
 static std::string g_curLabel;
-#define WM_SET_STATUS (WM_APP + 1)
-#define WM_SYNC_DONE  (WM_APP + 2)
-#define WM_TEST_DONE  (WM_APP + 3)
+#define WM_SET_STATUS   (WM_APP + 1)
+#define WM_SYNC_DONE    (WM_APP + 2)
+#define WM_TEST_DONE    (WM_APP + 3)
+#define WM_LOG          (WM_APP + 4)  // LPARAM: std::wstring* 日志一行
+#define WM_BATCH_ITEM   (WM_APP + 5)  // LPARAM: BatchItemUpdate*
+#define WM_BATCH_DONE   (WM_APP + 6)  // WPARAM: 失败数
+#define WM_OPEN_WEBVIEW (WM_APP + 7)  // LPARAM: WebViewReq*（工作线程->主线程）
+#define WM_CLOSE_WEBVIEW (WM_APP + 8) // LPARAM: HANDLE 完成事件（可空）
+#define WM_PROXY_DONE   (WM_APP + 9)
+#define WM_UPDATE_AVAIL (WM_APP + 10) // LPARAM: std::wstring* "版本|下载页"
+#define WM_BROWSER_TITLE (WM_APP + 11) // LPARAM: std::wstring*
+// 账号列表一行（主线程维护；批量队列逐项状态 / 单号登录状态）
+struct ListRow {
+    std::string label, email, status = "pending", msg; // pending|running|ok|fail
+};
+static std::vector<ListRow> g_listRows;
+static std::atomic<bool> g_batchCancel{false};
+static std::atomic<bool> g_singleAllocPendingFwd{false};
+static std::atomic<bool> g_singleAllocCancel{false};
+static std::atomic<bool> g_proxyTestRunning{false};
+static HWND g_mainWnd = nullptr;
+static void logLine(const std::string& s); // 定义在窗口区，线程安全
 
 // ------------------------------------------------------------ 编码转换
 static std::wstring u8w(const std::string& s) {
@@ -76,9 +113,11 @@ static std::string normalizeServer(std::string s) {
     while (s.size() > 8 && s.back() == '/') s.pop_back();
     return s;
 }
+// 线程安全地更新状态行（GUI 模式同时进日志区）；命令行模式无窗口则忽略
 static void setStatus(const std::string& s) {
+    if (!g_guiMode || !g_mainWnd) return;
     auto* p = new std::wstring(u8w(s));
-    PostMessageW(GetParent(g_status), WM_SET_STATUS, 0, (LPARAM)p);
+    if (!PostMessageW(g_mainWnd, WM_SET_STATUS, 0, (LPARAM)p)) delete p;
 }
 
 // ------------------------------------------------------------ 工具
@@ -327,7 +366,11 @@ static double jsonNum(const std::string& obj, const std::string& key) {
 }
 
 // ------------------------------------------------------------ config.json
-struct Config { std::string server, key, proxy; };
+// proxy_mode: 0 单个代理 / 1 文本代理池 / 2 提取链接
+struct Config {
+    std::string server, key, proxy, proxyPool, proxyExtract;
+    int proxyMode = 0;
+};
 static Config loadConfig() {
     Config c; c.server = "http://127.0.0.1:18610";
     FILE* f = _wfopen(u8w(exeDir() + "\\config.json").c_str(), L"rb");
@@ -339,15 +382,21 @@ static Config loadConfig() {
     v = jsonStr(content, "server", found); if (found && !v.empty()) c.server = v;
     v = jsonStr(content, "api_key", found); if (found) c.key = v;
     v = jsonStr(content, "proxy", found); if (found) c.proxy = v;
+    v = jsonStr(content, "proxy_pool", found); if (found) c.proxyPool = v;
+    v = jsonStr(content, "proxy_extract", found); if (found) c.proxyExtract = v;
+    double m = jsonNum(content, "proxy_mode");
+    if (m >= 0 && m <= 2) c.proxyMode = (int)m;
     return c;
 }
-static void saveConfig(const std::string& server, const std::string& key,
-                       const std::string& proxy) {
+static void saveConfig(const Config& c) {
     FILE* f = _wfopen(u8w(exeDir() + "\\config.json").c_str(), L"wb");
     if (!f) return;
-    std::string out = "{\n  \"server\": \"" + jsonEscape(server) +
-        "\",\n  \"api_key\": \"" + jsonEscape(key) +
-        "\",\n  \"proxy\": \"" + jsonEscape(proxy) + "\"\n}\n";
+    std::string out = "{\n  \"server\": \"" + jsonEscape(c.server) +
+        "\",\n  \"api_key\": \"" + jsonEscape(c.key) +
+        "\",\n  \"proxy\": \"" + jsonEscape(c.proxy) +
+        "\",\n  \"proxy_mode\": " + std::to_string(c.proxyMode) +
+        ",\n  \"proxy_pool\": \"" + jsonEscape(c.proxyPool) +
+        "\",\n  \"proxy_extract\": \"" + jsonEscape(c.proxyExtract) + "\"\n}\n";
     fwrite(out.c_str(), 1, out.size(), f);
     fclose(f);
 }
@@ -364,11 +413,11 @@ static bool extractCookies(int port, std::vector<Cookie>& out, std::string& err)
     }
     bool found;
     std::string wsUrl = jsonStr(list, "webSocketDebuggerUrl", found);
-    if (!found) { err = "浏览器 CDP 未就绪"; return false; }
+    if (!found) { err = "回退容器还没准备好，请等容器窗口打开 muse.ai 后再点同步"; return false; }
     size_t p = wsUrl.find("/devtools/");
     std::string path = p == std::string::npos ? "/" : wsUrl.substr(p);
     WS ws;
-    if (!ws.connectTo(port, path)) { err = "CDP WebSocket 连接失败"; return false; }
+    if (!ws.connectTo(port, path)) { err = "连不上回退容器，请确认容器窗口还开着，再点一次同步"; return false; }
     ws.sendFrame(0x1, "{\"id\":1,\"method\":\"Network.getCookies\","
                       "\"params\":{\"urls\":[\"https://muse.ai/\","
                       "\"https://www.muse.ai/\"]}}");
@@ -377,10 +426,10 @@ static bool extractCookies(int port, std::vector<Cookie>& out, std::string& err)
     for (int i = 0; i < 20 && ws.recvText(resp); i++)
         if (resp.find("\"id\":1") != std::string::npos) { ok = true; break; }
     ws.close();
-    if (!ok) { err = "CDP 取 cookie 无响应"; return false; }
+    if (!ok) { err = "从回退容器读取登录状态超时，请确认已在容器里登录后重试"; return false; }
     // 逐个 cookie 对象解析（字符串感知的大括号匹配）
     size_t arr = resp.find("\"cookies\"");
-    if (arr == std::string::npos) { err = "响应里没有 cookies"; return false; }
+    if (arr == std::string::npos) { err = "没读到登录状态，请在容器里登录 muse.ai 后再点同步"; return false; }
     for (size_t i = arr; i < resp.size(); i++) {
         if (resp[i] != '{') continue;
         int depth = 0; bool inStr = false; size_t j = i;
@@ -407,7 +456,7 @@ static bool extractCookies(int port, std::vector<Cookie>& out, std::string& err)
         i = j;
     }
     for (auto& c : out) if (c.name == "hatch_sess") return true;
-    err = "未读到核心 cookie hatch_sess：容器可能还没登录 muse.ai，或登录已失效";
+    err = "还没检测到登录：请在容器窗口里登录 muse.ai（看到聊天界面）后再点同步";
     return false;
 }
 
@@ -537,10 +586,964 @@ static bool syncToServer(const std::string& server, const std::string& key,
         }
         return true;
     }
-    err = code == 0 ? "连不上服务器（检查服务地址）"
-                    : "同步失败 HTTP " + std::to_string(code) + "：" +
-                      resp.substr(0, 200);
+    // 报错中文友好 + 下一步建议，不贴原始错误码/响应体
+    if (code == 0)
+        err = "连不上服务器：检查服务地址和端口对不对、服务器是否在运行，再点「测试连接」确认";
+    else if (code == 401 || code == 403)
+        err = "服务器拒绝了同步：API Key 不对，请填工作台的管理密钥（首次运行控制台打印的那个）";
+    else if (code == 404)
+        err = "服务器上找不到账号池接口：服务地址可能填错了，或服务器版本太旧，请核对地址后重试";
+    else if (code >= 500)
+        err = "服务器内部出错：稍等一会儿再重试；一直失败就看服务器日志";
+    else
+        err = "同步被服务器拒绝：检查标签和配置后重试，或点「测试连接」排查";
+    (void)resp;
     return false;
+}
+
+// ------------------------------------------------------------ 代理防风控
+// 支持 socks5://[用户:密码@]IP:端口、http://[用户:密码@]IP:端口、裸 IP:端口
+// （裸格式自动探测 SOCKS5 / HTTP）。登录浏览器走代理：无账密显式代理直接
+// 传 --proxy-server；带账密或裸格式经进程内本地转发（浏览器只连
+// 127.0.0.1 无账密 SOCKS5，转发层带账密连上游），因为 Chromium 的
+// --proxy-server 不支持 URL 内账密。域名由上游代理解析，不走本地 DNS。
+struct ProxySpec {
+    std::string scheme; // socks5 | http | ""（裸 IP:端口，自动探测）
+    std::string user, pass, host;
+    int port = 0;
+    bool hasAuth = false;
+};
+static std::string urlDecode(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size() &&
+            isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            out += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16);
+            i += 2;
+        } else out += s[i];
+    }
+    return out;
+}
+static bool parseProxy(const std::string& raw, ProxySpec& sp, std::string& err) {
+    std::string s = trimCopy(raw);
+    sp = ProxySpec();
+    size_t p = s.find("://");
+    if (p != std::string::npos) {
+        sp.scheme = s.substr(0, p);
+        for (auto& c : sp.scheme) c = (char)tolower((unsigned char)c);
+        if (sp.scheme == "socks5h" || sp.scheme == "socks") sp.scheme = "socks5";
+        if (sp.scheme == "https") sp.scheme = "http";
+        if (sp.scheme != "socks5" && sp.scheme != "http") {
+            err = "代理协议只支持 socks5:// 或 http://（也可以直接填 IP:端口）";
+            return false;
+        }
+        s = s.substr(p + 3);
+    }
+    size_t slash = s.find('/');
+    if (slash != std::string::npos) s = s.substr(0, slash);
+    size_t at = s.rfind('@');
+    if (at != std::string::npos) {
+        std::string auth = s.substr(0, at);
+        s = s.substr(at + 1);
+        size_t colon = auth.find(':');
+        sp.user = urlDecode(colon == std::string::npos ? auth
+                                                       : auth.substr(0, colon));
+        sp.pass = colon == std::string::npos
+                      ? "" : urlDecode(auth.substr(colon + 1));
+        sp.hasAuth = !sp.user.empty();
+    }
+    if (!s.empty() && s[0] == '[') { // IPv6 [::1]:端口
+        size_t rb = s.find(']');
+        if (rb == std::string::npos || rb + 1 >= s.size() || s[rb + 1] != ':') {
+            err = "代理格式不对：应为 socks5://用户:密码@IP:端口、http://IP:端口 或 IP:端口";
+            return false;
+        }
+        sp.host = s.substr(1, rb - 1);
+        sp.port = atoi(s.substr(rb + 2).c_str());
+    } else {
+        size_t colon = s.rfind(':');
+        if (colon == std::string::npos) {
+            err = "代理格式不对：应为 socks5://用户:密码@IP:端口、http://IP:端口 或 IP:端口";
+            return false;
+        }
+        sp.host = s.substr(0, colon);
+        sp.port = atoi(s.substr(colon + 1).c_str());
+    }
+    if (sp.host.empty() || sp.port <= 0 || sp.port > 65535) {
+        err = "代理格式不对：应为 socks5://用户:密码@IP:端口、http://IP:端口 或 IP:端口";
+        return false;
+    }
+    return true;
+}
+// 日志/界面显示用（绝不带账密）
+static std::string proxyDisplay(const ProxySpec& sp) {
+    std::string h = sp.host.find(':') != std::string::npos
+                        ? "[" + sp.host + "]" : sp.host;
+    return (sp.scheme.empty() ? "" : sp.scheme + "://") + h + ":" +
+           std::to_string(sp.port);
+}
+static std::string base64Encode(const std::string& in) {
+    static const char* B64 =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < in.size(); i += 3) {
+        int v = (unsigned char)in[i] << 16 |
+                (i + 1 < in.size() ? (unsigned char)in[i + 1] << 8 : 0) |
+                (i + 2 < in.size() ? (unsigned char)in[i + 2] : 0);
+        out += B64[(v >> 18) & 63]; out += B64[(v >> 12) & 63];
+        out += i + 1 < in.size() ? B64[(v >> 6) & 63] : '=';
+        out += i + 2 < in.size() ? B64[v & 63] : '=';
+    }
+    return out;
+}
+static bool sendAllSock(SOCKET s, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        int n = send(s, data.c_str() + off, (int)(data.size() - off), 0);
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+static bool recvExactSock(SOCKET s, size_t n, std::string& out) {
+    out.clear();
+    while (out.size() < n) {
+        char buf[4096];
+        int r = recv(s, buf, (int)std::min(sizeof(buf), n - out.size()), 0);
+        if (r <= 0) return false;
+        out.append(buf, r);
+    }
+    return true;
+}
+// 连代理服务器本身（带超时）；err 为友好文案
+static SOCKET connectTcp(const std::string& host, int port, int timeoutMs,
+                         std::string& err) {
+    addrinfo hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 ||
+        !res) {
+        err = "代理地址解析不了：检查代理 IP/域名和端口有没有填错";
+        return INVALID_SOCKET;
+    }
+    SOCKET s = INVALID_SOCKET;
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+        if (rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wf; FD_ZERO(&wf); FD_SET(s, &wf);
+            timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+            rc = select(0, nullptr, &wf, nullptr, &tv) > 0 ? 0 : -1;
+            if (rc == 0) {
+                int soErr = 0; int len = sizeof(soErr);
+                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soErr, &len);
+                if (soErr != 0) rc = -1;
+            }
+        }
+        if (rc == 0) {
+            u_long block = 0;
+            ioctlsocket(s, FIONBIO, &block);
+            DWORD to = 10000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&to, sizeof(to));
+            break;
+        }
+        closesocket(s); s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET)
+        err = "连不上代理服务器：检查代理 IP 和端口、代理是否已过期/被防火墙拦";
+    return s;
+}
+// 已连上 SOCKS5 代理后做认证 + CONNECT 到目标
+static bool socks5Handshake(SOCKET s, const ProxySpec& sp,
+                            const std::string& targetHost, int targetPort,
+                            std::string& err) {
+    std::string greet = sp.hasAuth ? std::string("\x05\x02\x00\x02", 4)
+                                   : std::string("\x05\x01\x00", 3);
+    std::string resp;
+    if (!sendAllSock(s, greet) || !recvExactSock(s, 2, resp) ||
+        (unsigned char)resp[0] != 5) {
+        err = "代理不是 SOCKS5 或已失效：确认代理类型，http 代理请填 http:// 开头";
+        return false;
+    }
+    if ((unsigned char)resp[1] == 2) { // 用户名/密码认证
+        if (!sp.hasAuth || sp.user.size() > 255 || sp.pass.size() > 255) {
+            err = "这个代理需要账密：请按 socks5://用户:密码@IP:端口 填写";
+            return false;
+        }
+        std::string auth;
+        auth += (char)1; auth += (char)sp.user.size(); auth += sp.user;
+        auth += (char)sp.pass.size(); auth += sp.pass;
+        if (!sendAllSock(s, auth) || !recvExactSock(s, 2, resp) ||
+            resp[1] != 0) {
+            err = "代理账密被拒绝：检查用户名和密码有没有填错/过期";
+            return false;
+        }
+    } else if ((unsigned char)resp[1] != 0) {
+        err = "代理拒绝了连接方式：确认代理类型和账密填写正确";
+        return false;
+    }
+    std::string req("\x05\x01\x00", 3);
+    in_addr v4{}; in6_addr v6{};
+    if (inet_pton(AF_INET, targetHost.c_str(), &v4) == 1) {
+        req += (char)1; req.append((char*)&v4, 4);
+    } else if (inet_pton(AF_INET6, targetHost.c_str(), &v6) == 1) {
+        req += (char)4; req.append((char*)&v6, 16);
+    } else {
+        if (targetHost.size() > 255) { err = "目标域名太长"; return false; }
+        req += (char)3; req += (char)targetHost.size(); req += targetHost;
+    }
+    req += (char)(targetPort >> 8); req += (char)targetPort;
+    if (!sendAllSock(s, req) || !recvExactSock(s, 4, resp) ||
+        (unsigned char)resp[0] != 5) {
+        err = "代理连目标时断开了：代理可能已失效，换一个代理再试";
+        return false;
+    }
+    if (resp[1] != 0) {
+        err = "代理连不上目标站：代理可能已失效或被目标拒绝，换一个代理再试";
+        return false;
+    }
+    int skip = 0;
+    if ((unsigned char)resp[3] == 1) skip = 4 + 2;
+    else if ((unsigned char)resp[3] == 4) skip = 16 + 2;
+    else if ((unsigned char)resp[3] == 3) {
+        std::string lenB;
+        if (!recvExactSock(s, 1, lenB)) return false;
+        skip = (unsigned char)lenB[0] + 2;
+    }
+    std::string bound;
+    return skip == 0 || recvExactSock(s, (size_t)skip, bound);
+}
+// 已连上 HTTP 代理后做 CONNECT 隧道；leftover 为响应头后多读到的字节
+static bool httpConnectHandshake(SOCKET s, const ProxySpec& sp,
+                                 const std::string& targetHost, int targetPort,
+                                 std::string& err, std::string* leftover) {
+    std::string host = targetHost.find(':') != std::string::npos
+                           ? "[" + targetHost + "]" : targetHost;
+    std::string req = "CONNECT " + host + ":" + std::to_string(targetPort) +
+                      " HTTP/1.1\r\nHost: " + host + ":" +
+                      std::to_string(targetPort) + "\r\n";
+    if (sp.hasAuth)
+        req += "Proxy-Authorization: Basic " +
+               base64Encode(sp.user + ":" + sp.pass) + "\r\n";
+    req += "Proxy-Connection: keep-alive\r\n\r\n";
+    if (!sendAllSock(s, req)) {
+        err = "代理连目标时断开了：代理可能已失效，换一个代理再试";
+        return false;
+    }
+    std::string resp;
+    while (resp.find("\r\n\r\n") == std::string::npos && resp.size() < 16384) {
+        char buf[4096];
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, n);
+    }
+    size_t headEnd = resp.find("\r\n\r\n");
+    if (headEnd == std::string::npos) {
+        err = "代理不是 HTTP 代理或已失效：确认代理类型，S5 代理请填 socks5:// 开头";
+        return false;
+    }
+    int code = 0;
+    sscanf(resp.c_str(), "HTTP/%*s %d", &code);
+    if (code == 407) {
+        err = sp.hasAuth ? "代理账密被拒绝：检查用户名和密码有没有填错/过期"
+                         : "这个代理需要账密：请按 http://用户:密码@IP:端口 填写";
+        return false;
+    }
+    if (code != 200) {
+        err = "代理连不上目标站：代理可能已失效或被目标拒绝，换一个代理再试";
+        return false;
+    }
+    if (leftover) *leftover = resp.substr(headEnd + 4);
+    return true;
+}
+// 经代理连到目标，返回已建隧道的 socket；裸 IP:端口先试 SOCKS5 再试 HTTP
+static SOCKET connectViaProxy(const ProxySpec& sp, const std::string& targetHost,
+                              int targetPort, std::string& err,
+                              std::string* effScheme = nullptr,
+                              std::string* leftover = nullptr,
+                              int timeoutMs = 8000) {
+    std::vector<std::string> tries =
+        sp.scheme.empty() ? std::vector<std::string>{"socks5", "http"}
+                          : std::vector<std::string>{sp.scheme};
+    for (auto& scheme : tries) {
+        std::string e1;
+        SOCKET s = connectTcp(sp.host, sp.port, timeoutMs, e1);
+        if (s == INVALID_SOCKET) { err = e1; return INVALID_SOCKET; }
+        if (tries.size() > 1) {
+            // 裸格式探测：错协议握手别等太久，3 秒没响应就换下一种
+            DWORD to = 3000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+        }
+        bool ok = scheme == "socks5"
+                      ? socks5Handshake(s, sp, targetHost, targetPort, e1)
+                      : httpConnectHandshake(s, sp, targetHost, targetPort, e1,
+                                             leftover);
+        if (ok) {
+            if (effScheme) *effScheme = scheme;
+            return s;
+        }
+        closesocket(s);
+        err = e1;
+        // 账密被拒 / 连不上代理本身时换协议也没用，直接报
+        if (e1.find("账密") != std::string::npos) return INVALID_SOCKET;
+    }
+    if (sp.scheme.empty())
+        err = "这个代理 SOCKS5 和 HTTP 都连不通：确认代理类型、账密和端口，或换一个代理";
+    return INVALID_SOCKET;
+}
+// 本地转发：浏览器连 127.0.0.1 无账密 SOCKS5，转发层带账密连上游代理。
+// 一次只跑一个登录会话（单号/批量逐个），全局单实例。
+struct LocalProxy {
+    SOCKET listenSock = INVALID_SOCKET;
+    int port = 0;
+    ProxySpec upstream;
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::vector<SOCKET> conns; // 仅用于 stop 时 shutdown
+};
+static std::shared_ptr<LocalProxy> g_localProxy;
+static void localProxyConn(std::shared_ptr<LocalProxy> lp, SOCKET client) {
+    SOCKET upstream = INVALID_SOCKET;
+    auto track = [&](SOCKET s) {
+        std::lock_guard<std::mutex> lk(lp->mu);
+        lp->conns.push_back(s);
+    };
+    auto untrackClose = [&](SOCKET s) {
+        if (s == INVALID_SOCKET) return;
+        {
+            std::lock_guard<std::mutex> lk(lp->mu);
+            auto& v = lp->conns;
+            v.erase(std::remove(v.begin(), v.end(), s), v.end());
+        }
+        closesocket(s);
+    };
+    track(client);
+    std::string head;
+    bool ok = recvExactSock(client, 2, head) && (unsigned char)head[0] == 5;
+    std::string methods;
+    if (ok) ok = recvExactSock(client, (unsigned char)head[1], methods);
+    if (ok) ok = sendAllSock(client, std::string("\x05\x00", 2));
+    std::string req, target;
+    int targetPort = 0;
+    if (ok) ok = recvExactSock(client, 4, req);
+    if (ok && (unsigned char)req[1] != 1) { // 只支持 CONNECT
+        sendAllSock(client, std::string("\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00", 10));
+        ok = false;
+    }
+    if (ok) {
+        unsigned char atyp = (unsigned char)req[3];
+        if (atyp == 1) {
+            std::string b;
+            ok = recvExactSock(client, 4, b);
+            if (ok) {
+                char ip[64];
+                inet_ntop(AF_INET, b.c_str(), ip, sizeof(ip));
+                target = ip;
+            }
+        } else if (atyp == 3) {
+            std::string lenB;
+            ok = recvExactSock(client, 1, lenB) &&
+                 recvExactSock(client, (unsigned char)lenB[0], target);
+        } else if (atyp == 4) {
+            std::string b;
+            ok = recvExactSock(client, 16, b);
+            if (ok) {
+                char ip[64];
+                inet_ntop(AF_INET6, b.c_str(), ip, sizeof(ip));
+                target = ip;
+            }
+        } else ok = false;
+        std::string pb;
+        if (ok && recvExactSock(client, 2, pb))
+            targetPort = ((unsigned char)pb[0] << 8) | (unsigned char)pb[1];
+        else ok = false;
+    }
+    std::string err, leftover;
+    if (ok) {
+        upstream = connectViaProxy(lp->upstream, target, targetPort, err,
+                                   nullptr, &leftover);
+        ok = upstream != INVALID_SOCKET;
+        if (ok) {
+            track(upstream);
+            DWORD to = 0; // 转发长连接不设收超时，靠对端关闭/stop shutdown
+            setsockopt(upstream, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
+        }
+    }
+    if (!ok) {
+        sendAllSock(client, std::string("\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00", 10));
+        untrackClose(upstream);
+        untrackClose(client);
+        return;
+    }
+    if (!sendAllSock(client, std::string("\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00", 10)) ||
+        (!leftover.empty() && !sendAllSock(client, leftover))) {
+        untrackClose(upstream);
+        untrackClose(client);
+        return;
+    }
+    // 双向转发
+    char buf[16384];
+    while (!lp->stop) {
+        fd_set rf; FD_ZERO(&rf);
+        FD_SET(client, &rf); FD_SET(upstream, &rf);
+        timeval tv{1, 0};
+        int r = select(0, &rf, nullptr, nullptr, &tv);
+        if (r < 0) break;
+        if (r == 0) continue;
+        bool dead = false;
+        if (FD_ISSET(client, &rf)) {
+            int n = recv(client, buf, sizeof(buf), 0);
+            if (n <= 0 || !sendAllSock(upstream, std::string(buf, n))) dead = true;
+        }
+        if (!dead && FD_ISSET(upstream, &rf)) {
+            int n = recv(upstream, buf, sizeof(buf), 0);
+            if (n <= 0 || !sendAllSock(client, std::string(buf, n))) dead = true;
+        }
+        if (dead) break;
+    }
+    untrackClose(upstream);
+    untrackClose(client);
+}
+static void stopLocalProxy() {
+    auto lp = g_localProxy;
+    if (!lp) return;
+    g_localProxy.reset();
+    lp->stop = true;
+    if (lp->listenSock != INVALID_SOCKET) {
+        // 先连一下唤醒可能阻塞在 accept 的线程，再关监听
+        SOCKET wake = socket(AF_INET, SOCK_STREAM, 0);
+        if (wake != INVALID_SOCKET) {
+            sockaddr_in a{}; a.sin_family = AF_INET;
+            a.sin_port = htons((u_short)lp->port);
+            inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            connect(wake, (sockaddr*)&a, sizeof(a));
+            closesocket(wake);
+        }
+        shutdown(lp->listenSock, SD_BOTH);
+        closesocket(lp->listenSock);
+        lp->listenSock = INVALID_SOCKET;
+    }
+    std::lock_guard<std::mutex> lk(lp->mu);
+    for (SOCKET s : lp->conns) shutdown(s, SD_BOTH);
+}
+static bool startLocalProxy(const ProxySpec& sp, int& port, std::string& err) {
+    stopLocalProxy();
+    auto lp = std::make_shared<LocalProxy>();
+    lp->upstream = sp;
+    lp->listenSock = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{}; a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (lp->listenSock == INVALID_SOCKET ||
+        bind(lp->listenSock, (sockaddr*)&a, sizeof(a)) != 0 ||
+        listen(lp->listenSock, 32) != 0) {
+        err = "本地代理转发启动失败：重启登录器再试，或换无账密代理";
+        if (lp->listenSock != INVALID_SOCKET) closesocket(lp->listenSock);
+        return false;
+    }
+    int len = sizeof(a);
+    getsockname(lp->listenSock, (sockaddr*)&a, &len);
+    lp->port = ntohs(a.sin_port);
+    port = lp->port;
+    g_localProxy = lp;
+    std::thread([lp]() {
+        while (!lp->stop) {
+            SOCKET c = accept(lp->listenSock, nullptr, nullptr);
+            if (c == INVALID_SOCKET) break;
+            if (lp->stop) { closesocket(c); break; }
+            std::thread(localProxyConn, lp, c).detach();
+        }
+    }).detach();
+    return true;
+}
+// 给浏览器用的 --proxy-server 值；proxy 为空返回空 arg。
+// 带账密/裸格式走本地转发；失败返回 false（绝不静默直连暴露真实 IP）。
+static bool browserProxyArg(const std::string& proxy, std::string& arg,
+                            std::string& err) {
+    arg.clear();
+    if (trimCopy(proxy).empty()) return true;
+    ProxySpec sp;
+    if (!parseProxy(proxy, sp, err)) return false;
+    if (!sp.scheme.empty() && !sp.hasAuth) {
+        arg = sp.scheme + "://" + (sp.host.find(':') != std::string::npos
+                                       ? "[" + sp.host + "]" : sp.host) +
+              ":" + std::to_string(sp.port);
+        return true;
+    }
+    int port = 0;
+    if (!startLocalProxy(sp, port, err)) return false;
+    arg = "socks5://127.0.0.1:" + std::to_string(port);
+    return true;
+}
+// 测试代理：真连 muse.ai:443（隧道 + TLS 探测），再查出口 IP。
+// 返回给用户看的一行结果。
+static std::string testProxyCore(const std::string& proxy, bool wantExit,
+                                 bool& ok, std::string& effScheme,
+                                 long long& msOut) {
+    ok = false; effScheme.clear(); msOut = 0;
+    ProxySpec sp; std::string err;
+    if (!parseProxy(proxy, sp, err)) return "✗ " + err;
+    ULONGLONG t0 = GetTickCount64();
+    std::string eff;
+    SOCKET s = connectViaProxy(sp, "muse.ai", 443, err, &eff, nullptr, 6000);
+    if (s == INVALID_SOCKET) return "✗ 代理不可用：" + err;
+    long long ms = (long long)(GetTickCount64() - t0);
+    msOut = ms; effScheme = eff;
+    // TLS ClientHello 探测（SNI=muse.ai），收到 ServerHello 才算真通
+    bool tlsOk = false;
+    {
+        std::string hello;
+        auto put16 = [&](int v) { hello += (char)(v >> 8); hello += (char)v; };
+        std::string body;
+        body += std::string("\x03\x03", 2); // TLS1.2
+        std::mt19937 rng((unsigned)GetTickCount() ^ (unsigned)GetCurrentProcessId());
+        for (int i = 0; i < 32; i++) body += (char)rng();
+        body += (char)0; // session id
+        const unsigned short ciphers[] = {0xc02f, 0xc030, 0xcca9, 0xcca8,
+                                          0xc013, 0xc014, 0x009c, 0x009d,
+                                          0x002f, 0x0035};
+        body += (char)0; body += (char)(sizeof(ciphers));
+        for (auto c : ciphers) { body += (char)(c >> 8); body += (char)c; }
+        body += std::string("\x01\x00", 2); // compression: null
+        std::string sni = "muse.ai";
+        std::string ext;
+        ext += std::string("\x00\x00", 2); // server_name
+        int sniLen = 2 + 1 + 2 + (int)sni.size();
+        ext += (char)(sniLen >> 8); ext += (char)sniLen;
+        int listLen = 1 + 2 + (int)sni.size();
+        ext += (char)(listLen >> 8); ext += (char)listLen;
+        ext += (char)0;
+        ext += (char)(sni.size() >> 8); ext += (char)sni.size();
+        ext += sni;
+        ext += std::string("\x00\x0b\x00\x02\x01\x00", 6); // ec_point_formats
+        // supported_groups: x25519, secp256r1, secp384r1
+        ext += std::string("\x00\x0a\x00\x08\x00\x06\x00\x1d\x00\x17\x00\x18", 12);
+        // signature_algorithms（缺了现代 TLS 服务器会拒绝握手）
+        ext += std::string("\x00\x0d\x00\x12\x00\x10"
+                           "\x04\x03\x08\x04\x04\x01\x05\x03"
+                           "\x08\x05\x05\x01\x08\x06\x06\x01", 22);
+        body += (char)(ext.size() >> 8); body += (char)ext.size();
+        body += ext;
+        hello += std::string("\x16\x03\x01", 3);
+        put16((int)body.size() + 4);
+        hello += (char)1; // ClientHello
+        hello += (char)(body.size() >> 16); hello += (char)(body.size() >> 8);
+        hello += (char)body.size();
+        hello += body;
+        if (sendAllSock(s, hello)) {
+            char b[5];
+            int n = recv(s, b, sizeof(b), 0);
+            tlsOk = n >= 3 && (unsigned char)b[0] == 0x16 &&
+                    (unsigned char)b[1] == 0x03;
+        }
+    }
+    closesocket(s);
+    if (!tlsOk)
+        return "✗ 代理隧道通了但 muse.ai 的 TLS 没响应：代理可能在拦截/劫持流量，换一个代理再试";
+    // 出口 IP（经同一代理查 IP 回显服务；失败不影响可用结论）
+    std::string exitIp;
+    if (wantExit) {
+        ProxySpec sp2 = sp;
+        if (sp2.scheme.empty()) sp2.scheme = eff;
+        std::string e2;
+        SOCKET s2 = connectViaProxy(sp2, "api.ipify.org", 80, e2);
+        if (s2 != INVALID_SOCKET) {
+            sendAllSock(s2, "GET / HTTP/1.1\r\nHost: api.ipify.org\r\n"
+                            "Connection: close\r\n\r\n");
+            std::string resp; char buf[4096]; int n;
+            while ((n = recv(s2, buf, sizeof(buf), 0)) > 0)
+                resp.append(buf, n);
+            closesocket(s2);
+            size_t p = resp.find("\r\n\r\n");
+            if (p != std::string::npos) {
+                std::string ip = trimCopy(resp.substr(p + 4));
+                bool valid = !ip.empty() && ip.size() <= 45;
+                for (char c : ip)
+                    if (!isdigit((unsigned char)c) && c != '.' && c != ':')
+                        valid = false;
+                if (valid) exitIp = ip;
+            }
+        }
+    }
+    ok = true;
+    std::string kind = eff == "socks5" ? "SOCKS5" : "HTTP";
+    return "✓ 代理可用（" + kind + " " + proxyDisplay(sp) + "）：连 muse.ai 延迟 " +
+           std::to_string(ms) + "ms" +
+           (exitIp.empty() ? "，出口 IP 未查到" : "，出口 IP " + exitIp);
+}
+static std::string testProxy(const std::string& proxy, bool& ok) {
+    std::string eff; long long ms = 0;
+    return testProxyCore(proxy, true, ok, eff, ms);
+}
+// 测活（不查出口 IP，快）：真连 muse.ai:443 隧道 + TLS 探测
+static bool proxyAlive(const std::string& proxy, std::string& effScheme,
+                       long long& ms) {
+    bool ok = false;
+    testProxyCore(proxy, false, ok, effScheme, ms);
+    return ok;
+}
+// 归一成 scheme://[用户:密码@]host:port（裸格式补上测活探明的协议，
+// 绑定到服务器账号时协议明确）；解析失败原样返回
+static std::string normalizeProxy(const std::string& proxy,
+                                  const std::string& effScheme) {
+    ProxySpec sp; std::string err;
+    if (!parseProxy(proxy, sp, err)) return proxy;
+    std::string scheme = sp.scheme.empty() ? effScheme : sp.scheme;
+    if (scheme.empty()) return proxy;
+    std::string out = scheme + "://";
+    if (sp.hasAuth) out += sp.user + ":" + sp.pass + "@";
+    out += (sp.host.find(':') != std::string::npos ? "[" + sp.host + "]"
+                                                   : sp.host);
+    out += ":" + std::to_string(sp.port);
+    return out;
+}
+static std::string proxyKey(const std::string& proxy) {
+    ProxySpec sp; std::string err;
+    if (!parseProxy(proxy, sp, err)) return proxy;
+    return sp.host + ":" + std::to_string(sp.port) + "|" + sp.user;
+}
+static void blog(const std::string& s); // 定义在批量区（GUI 进日志区）
+
+// ------------------------------------------------------------ 代理池
+// 来源三选一：单个代理 / 文本多行导入 / 提取链接（访问一次取一个
+// ip:端口）。文本导入去重；分配时逐个测活（真连 muse.ai:443），
+// 失效自动换下一个；同一进程内已分配的代理不重复分给别的账号。
+struct ProxyPool {
+    std::mutex mu;
+    int mode = 0; // 0 单个 / 1 文本池 / 2 提取链接
+    std::string single, extractUrl;
+    std::vector<std::string> items;  // 文本池/提取备用，未分配
+    std::vector<std::string> used;   // 已分配 key，去重
+    int deadCount = 0;
+    bool singleTested = false, singleOk = false;
+    std::string singleEff;
+};
+static ProxyPool g_pool;
+static void poolStatusPost(); // 定义在窗口区
+static bool poolEnabled() { return g_pool.mode == 1 || g_pool.mode == 2; }
+// 文本导入：逐行（也认逗号/分号分隔），校验 + 去重，返回有效个数
+static int poolImportText(const std::string& text, int& invalid, int& dup) {
+    invalid = 0; dup = 0;
+    std::lock_guard<std::mutex> lk(g_pool.mu);
+    g_pool.items.clear();
+    std::string norm = text;
+    for (auto& c : norm) if (c == ',' || c == ';' || c == '\t') c = '\n';
+    size_t i = 0;
+    while (i <= norm.size()) {
+        size_t j = norm.find('\n', i);
+        std::string line = trimCopy(norm.substr(
+            i, j == std::string::npos ? j : j - i));
+        i = j == std::string::npos ? norm.size() + 1 : j + 1;
+        if (line.empty() || line[0] == '#') continue;
+        ProxySpec sp; std::string err;
+        if (!parseProxy(line, sp, err)) { invalid++; continue; }
+        std::string key = proxyKey(line);
+        bool exists = false;
+        for (auto& x : g_pool.items) if (proxyKey(x) == key) exists = true;
+        if (exists) { dup++; continue; }
+        g_pool.items.push_back(line);
+    }
+    return (int)g_pool.items.size();
+}
+static void poolInit(int mode, const std::string& single,
+                     const std::string& poolText,
+                     const std::string& extractUrl) {
+    {
+        std::lock_guard<std::mutex> lk(g_pool.mu);
+        g_pool.mode = mode;
+        g_pool.single = trimCopy(single);
+        g_pool.extractUrl = trimCopy(extractUrl);
+        g_pool.used.clear();
+        g_pool.deadCount = 0;
+        g_pool.singleTested = false; g_pool.singleOk = false;
+        g_pool.items.clear();
+    }
+    if (mode == 1) {
+        int invalid = 0, dup = 0;
+        int n = poolImportText(poolText, invalid, dup);
+        blog("… 代理池导入 " + std::to_string(n) + " 个" +
+             (dup ? "，去重 " + std::to_string(dup) + " 个" : "") +
+             (invalid ? "，格式不对跳过 " + std::to_string(invalid) + " 行" : ""));
+    } else if (mode == 2) {
+        blog("… 代理来源：提取链接（每个账号访问一次取一个，失效自动再取）");
+    }
+    poolStatusPost();
+}
+// 通用 GET（提取链接用，http/https，带 UA，超时 10 秒）
+static bool httpGetUrl(const std::string& url, std::string& resp,
+                       std::string& err) {
+    resp.clear();
+    std::wstring wurl = u8w(url);
+    URL_COMPONENTSW uc{}; uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = {}, path[2048] = {}, extra[2048] = {};
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2048;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || !host[0]) {
+        err = "提取链接格式不对：应为 http:// 或 https:// 开头的完整链接";
+        return false;
+    }
+    std::wstring wpath = path[0] ? path : L"/";
+    wpath += extra; // 查询串（提取参数）
+    HINTERNET ses = WinHttpOpen(L"MuseLogin/1.1",
+                                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) { err = "提取链接访问失败，请检查网络后重试"; return false; }
+    WinHttpSetTimeouts(ses, 8000, 8000, 10000, 10000);
+    HINTERNET conn = WinHttpConnect(ses, host, uc.nPort, 0);
+    DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", wpath.c_str(),
+                                              nullptr, WINHTTP_NO_REFERER,
+                                              WINHTTP_DEFAULT_ACCEPT_TYPES, flags)
+                         : nullptr;
+    bool ok = false;
+    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD code = 0, sz = sizeof(code);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE |
+                            WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz,
+                            WINHTTP_NO_HEADER_INDEX);
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(req, &avail) && avail &&
+               resp.size() < 65536) {
+            std::string chunk(avail, 0); DWORD read = 0;
+            if (!WinHttpReadData(req, &chunk[0], avail, &read)) break;
+            resp.append(chunk.data(), read);
+        }
+        ok = code >= 200 && code < 300;
+        if (!ok)
+            err = "提取链接返回异常（可能额度用完或链接失效），检查链接后重试";
+    } else {
+        err = "访问提取链接失败：检查链接和网络后重试";
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+// 从提取响应里抠代理：认 ip:端口、scheme://[账密@]ip:端口、
+// JSON 的 {"ip":"1.2.3.4","port":8080}；去重后返回
+static std::vector<std::string> parseExtractResponse(const std::string& resp) {
+    std::vector<std::string> out;
+    auto add = [&](const std::string& cand) {
+        ProxySpec sp; std::string err;
+        if (!parseProxy(cand, sp, err)) return;
+        if (sp.host.find('.') == std::string::npos) return;
+        std::string key = proxyKey(cand);
+        for (auto& x : out) if (proxyKey(x) == key) return;
+        out.push_back(cand);
+    };
+    std::string norm = resp;
+    for (auto& c : norm)
+        if (c == '"' || c == '\'' || c == ',' || c == ';' || c == '[' ||
+            c == ']' || c == '{' || c == '}' || c == '<' || c == '>')
+            c = ' ';
+    size_t i = 0;
+    while (i < norm.size()) {
+        while (i < norm.size() && isspace((unsigned char)norm[i])) i++;
+        size_t j = i;
+        while (j < norm.size() && !isspace((unsigned char)norm[j])) j++;
+        if (j > i) add(norm.substr(i, j - i));
+        i = j;
+    }
+    if (!out.empty()) return out;
+    auto findField = [&](const std::string& name) -> std::string {
+        size_t p = resp.find("\"" + name + "\"");
+        if (p == std::string::npos) return "";
+        p = resp.find(':', p + name.size() + 2);
+        if (p == std::string::npos) return "";
+        p++;
+        while (p < resp.size() && (isspace((unsigned char)resp[p]) ||
+                                   resp[p] == '"')) p++;
+        size_t e = p;
+        while (e < resp.size() &&
+               (isalnum((unsigned char)resp[e]) || resp[e] == '.')) e++;
+        return resp.substr(p, e - p);
+    };
+    std::string ip = findField("ip"), port = findField("port");
+    if (!ip.empty() && !port.empty()) add(ip + ":" + port);
+    return out;
+}
+// 从池里分配一个测活通过的代理（失效自动换下一个）；工作线程调用
+static bool poolAllocate(std::string& out, std::string& err) {
+    int deadTried = 0, fetchTried = 0;
+    while (deadTried < 15) {
+        if (g_batchCancel || g_singleAllocCancel) {
+            err = "已取消";
+            return false;
+        }
+        std::string cand;
+        {
+            std::lock_guard<std::mutex> lk(g_pool.mu);
+            while (!g_pool.items.empty()) {
+                cand = g_pool.items.front();
+                g_pool.items.erase(g_pool.items.begin());
+                std::string key = proxyKey(cand);
+                bool used = false;
+                for (auto& u : g_pool.used) if (u == key) used = true;
+                if (!used) break;
+                cand.clear();
+            }
+        }
+        if (cand.empty()) {
+            if (g_pool.mode != 2) {
+                err = "代理池已用完（没有可分配的代理）：补充代理文本，或改用提取链接/单个代理";
+                poolStatusPost();
+                return false;
+            }
+            if (++fetchTried > 6) {
+                err = "提取链接多次没取到新代理（可能额度用完或提取太频繁），稍等一会儿再试";
+                poolStatusPost();
+                return false;
+            }
+            std::string resp, ferr;
+            if (!httpGetUrl(g_pool.extractUrl, resp, ferr)) {
+                err = ferr;
+                poolStatusPost();
+                return false;
+            }
+            auto cands = parseExtractResponse(resp);
+            if (cands.empty()) {
+                std::string snippet = trimCopy(resp.substr(0, 80));
+                blog("… 提取链接没返回代理" +
+                     (snippet.empty() ? std::string() : "（返回：" + snippet + "）") +
+                     "，再取一次");
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_pool.mu);
+                for (auto& c : cands) g_pool.items.push_back(c);
+            }
+            continue;
+        }
+        std::string eff; long long ms = 0;
+        ProxySpec sp; std::string perr;
+        parseProxy(cand, sp, perr);
+        if (proxyAlive(cand, eff, ms)) {
+            out = normalizeProxy(cand, eff);
+            {
+                std::lock_guard<std::mutex> lk(g_pool.mu);
+                g_pool.used.push_back(proxyKey(cand));
+            }
+            blog("… 已分配代理 " + proxyDisplay(sp) + "（测活通过，延迟 " +
+                 std::to_string(ms) + "ms）");
+            poolStatusPost();
+            return true;
+        }
+        deadTried++;
+        {
+            std::lock_guard<std::mutex> lk(g_pool.mu);
+            g_pool.deadCount++;
+            g_pool.used.push_back(proxyKey(cand));
+        }
+        blog("… 代理 " + proxyDisplay(sp) + " 测活失败（已失效），自动换下一个");
+        poolStatusPost();
+    }
+    err = "连续多个代理测活失败：这批代理可能整体失效，换一批代理或检查网络";
+    poolStatusPost();
+    return false;
+}
+// 为一个账号定代理：账号自带优先（测活，失效且有池则换池里的）；
+// 无自带则按来源分配（池/提取/单个/直连）。工作线程调用。
+// 返回 false 时 err 为友好文案，调用方应让该号失败（绝不静默直连）。
+static bool resolveProxyForAccount(const std::string& ownProxy,
+                                   std::string& out, std::string& err) {
+    out.clear();
+    std::string own = trimCopy(ownProxy);
+    if (!own.empty()) {
+        ProxySpec sp;
+        if (!parseProxy(own, sp, err)) return false;
+        std::string eff; long long ms = 0;
+        if (proxyAlive(own, eff, ms)) {
+            out = normalizeProxy(own, eff);
+            blog("… 使用账号自带代理 " + proxyDisplay(sp) +
+                 "（测活通过，延迟 " + std::to_string(ms) + "ms）");
+            return true;
+        }
+        blog("… 账号自带代理 " + proxyDisplay(sp) + " 测活失败（已失效）" +
+             (poolEnabled() ? "，自动从代理池换一个" : ""));
+        if (poolEnabled()) return poolAllocate(out, err);
+        err = "这个账号的代理已失效（真连 muse.ai 不通）：换一个代理，或配置代理池自动换";
+        return false;
+    }
+    if (poolEnabled()) return poolAllocate(out, err);
+    if (!g_pool.single.empty()) {
+        std::string single, eff;
+        bool tested, ok;
+        {
+            std::lock_guard<std::mutex> lk(g_pool.mu);
+            single = g_pool.single;
+            tested = g_pool.singleTested;
+            ok = g_pool.singleOk;
+            eff = g_pool.singleEff;
+        }
+        if (!tested) {
+            long long ms = 0;
+            ok = proxyAlive(single, eff, ms);
+            {
+                std::lock_guard<std::mutex> lk(g_pool.mu);
+                g_pool.singleOk = ok;
+                g_pool.singleEff = eff;
+                g_pool.singleTested = true;
+            }
+            ProxySpec sp; std::string e;
+            parseProxy(single, sp, e);
+            blog(ok ? "… 全局代理 " + proxyDisplay(sp) + " 测活通过（延迟 " +
+                          std::to_string(ms) + "ms），所有账号共用"
+                    : "… 全局代理 " + proxyDisplay(sp) + " 测活失败（已失效）");
+        }
+        if (!ok) {
+            err = "全局代理已失效（真连 muse.ai 不通）：换一个代理，或配置代理池自动分配";
+            return false;
+        }
+        out = normalizeProxy(single, eff);
+        return true;
+    }
+    return true; // 未配置代理：直连
+}
+// 池中全部测活（测试按钮，文本池模式）：保留活的，剔除死的
+static std::string poolTestAll() {
+    std::vector<std::string> items;
+    {
+        std::lock_guard<std::mutex> lk(g_pool.mu);
+        items = g_pool.items;
+    }
+    if (items.empty()) return "✗ 代理池是空的：先粘贴多行代理（一行一个）再测活。";
+    if (items.size() > 50) {
+        blog("… 代理池共 " + std::to_string(items.size()) +
+             " 个，本次测活前 50 个");
+        items.resize(50);
+    }
+    std::vector<std::string> alive;
+    for (size_t i = 0; i < items.size(); i++) {
+        std::string eff; long long ms = 0;
+        ProxySpec sp; std::string e;
+        parseProxy(items[i], sp, e);
+        bool ok = proxyAlive(items[i], eff, ms);
+        blog(std::string(ok ? "✓ " : "✗ ") + proxyDisplay(sp) +
+             (ok ? " 可用，延迟 " + std::to_string(ms) + "ms" : " 已失效"));
+        if (ok) alive.push_back(normalizeProxy(items[i], eff));
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pool.mu);
+        std::vector<std::string> rest;
+        if (g_pool.items.size() > items.size())
+            rest.assign(g_pool.items.begin() + items.size(),
+                        g_pool.items.end());
+        g_pool.items = alive;
+        g_pool.items.insert(g_pool.items.end(), rest.begin(), rest.end());
+        g_pool.deadCount += (int)items.size() - (int)alive.size();
+    }
+    poolStatusPost();
+    return "✓ 代理池测活完成：" + std::to_string(alive.size()) + "/" +
+           std::to_string(items.size()) + " 个可用，失效的已剔除，批量时逐号自动分配。";
 }
 
 // ------------------------------------------------------------ 流程
@@ -553,30 +1556,43 @@ static void syncWorker(std::string server, std::string key, std::string label, i
         msg = "✗ " + err;
     else
         msg = "✓ " + label + " " + note + "（" +
-              std::to_string(cookies.size()) + " 条 cookie），登录态保存在本地容器。";
+              std::to_string(cookies.size()) + " 条 cookie），登录态保存在本地回退容器。";
     if (g_proc.hProcess) {
         TerminateProcess(g_proc.hProcess, 0);
         CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
         g_proc = {};
     }
+    stopLocalProxy();
     setStatus(msg);
     PostMessageW(GetParent(g_btn), WM_SYNC_DONE, 0, 0);
 }
 
+static std::atomic<bool> g_guiBatchRunning{false};
+static void onCancel();
+static void setPlaceholder(const std::string& title, const std::string& body);
+static void setBrowserTitle(const std::string& s); // 线程安全
+static int upsertListRow(const std::string& label, const std::string& email,
+                         const std::string& status, const std::string& msg);
 static void lockInputs(bool lock) {
     for (HWND h : {g_server, g_key, g_label, g_proxy, g_test, g_open, g_show,
-                   g_batchFile, g_batchPaste})
+                   g_batchFile, g_batchPaste, g_testProxy,
+                   g_modeBtn[0], g_modeBtn[1], g_modeBtn[2]})
         if (h) EnableWindow(h, !lock);
-    if (g_cancel) EnableWindow(g_cancel, lock && g_state == 1);
+    if (g_cancel)
+        EnableWindow(g_cancel,
+                     (lock && g_state == 1) || g_guiBatchRunning.load());
 }
 static void resetIdle(const std::string& status) {
     g_state = 0;
-    EnableWindow(g_btn, TRUE);
-    SetWindowTextW(g_btn, u8w("登录并同步").c_str());
+    if (g_btn) {
+        EnableWindow(g_btn, TRUE);
+        SetWindowTextW(g_btn, u8w("登录并同步").c_str());
+    }
     lockInputs(false);
-    if (!status.empty()) SetWindowTextW(g_status, u8w(status).c_str());
+    if (!status.empty() && g_status)
+        SetWindowTextW(g_status, u8w(status).c_str());
 }
-static void onCancel();
+
 // ------------------------------------------------------------ 内置浏览器 (WebView2)
 // 最小 COM 声明：只用 vtable 索引调用，不依赖 WebView2 SDK 头文件。
 // 索引按官方 WebView2.idl 顺序（IUnknown 占 0..2）：
@@ -594,7 +1610,9 @@ static void onCancel();
 #  endif
 #endif
 
-static HWND g_mainWnd = nullptr, g_browserWnd = nullptr;
+static HWND g_browserWnd = nullptr;  // 命令行批量时的独立浏览器窗口
+static HWND g_browserHost = nullptr; // GUI 右侧内嵌区域（子窗口）
+static HWND g_wvHost = nullptr;      // 当前 WebView 的父窗口（二选一）
 static void* g_wvEnv = nullptr;        // ICoreWebView2Environment
 static void* g_wvController = nullptr; // ICoreWebView2Controller
 static void* g_wvView = nullptr;       // ICoreWebView2
@@ -603,8 +1621,14 @@ static bool g_cookieBusy = false;
 static bool g_sessSnapshotDone = false;
 static std::string g_initialSess;
 static std::string g_loginServer, g_loginKey, g_loginProxy;
-// 批量队列上下文（命令行 --batch / GUI 批量按钮共用）
-static bool g_batchActive = false, g_batchDone = false, g_batchOk = false;
+// 批量队列上下文（命令行 --batch / GUI 批量共用；GUI 时队列在工作线程，
+// WebView 创建/关闭经消息封送到主线程，cookie 回调只存 cookie 不做同步）
+static std::atomic<bool> g_batchActive{false};
+static std::atomic<bool> g_batchDone{false};
+static bool g_batchOk = false;
+static bool g_batchCookiesReady = false; // 已抓到登录 cookie，待队列线程同步
+static bool g_batchNoWebView = false;    // 环境创建失败，可回退容器
+static std::vector<Cookie> g_batchCookies;
 static std::string g_batchMsg, g_batchEmail, g_batchPassword;
 static int g_batchFillTries = 0;
 static const GUID IID_ExecScriptDone = {0x49511172,0xCC67,0x4BCA,{0x99,0x23,0x13,0x71,0x12,0xF4,0xC4,0xCC}};
@@ -754,8 +1778,9 @@ static CreateEnvFn loadWebView2Loader() {
     return nullptr;
 }
 
+// 主线程调用：关 WebView；GUI 时右侧区域回到占位提示，命令行时关独立窗口
 static void closeWebView() {
-    if (g_browserWnd) KillTimer(g_browserWnd, 1);
+    if (g_wvHost) KillTimer(g_wvHost, 1);
     if (g_wvController) {
         vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(g_wvController, 24)(g_wvController);
     }
@@ -763,8 +1788,11 @@ static void closeWebView() {
     comRelease(g_wvController); g_wvController = nullptr;
     comRelease(g_wvEnv); g_wvEnv = nullptr;
     if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
+    g_wvHost = nullptr;
     g_useWebView = false;
     g_cookieBusy = false;
+    stopLocalProxy();
+    if (g_browserHost) InvalidateRect(g_browserHost, nullptr, TRUE);
 }
 
 static void syncCookiesAndClose(std::vector<Cookie> cookies) {
@@ -772,7 +1800,8 @@ static void syncCookiesAndClose(std::vector<Cookie> cookies) {
     lockInputs(true);
     EnableWindow(g_btn, FALSE);
     SetWindowTextW(g_btn, u8w("同步中…").c_str());
-    SetWindowTextW(g_status, u8w("检测到登录，正在同步 cookie…").c_str());
+    SetWindowTextW(g_status, u8w("检测到登录，正在同步…").c_str());
+    logLine("… 检测到 " + g_curLabel + " 已登录，正在同步到服务器账号池");
     std::string server = g_loginServer, key = g_loginKey,
                 label = g_curLabel, proxy = g_loginProxy;
     std::thread([server, key, label, proxy, cookies]() {
@@ -866,12 +1895,9 @@ static void requestWebViewCookies(bool manual) {
             for (auto& c : cookies) if (c.name == "hatch_sess") sess = c.value;
             if (g_batchActive) {
                 if (sess.empty()) return S_OK; // 还没登录，继续轮询等人工完成
-                std::string err, note;
-                g_batchOk = syncToServer(g_loginServer, g_loginKey, g_curLabel,
-                                         cookies, err, note, g_loginProxy);
-                g_batchMsg = g_batchOk
-                    ? note + "（" + std::to_string(cookies.size()) + " 条 cookie）"
-                    : err;
+                // 只存 cookie，同步由队列线程做（不在 UI 线程做网络请求）
+                g_batchCookies = cookies;
+                g_batchCookiesReady = true;
                 g_batchDone = true;
                 return S_OK;
             }
@@ -882,7 +1908,7 @@ static void requestWebViewCookies(bool manual) {
             }
             if (sess.empty()) {
                 if (manual)
-                    setStatus("✗ 还没读到登录 cookie，请在内置浏览器里登录 muse.ai 后再点同步。");
+                    setStatus("✗ 还没检测到登录：请在右侧内置浏览器里登录 muse.ai（看到聊天界面）后再点同步。");
                 return S_OK;
             }
             if (!manual && sess == g_initialSess) return S_OK; // 旧登录态，等手动/换号
@@ -895,25 +1921,89 @@ static void requestWebViewCookies(bool manual) {
     if (FAILED(hr)) { g_cookieBusy = false; comRelease(mgr); }
 }
 
+static int S(int v);
+static HFONT makeFont(int px, int weight);
+// 右侧区域占位提示（未登录 / 无 WebView2 回退说明等），主线程设置
+static std::string g_placeholderTitle = "内置浏览器";
+static std::string g_placeholderBody =
+    "在左侧填好服务地址和 API Key，点「登录并同步」，\n"
+    "这里会打开 muse.ai 登录页，登录后自动同步到账号池。";
+static void setPlaceholder(const std::string& title, const std::string& body) {
+    g_placeholderTitle = title;
+    g_placeholderBody = body;
+    if (g_browserHost) InvalidateRect(g_browserHost, nullptr, TRUE);
+}
+static void paintPlaceholder(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    HBRUSH bg = CreateSolidBrush(RGB(0x23, 0x24, 0x28));
+    FillRect(dc, &rc, bg); DeleteObject(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x33, 0x34, 0x3A));
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, S(16), S(16));
+    SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
+    int cx = (rc.left + rc.right) / 2;
+    int cy = (rc.top + rc.bottom) / 2;
+    int r = S(34);
+    HBRUSH orange = CreateSolidBrush(RGB(0xF0, 0x6A, 0x1A));
+    HGDIOBJ oo = SelectObject(dc, orange);
+    HGDIOBJ opn = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, cx - r, cy - S(120), cx + r, cy - S(120) + 2 * r);
+    SelectObject(dc, oo); SelectObject(dc, opn); DeleteObject(orange);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT mf = makeFont(34, FW_BOLD);
+    HGDIOBJ of = SelectObject(dc, mf);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT mr = {cx - r, cy - S(120), cx + r, cy - S(120) + 2 * r};
+    DrawTextW(dc, L"M", -1, &mr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of); DeleteObject(mf);
+    HFONT tf = makeFont(21, FW_SEMIBOLD);
+    of = SelectObject(dc, tf);
+    SetTextColor(dc, RGB(0xF2, 0xF3, 0xF5));
+    RECT tr = {rc.left + S(40), cy - S(36), rc.right - S(40), cy + S(4)};
+    DrawTextW(dc, u8w(g_placeholderTitle).c_str(), -1, &tr,
+              DT_CENTER | DT_WORDBREAK);
+    SelectObject(dc, of); DeleteObject(tf);
+    HFONT bf = makeFont(14, FW_NORMAL);
+    of = SelectObject(dc, bf);
+    SetTextColor(dc, RGB(0x9A, 0xA0, 0xA6));
+    RECT br = {rc.left + S(60), cy + S(12), rc.right - S(60), cy + S(120)};
+    DrawTextW(dc, u8w(g_placeholderBody).c_str(), -1, &br,
+              DT_CENTER | DT_WORDBREAK);
+    SelectObject(dc, of); DeleteObject(bf);
+    EndPaint(hwnd, &ps);
+}
+// WebView 父窗口过程：GUI 时是右侧子窗口，命令行批量时是独立顶层窗口
 static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_SIZE:
-            if (g_wvController) {
+            if (g_wvController && hwnd == g_wvHost) {
                 RECT rc; GetClientRect(hwnd, &rc);
                 vfn<HRESULT(STDMETHODCALLTYPE*)(void*, RECT)>(g_wvController, 6)(
                     g_wvController, rc);
             }
             return 0;
+        case WM_PAINT:
+            if (hwnd == g_browserHost && !g_wvController) {
+                paintPlaceholder(hwnd);
+                return 0;
+            }
+            break;
+        case WM_ERASEBKGND:
+            if (hwnd == g_browserHost && !g_wvController) return 1;
+            break;
         case WM_TIMER:
             if (wp == 1) {
                 if (g_batchActive) webViewAutofill();
                 requestWebViewCookies(false);
             }
             return 0;
-        case WM_CLOSE:
+        case WM_CLOSE: // 只有命令行独立窗口会收到
             if (g_batchActive) {
                 g_batchOk = false; g_batchDone = true;
-                g_batchMsg = "窗口被关闭，已跳过";
+                g_batchMsg = "浏览器窗口被关闭，已跳过这个账号";
                 closeWebView();
             }
             else if (g_state == 1) onCancel();
@@ -926,60 +2016,102 @@ static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// 打开内置浏览器登录；返回 false 表示无 loader/运行时，调用方回退容器。
-static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
-                                const std::string& proxy) {
+static std::string g_openErr; // openEmbeddedBrowser 硬错误文案（代理等）
+static bool openContainerLogin(const std::string& label,
+                               const std::string& proxy, std::string& err);
+// 内置浏览器创建失败（异步）时的统一处理：批量标记可回退容器；
+// 单号登录直接回退隔离容器并在右侧明确注明这是回退。
+static void onWebViewCreateFailed() {
+    closeWebView();
+    if (g_batchActive) {
+        g_batchNoWebView = true;
+        g_batchMsg = "内置浏览器打不开（系统可能缺 WebView2 运行时）";
+        g_batchDone = true;
+        return;
+    }
+    if (g_state != 1) return;
+    std::string err;
+    if (openContainerLogin(g_curLabel, g_loginProxy, err)) {
+        setPlaceholder("已回退隔离容器（外部浏览器）",
+            "这台电脑的内置浏览器（WebView2）打不开，\n"
+            "已改用隔离 Edge/Chrome 窗口登录 muse.ai，\n"
+            "登录后回到本窗口点「登录完成，同步」。\n"
+            "装好 Microsoft Edge WebView2 运行时后即可在窗口内登录。");
+        setStatus("… 内置浏览器打不开，已回退隔离容器窗口登录，登录后回来点「登录完成，同步」。");
+        logLine("… 内置浏览器（WebView2）创建失败，已回退隔离容器（外部 Edge/Chrome 窗口）");
+    } else {
+        setPlaceholder("内置浏览器打不开",
+            "系统可能缺 Microsoft Edge WebView2 运行时，\n"
+            "回退容器也没能打开。请安装 Edge 或 WebView2 运行时后重试。");
+        setStatus("✗ " + err);
+        upsertListRow(g_curLabel, "", "fail", err);
+        resetIdle("");
+    }
+}
+// 打开内置浏览器登录（主线程调用）。GUI 时嵌入右侧区域，命令行批量时
+// 开独立窗口。返回 1 成功；0 无 loader/运行时（调用方回退容器）；
+// -1 硬错误（如代理格式不对，文案在 g_openErr，绝不静默直连）。
+static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
+                               const std::string& proxy) {
+    g_openErr.clear();
+    std::string proxyArg, perr;
+    if (!browserProxyArg(proxy, proxyArg, perr)) {
+        g_openErr = perr;
+        return -1;
+    }
     CreateEnvFn createEnv = loadWebView2Loader();
-    if (!createEnv) return false;
+    if (!createEnv) { stopLocalProxy(); return 0; }
     static bool classReg = false;
     if (!classReg) {
         WNDCLASSW wc{};
         wc.lpfnWndProc = BrowserWndProc; wc.hInstance = hi;
         wc.lpszClassName = L"MuseLoginBrowser";
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+        wc.hbrBackground = CreateSolidBrush(RGB(0x23, 0x24, 0x28));
         RegisterClassW(&wc);
         classReg = true;
     }
-    int bw = MulDiv(1100, g_dpi, 96), bh = MulDiv(800, g_dpi, 96);
-    int x = (GetSystemMetrics(SM_CXSCREEN) - bw) / 2;
-    int y = (GetSystemMetrics(SM_CYSCREEN) - bh) / 2;
-    g_browserWnd = CreateWindowExW(0, L"MuseLoginBrowser",
-        u8w("登录 muse.ai（内置浏览器 · " + label + "）").c_str(),
-        WS_OVERLAPPEDWINDOW, x, y, bw, bh, nullptr, nullptr, hi, nullptr);
-    if (!g_browserWnd) return false;
-    ShowWindow(g_browserWnd, SW_SHOWNORMAL);
-    UpdateWindow(g_browserWnd);
-
+    if (g_guiMode) {
+        if (!g_browserHost) { stopLocalProxy(); return 0; }
+        g_wvHost = g_browserHost;
+        setPlaceholder("正在打开内置浏览器…",
+                       "正在为账号 " + label + " 打开 muse.ai 登录页");
+        setBrowserTitle("内置浏览器 · muse.ai · " + label);
+    } else {
+        int bw = MulDiv(1100, g_dpi, 96), bh = MulDiv(800, g_dpi, 96);
+        int x = (GetSystemMetrics(SM_CXSCREEN) - bw) / 2;
+        int y = (GetSystemMetrics(SM_CYSCREEN) - bh) / 2;
+        g_browserWnd = CreateWindowExW(0, L"MuseLoginBrowser",
+            u8w("登录 muse.ai（内置浏览器 · " + label + "）").c_str(),
+            WS_OVERLAPPEDWINDOW, x, y, bw, bh, nullptr, nullptr, hi, nullptr);
+        if (!g_browserWnd) { stopLocalProxy(); return 0; }
+        g_wvHost = g_browserWnd;
+        ShowWindow(g_browserWnd, SW_SHOWNORMAL);
+        UpdateWindow(g_browserWnd);
+    }
     std::string userData = appDataDir() + "\\profiles-webview2\\" + label;
     ensureDir(userData);
     auto* options = new WvEnvOptions();
-    // 代理：Chromium --proxy-server 不支持 URL 内账密，带账密时不传，
-    // 避免登录页直接打不开（代理仍按原流程绑定到服务器账号）。
-    if (!proxy.empty() && proxy.find('@') == std::string::npos)
-        options->args = u8w("--proxy-server=" + proxy);
+    if (!proxyArg.empty())
+        options->args = u8w("--proxy-server=" + proxyArg);
     g_sessSnapshotDone = false;
     g_initialSess.clear();
     auto* envHandler = new WvHandler(IID_EnvDone,
         [](HRESULT hr, void* env) -> HRESULT {
-            if (FAILED(hr) || !env || !g_browserWnd) {
-                if (g_batchActive) { g_batchMsg = "内置浏览器环境创建失败"; g_batchDone = true; }
-                else { setStatus("✗ 内置浏览器环境创建失败，请重试或检查 WebView2 运行时。");
-                       if (g_state == 1) onCancel(); }
+            if (FAILED(hr) || !env || !g_wvHost) {
+                onWebViewCreateFailed();
                 return S_OK;
             }
             g_wvEnv = env;
-            // env 引用由回调转移给我们，closeWebView 时释放
             auto* ctrlHandler = new WvHandler(IID_CtrlDone,
                 [](HRESULT hr2, void* ctrl) -> HRESULT {
-                    if (FAILED(hr2) || !ctrl || !g_browserWnd) {
-                        if (g_batchActive) { g_batchMsg = "内置浏览器创建失败"; g_batchDone = true; }
-                        else { setStatus("✗ 内置浏览器创建失败，请重试。");
-                               if (g_state == 1) onCancel(); }
+                    if (FAILED(hr2) || !ctrl || !g_wvHost) {
+                        onWebViewCreateFailed();
                         return S_OK;
                     }
                     g_wvController = ctrl;
-                    RECT rc; GetClientRect(g_browserWnd, &rc);
+                    RECT rc; GetClientRect(g_wvHost, &rc);
                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, RECT)>(ctrl, 6)(ctrl, rc);
                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, BOOL)>(ctrl, 4)(ctrl, TRUE);
                     void* view = nullptr;
@@ -989,31 +2121,48 @@ static bool openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                     if (view)
                         vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(view, 5)(
                             view, L"https://muse.ai");
-                    SetTimer(g_browserWnd, 1, 3000, nullptr);
+                    SetTimer(g_wvHost, 1, 3000, nullptr);
+                    if (g_browserHost)
+                        InvalidateRect(g_browserHost, nullptr, TRUE);
                     return S_OK;
                 });
             HRESULT hr3 = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*)>(
-                env, 3)(env, g_browserWnd, ctrlHandler);
+                env, 3)(env, g_wvHost, ctrlHandler);
             ctrlHandler->Release(ctrlHandler);
-            if (FAILED(hr3)) {
-                if (g_batchActive) { g_batchMsg = "内置浏览器创建失败"; g_batchDone = true; }
-                else { setStatus("✗ 内置浏览器创建失败，请重试。");
-                       if (g_state == 1) onCancel(); }
-            }
+            if (FAILED(hr3)) onWebViewCreateFailed();
             return S_OK;
         });
     HRESULT hr = createEnv(nullptr, u8w(userData).c_str(), options, envHandler);
     envHandler->Release(envHandler);
     options->Release(options);
     if (FAILED(hr)) {
-        DestroyWindow(g_browserWnd); g_browserWnd = nullptr;
-        return false;
+        if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
+        g_wvHost = nullptr;
+        stopLocalProxy();
+        return 0;
     }
     g_useWebView = true;
-    return true;
+    return 1;
 }
 
 static void onCancel() {
+    if (g_guiBatchRunning) {
+        if (!g_batchCancel.exchange(true)) {
+            logLine("… 正在取消批量队列：当前账号处理完/超时后停止，剩余账号不再登录");
+            SetWindowTextW(g_status,
+                u8w("正在取消批量队列，请稍等…").c_str());
+            EnableWindow(g_cancel, FALSE);
+        }
+        return;
+    }
+    if (g_singleAllocPendingFwd) {
+        g_singleAllocCancel = true;
+        g_singleAllocPendingFwd = false;
+        upsertListRow(g_curLabel, "", "fail", "已取消");
+        logLine("… 已取消 " + g_curLabel + "（代理分配阶段）");
+        resetIdle("已取消。改好配置再点「登录并同步」。");
+        return;
+    }
     if (g_state != 1) return;
     if (g_useWebView || g_browserWnd) closeWebView();
     if (g_proc.hProcess) {
@@ -1021,12 +2170,48 @@ static void onCancel() {
         CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
         g_proc = {};
     }
-    resetIdle("已取消，浏览器容器已关闭。改好再点「登录并同步」。");
+    stopLocalProxy();
+    setPlaceholder("内置浏览器",
+        "在左侧填好服务地址和 API Key，点「登录并同步」，\n"
+        "这里会打开 muse.ai 登录页，登录后自动同步到账号池。");
+    setBrowserTitle("内置浏览器 · muse.ai");
+    upsertListRow(g_curLabel, "", "fail", "已取消");
+    logLine("… 已取消 " + g_curLabel + " 的登录");
+    resetIdle("已取消。改好配置再点「登录并同步」。");
+}
+// 回退：隔离 Edge/Chrome 容器（外部窗口）+ CDP。仅无 WebView2 时使用。
+static bool openContainerLogin(const std::string& label,
+                               const std::string& proxy, std::string& err) {
+    std::string proxyArg, perr;
+    if (!browserProxyArg(proxy, proxyArg, perr)) { err = perr; return false; }
+    std::string browser = findBrowser();
+    if (browser.empty()) {
+        stopLocalProxy();
+        err = "这台电脑没装 Edge/Chrome，内置浏览器也打不开：请安装 Microsoft Edge 后重试";
+        return false;
+    }
+    std::string profile = profileDir(label);
+    g_port = freePort();
+    g_curLabel = label;
+    std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
+        u8w(profile) + L"\" --remote-debugging-port=" +
+        std::to_wstring(g_port) +
+        L" --remote-allow-origins=* --no-first-run --no-default-browser-check ";
+    if (!proxyArg.empty()) cmd += L"--proxy-server=" + u8w(proxyArg) + L" ";
+    cmd += L"https://muse.ai";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &si, &g_proc)) {
+        stopLocalProxy();
+        err = "回退容器启动失败：请确认 Edge/Chrome 能正常打开，再重试";
+        return false;
+    }
+    return true;
 }
 static void onOpenWorkbench() {
     std::string server = normalizeServer(getText(g_server));
     if (server.empty()) {
-        SetWindowTextW(g_status, u8w("先填服务地址。").c_str());
+        SetWindowTextW(g_status, u8w("先填服务地址，再打开工作台。").c_str());
         SetFocus(g_server); return;
     }
     SetWindowTextW(g_server, u8w(server).c_str());
@@ -1044,31 +2229,194 @@ static void onTestConnection(HWND hwnd) {
     EnableWindow(g_test, FALSE);
     SetWindowTextW(g_test, u8w("测试中…").c_str());
     SetWindowTextW(g_status, u8w("正在测试连接…").c_str());
+    logLine("… 正在测试连接 " + server);
     std::thread([hwnd, server, key]() {
         std::string resp;
         int code = httpRequest(server, key, L"GET", "/admin/accounts", "", resp);
         std::string msg;
         if (code == 200) msg = "✓ 连接正常，API Key 有效，可以上号。";
         else if (code == 401 || code == 403)
-            msg = "✗ 服务器通了，但 API Key 不对（工作台管理密钥）。";
+            msg = "✗ 服务器通了，但 API Key 不对：请填工作台的管理密钥。";
         else if (code == 0)
-            msg = "✗ 连不上服务器，检查服务地址、端口和网络。";
-        else msg = "✗ 服务器返回 HTTP " + std::to_string(code) + "。";
+            msg = "✗ 连不上服务器：检查服务地址、端口和网络，服务器是否在运行。";
+        else if (code == 404)
+            msg = "✗ 服务器上找不到账号池接口：服务地址可能填错，或服务器版本太旧。";
+        else if (code >= 500)
+            msg = "✗ 服务器内部出错：稍等一会儿再试，一直失败就看服务器日志。";
+        else msg = "✗ 服务器拒绝了请求：核对服务地址和 API Key 后重试。";
         setStatus(msg);
         PostMessageW(hwnd, WM_TEST_DONE, 0, 0);
     }).detach();
 }
+// UI 配置收集（定义在窗口区）：含代理三来源的当前值
+static Config gatherUiConfig();
+struct SingleProxyResult {
+    bool ok = false;
+    std::string proxy, err, label;
+};
+#define WM_SINGLE_PROXY_DONE (WM_APP + 12)
+// 测试代理：单个=真连 muse.ai:443+出口IP；文本池=全部测活剔除失效；
+// 提取链接=提取一个测活（活的留作下一个分配，不浪费额度）
+static void onTestProxy(HWND hwnd) {
+    if (g_proxyTestRunning || g_guiBatchRunning || g_state != 0) return;
+    Config cfg = gatherUiConfig();
+    if (cfg.proxyMode == 0 && trimCopy(cfg.proxy).empty()) {
+        SetWindowTextW(g_status,
+            u8w("先填代理地址再测试（socks5://用户:密码@IP:端口、http://IP:端口 或 IP:端口）。").c_str());
+        SetFocus(g_proxy); return;
+    }
+    if (cfg.proxyMode == 1 && trimCopy(cfg.proxyPool).empty()) {
+        SetWindowTextW(g_status,
+            u8w("代理池是空的：先粘贴多行代理（一行一个）再测活。").c_str());
+        SetFocus(g_proxy); return;
+    }
+    if (cfg.proxyMode == 2 && trimCopy(cfg.proxyExtract).empty()) {
+        SetWindowTextW(g_status,
+            u8w("先填提取链接（访问一次返回一个 ip:端口 的 API 地址）再测试。").c_str());
+        SetFocus(g_proxy); return;
+    }
+    if (cfg.proxyMode == 0) {
+        ProxySpec sp; std::string err;
+        if (!parseProxy(cfg.proxy, sp, err)) {
+            SetWindowTextW(g_status, u8w("✗ " + err).c_str());
+            logLine("✗ 代理测试：" + err);
+            SetFocus(g_proxy); return;
+        }
+    }
+    saveConfig(cfg);
+    g_proxyTestRunning = true;
+    EnableWindow(g_testProxy, FALSE);
+    SetWindowTextW(g_testProxy, u8w("测试中…").c_str());
+    SetWindowTextW(g_status, u8w("正在测活代理（真连 muse.ai）…").c_str());
+    std::thread([hwnd, cfg]() {
+        std::string msg;
+        if (cfg.proxyMode == 0) {
+            ProxySpec sp; std::string e;
+            parseProxy(cfg.proxy, sp, e);
+            logLine("… 正在测试代理 " + proxyDisplay(sp) + "（真连 muse.ai:443）");
+            bool ok = false;
+            msg = testProxy(cfg.proxy, ok);
+        } else if (cfg.proxyMode == 1) {
+            poolInit(1, cfg.proxy, cfg.proxyPool, cfg.proxyExtract);
+            msg = poolTestAll();
+        } else {
+            poolInit(2, cfg.proxy, cfg.proxyPool, cfg.proxyExtract);
+            msg = "✗ 提取测试失败：多次没取到可用代理，检查提取链接/额度后重试。";
+            for (int attempt = 0; attempt < 3; attempt++) {
+                std::string resp, ferr;
+                if (!httpGetUrl(cfg.proxyExtract, resp, ferr)) {
+                    msg = "✗ " + ferr;
+                    break;
+                }
+                auto cands = parseExtractResponse(resp);
+                if (cands.empty()) {
+                    blog("… 提取链接没返回代理，再取一次");
+                    continue;
+                }
+                std::string eff; long long ms = 0;
+                ProxySpec sp; std::string e;
+                parseProxy(cands[0], sp, e);
+                if (proxyAlive(cands[0], eff, ms)) {
+                    std::string norm = normalizeProxy(cands[0], eff);
+                    {
+                        std::lock_guard<std::mutex> lk(g_pool.mu);
+                        g_pool.items.insert(g_pool.items.begin(), norm);
+                        for (size_t i = 1; i < cands.size(); i++)
+                            g_pool.items.push_back(cands[i]);
+                    }
+                    poolStatusPost();
+                    msg = "✓ 提取代理可用（" + proxyDisplay(sp) +
+                          "，延迟 " + std::to_string(ms) +
+                          "ms），已留作下一个账号分配。";
+                    break;
+                }
+                blog("… 提取到的代理 " + proxyDisplay(sp) +
+                     " 测活失败（已失效），再取一个");
+            }
+        }
+        setStatus(msg);
+        PostMessageW(hwnd, WM_PROXY_DONE, 0, 0);
+    }).detach();
+}
+// 代理已定后打开登录（右侧内嵌 WebView2 优先，无则回退容器注明）
+static void openLoginWithProxy(const std::string& label,
+                               const std::string& proxy) {
+    g_loginProxy = proxy;
+    int r = openEmbeddedBrowser(GetModuleHandleW(nullptr), label, proxy);
+    if (r < 0) {
+        upsertListRow(label, "", "fail", g_openErr);
+        SetWindowTextW(g_status, u8w("✗ " + g_openErr).c_str());
+        logLine("✗ " + g_openErr);
+        resetIdle("");
+        return;
+    }
+    if (r == 1) {
+        g_state = 1;
+        lockInputs(true);
+        EnableWindow(g_btn, TRUE);
+        SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
+        SetWindowTextW(g_status, u8w("请在右侧内置浏览器登录 muse.ai，"
+            "检测到登录会自动同步，也可点「登录完成，同步」。").c_str());
+        logLine("… 已在右侧打开内置浏览器（" + label +
+                "），请登录 muse.ai，检测到登录自动同步");
+        return;
+    }
+    std::string err;
+    if (!openContainerLogin(label, proxy, err)) {
+        upsertListRow(label, "", "fail", err);
+        setPlaceholder("内置浏览器打不开",
+            "这台电脑没有可用的 WebView2 运行时，\n"
+            "回退的隔离容器也没能打开。\n"
+            "请安装 Microsoft Edge（自带 WebView2 运行时）后重试。");
+        SetWindowTextW(g_status, u8w("✗ " + err).c_str());
+        logLine("✗ " + err);
+        resetIdle("");
+        return;
+    }
+    g_state = 1;
+    lockInputs(true);
+    EnableWindow(g_btn, TRUE);
+    SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
+    setPlaceholder("已回退隔离容器（外部浏览器）",
+        "这台电脑没有可用的内置浏览器（WebView2），\n"
+        "已改用隔离 Edge/Chrome 窗口登录 muse.ai，\n"
+        "登录后回到本窗口点「登录完成，同步」。\n"
+        "装好 Microsoft Edge WebView2 运行时后即可在窗口内登录。");
+    setBrowserTitle("内置浏览器不可用 · 已回退隔离容器");
+    SetWindowTextW(g_status, u8w("已回退隔离容器窗口登录 muse.ai，"
+        "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
+    logLine("… 无内置浏览器（WebView2），已回退隔离容器（外部 Edge/Chrome 窗口）登录 " + label);
+}
 
 static void onButton(HWND hwnd) {
+    if (g_guiBatchRunning || g_proxyTestRunning) return;
     if (g_state == 0) {
         std::string server = normalizeServer(getText(g_server));
         std::string key = trimCopy(getText(g_key));
-        std::string proxy = trimCopy(getText(g_proxy));
         std::string label = safeLabel(trimCopy(getText(g_label)));
         if (server.empty() || key.empty()) {
             SetWindowTextW(g_status, u8w("服务地址和 API Key 都要填。").c_str());
             SetFocus(server.empty() ? g_server : g_key);
-            return; // 没填全不写 config，避免把已保存的配置冲掉
+            return;
+        }
+        Config cfg = gatherUiConfig();
+        cfg.server = server; cfg.key = key;
+        if (cfg.proxyMode == 0 && !trimCopy(cfg.proxy).empty()) {
+            ProxySpec sp; std::string perr;
+            if (!parseProxy(cfg.proxy, sp, perr)) {
+                SetWindowTextW(g_status, u8w("✗ " + perr).c_str());
+                logLine("✗ " + perr);
+                SetFocus(g_proxy);
+                return;
+            }
+        }
+        if (cfg.proxyMode == 1 && trimCopy(cfg.proxyPool).empty()) {
+            SetWindowTextW(g_status, u8w("代理池是空的：粘贴多行代理，或切到「单个代理」。").c_str());
+            SetFocus(g_proxy); return;
+        }
+        if (cfg.proxyMode == 2 && trimCopy(cfg.proxyExtract).empty()) {
+            SetWindowTextW(g_status, u8w("先填提取链接，或切到「单个代理」。").c_str());
+            SetFocus(g_proxy); return;
         }
         SetWindowTextW(g_server, u8w(server).c_str());
         if (label.empty()) {
@@ -1076,77 +2424,68 @@ static void onButton(HWND hwnd) {
             label = "muse-" + std::to_string(1000 + rng() % 9000);
         }
         SetWindowTextW(g_label, u8w(label).c_str());
-        saveConfig(server, key, proxy);
+        saveConfig(cfg);
         g_curLabel = label;
-        g_loginServer = server; g_loginKey = key; g_loginProxy = proxy;
-        // 优先内置浏览器（WebView2）；无 loader/运行时回退隔离容器
-        if (openEmbeddedBrowser(GetModuleHandleW(nullptr), label, proxy)) {
-            g_state = 1;
-            lockInputs(true);
-            SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
-            SetWindowTextW(g_status, u8w("已打开内置浏览器，请登录 muse.ai，"
-                "检测到登录会自动同步，也可回来点「登录完成，同步」。").c_str());
-            return;
-        }
-        std::string browser = findBrowser();
-        if (browser.empty()) {
-            SetWindowTextW(g_status, u8w("✗ 未找到 Edge/Chrome，请先安装。").c_str());
-            return;
-        }
-        std::string profile = profileDir(label);
-        g_port = freePort();
-        g_curLabel = label;
-        std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
-            u8w(profile) + L"\" --remote-debugging-port=" +
-            std::to_wstring(g_port) +
-            L" --remote-allow-origins=* --no-first-run --no-default-browser-check "
-            L"https://muse.ai";
-        STARTUPINFOW si{}; si.cb = sizeof(si);
-        if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
-                            nullptr, nullptr, &si, &g_proc)) {
-            SetWindowTextW(g_status, u8w("✗ 浏览器容器启动失败。").c_str());
-            return;
-        }
+        g_loginServer = server; g_loginKey = key; g_loginProxy.clear();
+        upsertListRow(label, "", "running", "分配代理中");
+        poolInit(cfg.proxyMode, cfg.proxy, cfg.proxyPool, cfg.proxyExtract);
+        // 先测活/分配代理（工作线程），再打开登录；绝不静默直连
         g_state = 1;
+        g_singleAllocPendingFwd = true;
+        g_singleAllocCancel = false;
         lockInputs(true);
-        SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
-        SetWindowTextW(g_status, u8w("已打开隔离容器，请在窗口里登录 muse.ai，"
-            "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
+        EnableWindow(g_btn, FALSE);
+        SetWindowTextW(g_btn, u8w("分配代理中…").c_str());
+        SetWindowTextW(g_status, u8w("正在测活并分配代理…").c_str());
+        logLine("… " + label + " 正在测活并分配代理");
+        std::thread([hwnd, label]() {
+            auto* res = new SingleProxyResult();
+            res->label = label;
+            res->ok = resolveProxyForAccount("", res->proxy, res->err);
+            if (!PostMessageW(hwnd, WM_SINGLE_PROXY_DONE, 0, (LPARAM)res))
+                delete res;
+        }).detach();
     } else if (g_state == 1 && g_useWebView) {
-        requestWebViewCookies(true); // 内置浏览器手动同步
-    } else if (g_state == 1) {
+        requestWebViewCookies(true);
+    } else if (g_state == 1 && !g_singleAllocPendingFwd) {
         g_state = 2;
         lockInputs(true);
         EnableWindow(g_btn, FALSE);
         SetWindowTextW(g_btn, u8w("同步中…").c_str());
-        SetWindowTextW(g_status, u8w("正在取 cookie 并同步…").c_str());
+        SetWindowTextW(g_status, u8w("正在从回退容器取登录状态并同步…").c_str());
+        logLine("… 正在从回退容器读取 " + g_curLabel + " 的登录状态并同步");
         std::thread(syncWorker, normalizeServer(getText(g_server)),
                     trimCopy(getText(g_key)), g_curLabel, g_port,
-                    trimCopy(getText(g_proxy))).detach();
+                    g_loginProxy).detach();
     }
-    (void)hwnd;
 }
 
 
-// ------------------------------------------------------------ 批量模式（Muse 操控接口）
-// 用法: Muse账号登录器.exe --batch accounts.txt [--server <url>] [--key <key>]
-//       [--proxy <url>] [--timeout 秒] [--interval 秒] [--retries 次]
-//       [--engine auto|webview|container] [--status-file <path>] [--delete-input]
-//       Muse账号登录器.exe --status   打印最近一次批量状态 JSON
-// server/key/proxy 缺省读 exe 同目录 config.json，Muse 只需传账号文本文件。
-// txt 一行一个账号，# 注释，支持（分隔符 | 、Tab、逗号、空格均可）：
-//   标签|邮箱|密码|代理        代理可空，缺省用全局代理
-//   邮箱|密码|代理             标签自动取邮箱前缀
-//   邮箱 密码                  最简格式
-//   标签|hatch_sess=...; 其他=...   cookie 行，不登录直接同步
-// 逐个开内置浏览器登录（自动填邮箱/密码，验证码/Google 在窗口人工完成），
-// 检测到 hatch_sess 自动同步；无 WebView2 回退隔离容器。
-// 队列：失败跳过继续下一个，整轮后失败号按 --retries 重试；号间隔
-// --interval 秒防风控。进度逐行 stdout + batch.log（邮箱脱敏、绝不写密码），
-// 状态 JSON 写 batch-status.json（Muse 轮询查进度），退出码=最终失败数。
+// ------------------------------------------------------------ 批量模式
+// GUI 批量与命令行 --batch 共用同一队列逻辑：
+// - GUI（双击 exe）：同一进程同一窗口内跑，逐个在右侧内嵌 WebView2
+//   登录同步，日志进日志区 + batch.log，账号列表实时更新，绝不 spawn
+//   终端。队列在工作线程，WebView 创建/关闭封送主线程。
+// - 命令行（Muse 操控）：--batch accounts.txt [--server/--key/--proxy
+//   覆盖配置，缺省读 config.json] [--timeout 秒] [--interval 秒]
+//   [--retries 次] [--engine auto|webview|container]
+//   [--proxy-pool 代理文本文件] [--proxy-extract 提取链接]
+//   [--status-file 路径] [--delete-input]；--status 打印状态 JSON。
+//   代理来源缺省读 config.json（单个/文本池/提取链接），批量每号自动
+//   分配测活通过的代理，失效自动换下一个。
+// txt 一行一个账号，# 注释，分隔符 |/Tab/逗号/空格均可：
+//   标签|邮箱|密码|代理 / 邮箱|密码|代理 / 邮箱 密码 /
+//   标签|hatch_sess=...; 其他=...（cookie 行直同步）
+// 失败跳过继续下一个，整轮后失败号重试；进度写 batch-status.json
+// （邮箱脱敏、绝不写密码），退出码=最终失败数。
 static FILE* g_log = nullptr;
 static void blog(const std::string& s) {
-    printf("%s\n", s.c_str()); fflush(stdout);
+    if (g_guiMode && g_mainWnd) {
+        auto* p = new std::wstring(u8w(s));
+        if (!PostMessageW(g_mainWnd, WM_LOG, 0, (LPARAM)p)) delete p;
+    } else {
+        printf("%s\n", s.c_str()); fflush(stdout);
+    }
     if (g_log) { fprintf(g_log, "%s\n", s.c_str()); fflush(g_log); }
 }
 static std::string trim(const std::string& s) {
@@ -1171,6 +2510,7 @@ static std::string maskEmail(const std::string& e) {
 }
 struct BatchItem {
     std::string label, email, password, proxy, cookieLine;
+    std::string assignedProxy; // 本轮实际分配/测活通过的代理
     int lineNo = 0;
     std::string status = "pending"; // pending|running|ok|fail
     std::string msg;
@@ -1237,6 +2577,46 @@ static bool parseBatchLine(const std::string& line, BatchItem& it) {
     if (f.size() > base + 2) it.proxy = f[base + 2];
     return !it.label.empty();
 }
+static void parseBatchContent(std::string content,
+                              std::vector<BatchItem>& items, int& badN) {
+    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF)
+        content.erase(0, 3); // BOM
+    items.clear(); badN = 0;
+    int lineNo = 0;
+    for (auto& rawLine : split(content, '\n')) {
+        lineNo++;
+        std::string line = trim(rawLine);
+        if (line.empty() || line[0] == '#') continue;
+        BatchItem it; it.lineNo = lineNo;
+        if (!parseBatchLine(line, it)) {
+            blog("✗ 第 " + std::to_string(lineNo) +
+                 " 行格式不对（应为 标签|邮箱|密码 或 邮箱|密码），已跳过");
+            badN++; continue;
+        }
+        bool dup = false;
+        for (auto& x : items)
+            if (x.label == it.label) { dup = true; break; }
+        if (dup) {
+            blog("… " + it.label + " 标签重复，跳过第 " +
+                 std::to_string(lineNo) + " 行");
+            continue;
+        }
+        items.push_back(it);
+    }
+    content.assign(content.size(), 0); // 含密码，尽快清内存
+}
+// GUI 账号列表逐项更新（工作线程 -> 主线程）
+struct BatchItemUpdate {
+    int idx; std::string status, msg;
+};
+static void notifyBatchItem(int idx, const BatchItem& it) {
+    if (!g_guiMode || !g_mainWnd) return;
+    auto* u = new BatchItemUpdate{idx, it.status, it.msg};
+    if (!PostMessageW(g_mainWnd, WM_BATCH_ITEM, 0, (LPARAM)u)) delete u;
+    if (it.status == "running")
+        setBrowserTitle("内置浏览器 · muse.ai · " + it.label +
+                        "（批量登录中）");
+}
 // CDP 执行 JS（容器自动填表用，尽力而为）
 static void cdpEval(int port, const std::string& expr) {
     std::string list = httpGetLocal(port, "/json/list");
@@ -1253,25 +2633,33 @@ static void cdpEval(int port, const std::string& expr) {
         if (resp.find("\"id\":7") != std::string::npos) break;
     ws.close();
 }
+// 回退容器逐个登录（外部 Edge/Chrome 窗口，仅无 WebView2 时）
 static bool batchOneContainer(const std::string& server, const std::string& key,
                      const std::string& label, const std::string& email,
                      const std::string& password, int timeoutSec,
                      std::string& msg, const std::string& proxy = "") {
+    std::string proxyArg, perr;
+    if (!browserProxyArg(proxy, proxyArg, perr)) { msg = perr; return false; }
     std::string browser = findBrowser();
-    if (browser.empty()) { msg = "未找到 Edge/Chrome"; return false; }
+    if (browser.empty()) {
+        stopLocalProxy();
+        msg = "没找到 Edge/Chrome：请安装 Microsoft Edge 后重试";
+        return false;
+    }
     std::string profile = profileDir(label);
     int port = freePort();
     std::wstring cmd = L"\"" + u8w(browser) + L"\" --user-data-dir=\"" +
         u8w(profile) + L"\" --remote-debugging-port=" + std::to_wstring(port) +
         L" --remote-allow-origins=* --no-first-run --no-default-browser-check ";
-    if (!proxy.empty() && proxy.find('@') == std::string::npos)
-        cmd += L"--proxy-server=" + u8w(proxy) + L" ";
+    if (!proxyArg.empty()) cmd += L"--proxy-server=" + u8w(proxyArg) + L" ";
     cmd += L"https://muse.ai";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION proc{};
     if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
                         nullptr, nullptr, &si, &proc)) {
-        msg = "浏览器容器启动失败"; return false;
+        stopLocalProxy();
+        msg = "回退容器启动失败：请确认 Edge/Chrome 能正常打开，再重试";
+        return false;
     }
     bool ok = false;
     auto esc = [](std::string v) {
@@ -1295,9 +2683,10 @@ static bool batchOneContainer(const std::string& server, const std::string& key,
     DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
     int tries = 0;
     msg = "超时未检测到登录（" + std::to_string(timeoutSec) +
-          " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
+          " 秒内没登录成功，可能卡在验证码/Google 登录，下轮会重试）";
     while ((int)(deadline - GetTickCount()) > 0) {
-        Sleep(3000);
+        for (int i = 0; i < 6 && !g_batchCancel; i++) Sleep(500);
+        if (g_batchCancel) { msg = "已取消"; break; }
         if (tries < 6) { cdpEval(port, js); tries++; }
         std::vector<Cookie> cookies; std::string err, note;
         if (extractCookies(port, cookies, err)) {
@@ -1309,159 +2698,215 @@ static bool batchOneContainer(const std::string& server, const std::string& key,
     }
     TerminateProcess(proc.hProcess, 0);
     CloseHandle(proc.hProcess); CloseHandle(proc.hThread);
+    stopLocalProxy();
     return ok;
 }
-// 内置浏览器逐个登录；返回 -1 表示无 WebView2，调用方回退容器
+// GUI 工作线程 -> 主线程打开/关闭内嵌 WebView（COM STA 必须主线程）
+struct WebViewReq {
+    std::string label, proxy;
+    int result = 0;
+    HANDLE done = nullptr;
+};
+static int guiOpenWebView(const std::string& label, const std::string& proxy) {
+    WebViewReq req;
+    req.label = label; req.proxy = proxy;
+    req.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!PostMessageW(g_mainWnd, WM_OPEN_WEBVIEW, 0, (LPARAM)&req)) {
+        CloseHandle(req.done);
+        return 0;
+    }
+    WaitForSingleObject(req.done, 30000);
+    CloseHandle(req.done);
+    return req.result;
+}
+static void guiCloseWebView() {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (PostMessageW(g_mainWnd, WM_CLOSE_WEBVIEW, 0, (LPARAM)done))
+        WaitForSingleObject(done, 10000);
+    CloseHandle(done);
+}
+// 内置浏览器逐个登录；返回 1 成功 / 0 失败 / -1 无 WebView2（回退容器）
+// / -2 硬错误（代理等，不回退直连）
 static int batchOneWebView(const std::string& server, const std::string& key,
                            BatchItem& it, int timeoutSec,
                            const std::string& proxy) {
     g_batchActive = true; g_batchDone = false; g_batchOk = false;
+    g_batchCookiesReady = false; g_batchNoWebView = false;
+    g_batchCookies.clear();
     g_batchMsg.clear(); g_batchEmail = it.email;
     g_batchPassword = it.password; g_batchFillTries = 0;
     g_curLabel = it.label;
     g_loginServer = server; g_loginKey = key; g_loginProxy = proxy;
     g_state = 1;
-    if (!openEmbeddedBrowser(GetModuleHandleW(nullptr), it.label, proxy)) {
+    int r = g_guiMode ? guiOpenWebView(it.label, proxy)
+                      : openEmbeddedBrowser(GetModuleHandleW(nullptr),
+                                            it.label, proxy);
+    if (r == 0) {
         g_batchActive = false; g_state = 0;
         g_batchPassword.assign(g_batchPassword.size(), 0);
-        g_batchPassword.clear();
+        g_batchPassword.clear(); g_batchEmail.clear();
         return -1;
     }
-    DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
-    while (!g_batchDone && (int)(deadline - GetTickCount()) > 0) {
-        MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&m); DispatchMessageW(&m);
-        }
-        Sleep(100);
+    if (r < 0) {
+        it.msg = g_openErr;
+        g_batchActive = false; g_state = 0;
+        g_batchPassword.assign(g_batchPassword.size(), 0);
+        g_batchPassword.clear(); g_batchEmail.clear();
+        return -2;
     }
-    bool ok = g_batchDone && g_batchOk;
-    it.msg = g_batchDone ? g_batchMsg
-        : "超时未检测到登录（" + std::to_string(timeoutSec) +
-          " 秒内未出现 hatch_sess，可能卡在验证码/Google 登录）";
-    closeWebView();
+    DWORD deadline = GetTickCount() + (DWORD)timeoutSec * 1000;
+    while (!g_batchDone && !g_batchCancel &&
+           (int)(deadline - GetTickCount()) > 0) {
+        if (g_guiMode) {
+            Sleep(100); // 主线程消息循环照常跑，窗口不卡
+        } else {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m); DispatchMessageW(&m);
+            }
+            Sleep(50);
+        }
+    }
+    bool cancelled = g_batchCancel.load();
+    bool noWv = g_batchNoWebView;
+    bool cookiesReady = g_batchCookiesReady;
+    std::vector<Cookie> cookies = g_batchCookies;
+    if (g_guiMode) guiCloseWebView(); else closeWebView();
     g_batchActive = false; g_state = 0;
     g_batchPassword.assign(g_batchPassword.size(), 0);
     g_batchPassword.clear(); g_batchEmail.clear();
+    g_batchCookies.clear();
+    if (cancelled) { it.msg = "已取消"; return 0; }
+    if (noWv && !cookiesReady) return -1;
+    if (!cookiesReady) {
+        it.msg = g_batchDone && !g_batchMsg.empty()
+            ? g_batchMsg
+            : "超时未检测到登录（" + std::to_string(timeoutSec) +
+              " 秒内没登录成功，可能卡在验证码/Google 登录，下轮会重试）";
+        return 0;
+    }
+    // 同步在本线程做（GUI 时是工作线程，不卡窗口）
+    std::string err, note;
+    bool ok = syncToServer(server, key, it.label, cookies, err, note, proxy);
+    it.msg = ok ? note + "（" + std::to_string(cookies.size()) + " 条 cookie）"
+                : err;
     return ok ? 1 : 0;
 }
 struct BatchOpts {
     int timeoutSec = 300, intervalSec = 8, retries = 1;
     std::string engine = "auto"; // auto|webview|container
     bool deleteInput = false;
+    int poolMode = 0;
+    std::string singleProxy, poolText, extractUrl;
 };
-static int runBatch(const std::string& txtPath, const std::string& server,
-                    const std::string& key, const BatchOpts& opts,
-                    const std::string& proxy = "") {
-    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-        FILE* f;
-        freopen_s(&f, "CONOUT$", "w", stdout);
-        SetConsoleOutputCP(CP_UTF8);
+static bool sleepCancelAware(int sec) {
+    for (int i = 0; i < sec * 2; i++) {
+        if (g_batchCancel) return false;
+        Sleep(500);
     }
-    ensureDir(appDataDir());
-    g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
-    if (g_statusFile.empty())
-        g_statusFile = appDataDir() + "\\batch-status.json";
-    std::string content;
-    if (txtPath == "-") { // stdin，Muse 管道传账号文本
-        char buf[8192]; size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0)
-            content.append(buf, n);
-    } else {
-        FILE* in = _wfopen(u8w(txtPath).c_str(), L"rb");
-        if (!in) { blog("✗ 打不开 txt：" + txtPath); return 1; }
-        char buf[8192]; size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
-            content.append(buf, n);
-        fclose(in);
-        if (opts.deleteInput) DeleteFileW(u8w(txtPath).c_str());
-    }
-    if (content.size() >= 3 && (unsigned char)content[0] == 0xEF)
-        content.erase(0, 3); // BOM
-    std::vector<BatchItem> items;
-    int lineNo = 0, badN = 0;
-    for (auto& rawLine : split(content, '\n')) {
-        lineNo++;
-        std::string line = trim(rawLine);
-        if (line.empty() || line[0] == '#') continue;
-        BatchItem it; it.lineNo = lineNo;
-        if (!parseBatchLine(line, it)) {
-            blog("✗ 第 " + std::to_string(lineNo) +
-                 " 行格式不对（应为 标签|邮箱|密码 或 邮箱|密码），已跳过");
-            badN++; continue;
-        }
-        bool dup = false;
-        for (auto& x : items)
-            if (x.label == it.label) { dup = true; break; }
-        if (dup) {
-            blog("… " + it.label + " 标签重复，跳过第 " +
-                 std::to_string(lineNo) + " 行");
-            continue;
-        }
-        items.push_back(it);
-    }
-    content.assign(content.size(), 0); content.clear(); // 含密码，尽快清内存
-    blog("批量上号：共 " + std::to_string(items.size()) + " 个账号，引擎 " +
-         opts.engine + "，间隔 " + std::to_string(opts.intervalSec) +
-         " 秒，失败重试 " + std::to_string(opts.retries) + " 次");
+    return !g_batchCancel.load();
+}
+// 队列核心（GUI 工作线程 / 命令行主线程共用；poolInit 已先行调用）
+static int runBatchQueue(std::vector<BatchItem>& items,
+                         const std::string& server, const std::string& key,
+                         const BatchOpts& opts, int badN) {
+    blog("批量上号：共 " + std::to_string(items.size()) + " 个账号，间隔 " +
+         std::to_string(opts.intervalSec) + " 秒，失败重试 " +
+         std::to_string(opts.retries) + " 次" +
+         (poolEnabled() ? "，每号自动分配代理（失效自动换）" : ""));
     writeBatchStatus(items, "running");
-    for (int round = 0; round <= opts.retries; round++) {
+    bool firstAttempt = true;
+    for (int round = 0; round <= opts.retries && !g_batchCancel; round++) {
         bool anyPending = false;
-        for (size_t i = 0; i < items.size(); i++) {
+        for (size_t i = 0; i < items.size() && !g_batchCancel; i++) {
             BatchItem& it = items[i];
             if (it.status == "ok") continue;
             if (round > 0 && it.status != "fail") continue;
             anyPending = true;
-            if (it.attempts > 0 || i > 0) {
-                if (opts.intervalSec > 0) Sleep(opts.intervalSec * 1000);
+            if (!firstAttempt && opts.intervalSec > 0) {
+                blog("… 间隔 " + std::to_string(opts.intervalSec) +
+                     " 秒防风控，接着下一个");
+                if (!sleepCancelAware(opts.intervalSec)) break;
             }
+            firstAttempt = false;
             it.status = "running"; it.attempts++;
+            it.msg = "处理中";
             writeBatchStatus(items, "running");
-            std::string useProxy = it.proxy.empty() ? proxy : it.proxy;
+            notifyBatchItem((int)i, it);
+            // 定代理：自带测活 / 池分配 / 提取 / 全局 / 直连
+            std::string assigned, perr;
             bool ok = false;
-            if (!it.cookieLine.empty()) {
-                std::vector<Cookie> cookies;
-                for (auto& kv : split(it.cookieLine, ';')) {
-                    kv = trim(kv);
-                    size_t eq = kv.find('=');
-                    if (eq != std::string::npos)
-                        cookies.push_back({trim(kv.substr(0, eq)),
-                                           trim(kv.substr(eq + 1)), -1});
-                }
-                std::string err, note;
-                ok = syncToServer(server, key, it.label, cookies, err, note,
-                                  useProxy);
-                it.msg = ok ? note + "（cookie 行直同步）" : err;
+            if (!resolveProxyForAccount(it.proxy, assigned, perr)) {
+                it.msg = perr;
             } else {
-                blog("… [" + std::to_string(i + 1) + "/" +
-                     std::to_string(items.size()) + "] " + it.label + " " +
-                     maskEmail(it.email) +
-                     " 打开内置浏览器登录（验证码/Google 需在窗口人工完成）");
-                int r = -1;
-                if (opts.engine != "container")
-                    r = batchOneWebView(server, key, it, opts.timeoutSec,
-                                        useProxy);
-                if (r < 0) {
-                    if (opts.engine == "webview") {
-                        it.msg = "无 WebView2 运行时/loader";
-                    } else {
-                        blog("… " + it.label + " 无内置浏览器，回退隔离容器");
-                        ok = batchOneContainer(server, key, it.label, it.email,
-                                               it.password, opts.timeoutSec,
-                                               it.msg, useProxy);
+                it.assignedProxy = assigned;
+                if (!it.cookieLine.empty()) {
+                    std::vector<Cookie> cookies;
+                    for (auto& kv : split(it.cookieLine, ';')) {
+                        kv = trim(kv);
+                        size_t eq = kv.find('=');
+                        if (eq != std::string::npos)
+                            cookies.push_back({trim(kv.substr(0, eq)),
+                                               trim(kv.substr(eq + 1)), -1});
                     }
-                } else ok = r == 1;
+                    std::string err, note;
+                    ok = syncToServer(server, key, it.label, cookies, err,
+                                      note, assigned);
+                    it.msg = ok ? note + "（cookie 行直同步）" : err;
+                } else {
+                    std::string proxyNote;
+                    if (!assigned.empty()) {
+                        ProxySpec sp; std::string e;
+                        if (parseProxy(assigned, sp, e))
+                            proxyNote = "，代理 " + proxyDisplay(sp);
+                    }
+                    blog("… [" + std::to_string(i + 1) + "/" +
+                         std::to_string(items.size()) + "] " + it.label + " " +
+                         maskEmail(it.email) +
+                         " 打开内置浏览器登录（验证码/Google 需在窗口人工完成）" +
+                         proxyNote);
+                    int r = -1;
+                    if (opts.engine != "container")
+                        r = batchOneWebView(server, key, it, opts.timeoutSec,
+                                            assigned);
+                    if (r < 0 && r != -2) {
+                        if (opts.engine == "webview") {
+                            it.msg = "内置浏览器打不开（系统可能缺 WebView2 运行时），装好 Edge/WebView2 后重试";
+                        } else {
+                            blog("… " + it.label +
+                                 " 无内置浏览器，回退隔离容器（外部 Edge/Chrome 窗口）");
+                            if (g_guiMode)
+                                setBrowserTitle("已回退隔离容器 · " + it.label);
+                            ok = batchOneContainer(server, key, it.label,
+                                                   it.email, it.password,
+                                                   opts.timeoutSec, it.msg,
+                                                   assigned);
+                        }
+                    } else ok = r == 1;
+                }
             }
             it.status = ok ? "ok" : "fail";
             blog(std::string(ok ? "✓ " : "✗ ") + it.label + " " + it.msg);
             writeBatchStatus(items, "running");
+            notifyBatchItem((int)i, it);
         }
         if (!anyPending) break;
         bool allOk = true;
         for (auto& it : items) if (it.status != "ok") allOk = false;
         if (allOk) break;
-        if (round < opts.retries)
-            blog("… 本轮有失败，间隔后重试失败号");
+        if (round < opts.retries && !g_batchCancel)
+            blog("… 本轮有失败，间隔后重试失败号（代理会重新分配）");
+    }
+    if (g_batchCancel) {
+        for (size_t i = 0; i < items.size(); i++) {
+            if (items[i].status == "pending" ||
+                items[i].status == "running") {
+                items[i].status = "fail";
+                items[i].msg = "已取消";
+                notifyBatchItem((int)i, items[i]);
+            }
+        }
+        blog("… 批量队列已取消");
     }
     int okN = 0, failN = badN;
     for (auto& it : items) {
@@ -1472,8 +2917,53 @@ static int runBatch(const std::string& txtPath, const std::string& server,
     writeBatchStatus(items, "done");
     blog("完成：成功 " + std::to_string(okN) + "，失败 " +
          std::to_string(failN) + "。状态文件：" + g_statusFile);
-    if (g_log) fclose(g_log);
     return failN > 125 ? 125 : failN;
+}
+// 命令行批量入口（Muse 操控；终端输出可接受）
+static int runBatch(const std::string& txtPath, const std::string& server,
+                    const std::string& key, const BatchOpts& opts) {
+    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+        FILE* f;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+    ensureDir(appDataDir());
+    g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
+    if (g_statusFile.empty())
+        g_statusFile = appDataDir() + "\\batch-status.json";
+    std::string content;
+    if (txtPath == "-") {
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0)
+            content.append(buf, n);
+    } else {
+        FILE* in = _wfopen(u8w(txtPath).c_str(), L"rb");
+        if (!in) { blog("✗ 打不开账号文件：" + txtPath + "，检查路径后重试"); return 1; }
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+            content.append(buf, n);
+        fclose(in);
+        if (opts.deleteInput) DeleteFileW(u8w(txtPath).c_str());
+    }
+    std::vector<BatchItem> items; int badN = 0;
+    parseBatchContent(content, items, badN);
+    content.assign(content.size(), 0); content.clear();
+    poolInit(opts.poolMode, opts.singleProxy, opts.poolText, opts.extractUrl);
+    int rc = runBatchQueue(items, server, key, opts, badN);
+    if (g_log) { fclose(g_log); g_log = nullptr; }
+    return rc;
+}
+// GUI 批量工作线程（同进程同窗口，日志进日志区 + batch.log）
+static void guiBatchWorker(std::vector<BatchItem> items, int badN,
+                           std::string server, std::string key,
+                           BatchOpts opts) {
+    ensureDir(appDataDir());
+    if (!g_log) g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
+    if (g_statusFile.empty())
+        g_statusFile = appDataDir() + "\\batch-status.json";
+    int failN = runBatchQueue(items, server, key, opts, badN);
+    if (g_log) { fclose(g_log); g_log = nullptr; }
+    PostMessageW(g_mainWnd, WM_BATCH_DONE, (WPARAM)failN, 0);
 }
 static int printBatchStatus() {
     if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
@@ -1492,40 +2982,302 @@ static int printBatchStatus() {
     return 0;
 }
 
+
 // ------------------------------------------------------------ 窗口
-// 白色卡片主题：浅灰底 + 白卡 + 蓝主按钮；原生控件，不嵌 webview。
+// 单窗口暗色主题：深灰底 + 橙色强调（与工作台一致），控件自绘统一。
+// 左侧面板：配置/操作/账号列表/日志；右侧内嵌 WebView2 登录区。
+#define WM_POOL_STATUS (WM_APP + 13)
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 static HFONT makeFont(int px, int weight) {
     return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH, L"Microsoft YaHei UI");
 }
-// GUI 批量：选文件或粘贴剪贴板文本，另起本 exe --batch 队列进程。
-// server/key/proxy 先存 config.json，命令行不带密钥；粘贴文本落临时文件
-// 并传 --delete-input，批量进程读完即删，密码不进日志。
-static void spawnBatch(const std::string& txtPath, bool deleteInput) {
-    std::string server = normalizeServer(getText(g_server));
-    std::string key = trimCopy(getText(g_key));
-    std::string proxy = trimCopy(getText(g_proxy));
-    if (server.empty() || key.empty()) {
-        SetWindowTextW(g_status, u8w("批量上号要先填服务地址和 API Key。").c_str());
+static HFONT g_font = nullptr, g_smallFont = nullptr, g_titleFont = nullptr,
+             g_monoFont = nullptr;
+static std::vector<std::pair<HWND, int>> g_fontControls; // 0正文 1小 2标题 3等宽
+static void applyFonts() {
+    if (g_font) DeleteObject(g_font);
+    if (g_smallFont) DeleteObject(g_smallFont);
+    if (g_titleFont) DeleteObject(g_titleFont);
+    if (g_monoFont) DeleteObject(g_monoFont);
+    g_font = makeFont(15, FW_NORMAL);
+    g_smallFont = makeFont(13, FW_NORMAL);
+    g_titleFont = makeFont(23, FW_SEMIBOLD);
+    g_monoFont = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    for (auto& [h, kind] : g_fontControls) {
+        HFONT f = kind == 2 ? g_titleFont : kind == 1 ? g_smallFont
+                : kind == 3 ? g_monoFont : g_font;
+        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
+    }
+}
+static void logLine(const std::string& s) {
+    if (g_guiMode && g_mainWnd) {
+        auto* p = new std::wstring(u8w(s));
+        if (!PostMessageW(g_mainWnd, WM_LOG, 0, (LPARAM)p)) delete p;
+    } else {
+        printf("%s\n", s.c_str()); fflush(stdout);
+    }
+}
+static void setBrowserTitle(const std::string& s) {
+    if (!g_guiMode || !g_mainWnd) return;
+    auto* p = new std::wstring(u8w(s));
+    if (!PostMessageW(g_mainWnd, WM_BROWSER_TITLE, 0, (LPARAM)p)) delete p;
+}
+static void poolStatusPost() {
+    if (g_guiMode && g_mainWnd) PostMessageW(g_mainWnd, WM_POOL_STATUS, 0, 0);
+}
+// 代理三来源的界面状态（与 config.json 同步）
+static int g_proxyMode = 0;
+static std::string g_cfgProxy, g_cfgProxyPool, g_cfgProxyExtract;
+static HWND g_title, g_subtitle, g_lblServer, g_lblKey, g_lblLabel;
+static HWND g_proxyLabel, g_lblList, g_lblLog, g_poolStatus;
+static std::vector<RECT> g_frameRects; // 输入框/列表/日志的描边框
+static void layoutMain();
+static Config gatherUiConfig() {
+    Config c;
+    c.server = normalizeServer(getText(g_server));
+    c.key = trimCopy(getText(g_key));
+    c.proxy = g_cfgProxy;
+    c.proxyPool = g_cfgProxyPool;
+    c.proxyExtract = g_cfgProxyExtract;
+    c.proxyMode = g_proxyMode;
+    std::string cur = getText(g_proxy);
+    if (g_proxyMode == 0) c.proxy = trimCopy(cur.substr(0, cur.find('\n')));
+    else if (g_proxyMode == 1) {
+        std::string norm;
+        for (size_t i = 0; i < cur.size(); i++) {
+            if (cur[i] == '\r') continue;
+            norm += cur[i];
+        }
+        c.proxyPool = norm;
+    }
+    else c.proxyExtract = trimCopy(cur.substr(0, cur.find('\n')));
+    g_cfgProxy = c.proxy;
+    g_cfgProxyPool = c.proxyPool;
+    g_cfgProxyExtract = c.proxyExtract;
+    return c;
+}
+static const char* proxyModeLabel(int mode) {
+    return mode == 1 ? "代理池（一行一个，自动去重、测活、逐号分配）"
+         : mode == 2 ? "提取链接（访问一次取一个 ip:端口，失效自动再取）"
+                     : "代理地址（可选，登录走代理并绑定到账号）";
+}
+static const char* proxyTestLabel(int mode) {
+    return mode == 1 ? "池测活" : mode == 2 ? "提取测试" : "测试代理";
+}
+static void refreshPoolStatus() {
+    if (!g_poolStatus) return;
+    std::string s;
+    if (g_proxyMode == 0) {
+        s = trimCopy(g_cfgProxy).empty() ? "未配置代理（直连）"
+                                         : "单个代理，所有账号共用";
+    } else {
+        std::lock_guard<std::mutex> lk(g_pool.mu);
+        s = "池中待分配 " + std::to_string(g_pool.items.size()) +
+            " · 已分配 " + std::to_string(g_pool.used.size()) +
+            " · 已失效 " + std::to_string(g_pool.deadCount);
+    }
+    SetWindowTextW(g_poolStatus, u8w(s).c_str());
+}
+static void applyProxyMode(int mode, bool saveCurrent) {
+    if (saveCurrent) gatherUiConfig(); // 先把当前编辑内容存回对应字段
+    g_proxyMode = mode;
+    SetWindowTextW(g_proxyLabel, u8w(proxyModeLabel(mode)).c_str());
+    SetWindowTextW(g_testProxy, u8w(proxyTestLabel(mode)).c_str());
+    std::string text = mode == 1 ? g_cfgProxyPool
+                     : mode == 2 ? g_cfgProxyExtract : g_cfgProxy;
+    if (mode == 1) { // 多行编辑框需要 CRLF 换行
+        std::string disp;
+        for (char ch : text) {
+            if (ch == '\n') disp += "\r\n";
+            else if (ch != '\r') disp += ch;
+        }
+        text = disp;
+    }
+    SetWindowTextW(g_proxy, u8w(text).c_str());
+    SendMessageW(g_proxy, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
+        (LPARAM)u8w(mode == 1 ? "socks5://用户:密码@IP:端口（一行一个）"
+                    : mode == 2 ? "https://代理商提取API链接"
+                                : "socks5://用户:密码@IP:端口").c_str());
+    for (int i = 0; i < 3; i++)
+        if (g_modeBtn[i]) InvalidateRect(g_modeBtn[i], nullptr, TRUE);
+    refreshPoolStatus();
+    layoutMain();
+}
+// ------------------------------------------------------------ 账号列表
+static std::wstring listRowText(const ListRow& r) {
+    std::string s = r.label;
+    if (!r.email.empty()) s += "  " + maskEmail(r.email);
+    std::string st = r.status == "running" ? "登录中"
+                   : r.status == "ok" ? "成功"
+                   : r.status == "fail" ? "失败" : "待处理";
+    s += "  · " + st;
+    if (!r.msg.empty() && r.status != "pending") s += "：" + r.msg;
+    return u8w(s);
+}
+static void refreshList() {
+    if (!g_list) return;
+    int top = (int)SendMessageW(g_list, LB_GETTOPINDEX, 0, 0);
+    SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g_listRows.size(); i++) {
+        std::wstring t = listRowText(g_listRows[i]);
+        SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)t.c_str());
+    }
+    if (top > 0) SendMessageW(g_list, LB_SETTOPINDEX, top, 0);
+    SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_list, nullptr, TRUE);
+}
+static int upsertListRow(const std::string& label, const std::string& email,
+                         const std::string& status, const std::string& msg) {
+    for (size_t i = 0; i < g_listRows.size(); i++) {
+        if (g_listRows[i].label == label) {
+            if (!email.empty()) g_listRows[i].email = email;
+            g_listRows[i].status = status;
+            g_listRows[i].msg = msg;
+            refreshList();
+            return (int)i;
+        }
+    }
+    g_listRows.push_back({label, email, status, msg});
+    refreshList();
+    return (int)g_listRows.size() - 1;
+}
+// ------------------------------------------------------------ 布局
+static void moveCtl(HWND h, int x, int y, int w, int hh) {
+    if (h) MoveWindow(h, x, y, w, hh, TRUE);
+}
+static void layoutMain() {
+    if (!g_mainWnd || !g_server) return;
+    RECT rc; GetClientRect(g_mainWnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    int margin = S(12);
+    int leftW = S(408);
+    int x = margin + S(16);
+    int cw = leftW - S(32);
+    int y = S(16);
+    g_frameRects.clear();
+    auto frame = [&](int fx, int fy, int fw, int fh) {
+        g_frameRects.push_back({fx - 1, fy - 1, fx + fw + 1, fy + fh + 1});
+    };
+    moveCtl(g_title, x, y, cw, S(32)); y += S(33);
+    moveCtl(g_subtitle, x, y, cw, S(20)); y += S(25);
+    moveCtl(g_lblServer, x, y, cw, S(20)); y += S(22);
+    moveCtl(g_server, x, y, cw, S(36)); frame(x, y, cw, S(36)); y += S(44);
+    moveCtl(g_lblKey, x, y, cw, S(20)); y += S(22);
+    moveCtl(g_key, x, y, cw - S(76), S(36)); frame(x, y, cw - S(76), S(36));
+    moveCtl(g_show, x + cw - S(68), y, S(68), S(36)); y += S(44);
+    moveCtl(g_lblLabel, x, y, cw, S(20)); y += S(22);
+    moveCtl(g_label, x, y, cw, S(36)); frame(x, y, cw, S(36)); y += S(44);
+    moveCtl(g_proxyLabel, x, y, cw, S(20)); y += S(22);
+    int modeW = (cw - S(16)) / 3;
+    for (int i = 0; i < 3; i++)
+        moveCtl(g_modeBtn[i], x + i * (modeW + S(8)), y, modeW, S(30));
+    y += S(36);
+    int proxyH = g_proxyMode == 1 ? S(78) : S(36);
+    moveCtl(g_proxy, x, y, cw, proxyH); frame(x, y, cw, proxyH);
+    y += proxyH + S(8);
+    moveCtl(g_testProxy, x, y, S(104), S(32));
+    moveCtl(g_poolStatus, x + S(112), y + S(5), cw - S(112), S(22));
+    y += S(40);
+    moveCtl(g_btn, x, y, cw, S(46)); y += S(54);
+    int bw = (cw - S(16)) / 3;
+    moveCtl(g_test, x, y, bw, S(36));
+    moveCtl(g_open, x + bw + S(8), y, bw, S(36));
+    moveCtl(g_cancel, x + (bw + S(8)) * 2, y, bw, S(36));
+    y += S(44);
+    int hw = (cw - S(8)) / 2;
+    moveCtl(g_batchFile, x, y, hw, S(36));
+    moveCtl(g_batchPaste, x + hw + S(8), y, hw, S(36));
+    y += S(44);
+    moveCtl(g_status, x, y, cw, S(36)); y += S(42);
+    // 剩余高度分给账号列表与日志区
+    int remain = H - margin - y - S(44); // 两个小标题
+    if (remain < S(120)) remain = S(120);
+    int listH = remain * 42 / 100;
+    int logH = remain - listH;
+    moveCtl(g_lblList, x, y, cw, S(20)); y += S(22);
+    moveCtl(g_list, x, y, cw, listH); frame(x, y, cw, listH); y += listH + S(8);
+    moveCtl(g_lblLog, x, y, cw, S(20)); y += S(22);
+    moveCtl(g_logEdit, x, y, cw, logH); frame(x, y, cw, logH);
+    // 右侧：标题 + 内嵌浏览器区域（Bounds 跟随 WM_SIZE）
+    int rx = margin + leftW + S(12);
+    int rw = W - rx - margin;
+    if (rw < S(200)) rw = S(200);
+    moveCtl(g_browserTitle, rx + S(4), S(16), rw, S(24));
+    if (g_browserHost)
+        MoveWindow(g_browserHost, rx, S(46), rw, H - S(46) - margin, TRUE);
+    InvalidateRect(g_mainWnd, nullptr, TRUE);
+}
+// ------------------------------------------------------------ GUI 批量入口
+static void startGuiBatch(const std::string& content,
+                          const std::string& sourceDesc) {
+    if (g_guiBatchRunning || g_state != 0 || g_proxyTestRunning) {
+        SetWindowTextW(g_status, u8w("正在处理中，先完成或取消当前任务再批量。").c_str());
         return;
     }
-    saveConfig(server, key, proxy);
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --batch \"" +
-        u8w(txtPath) + L"\"" + (deleteInput ? L" --delete-input" : L"");
-    STARTUPINFOW si{}; si.cb = sizeof(si);
-    PROCESS_INFORMATION proc{};
-    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE,
-                       CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &proc)) {
-        CloseHandle(proc.hProcess); CloseHandle(proc.hThread);
-        SetWindowTextW(g_status, u8w("批量队列已启动：逐个开内置浏览器登录，"
-            "进度看弹出的控制台窗口，失败会自动跳过并重试。").c_str());
-    } else {
-        SetWindowTextW(g_status, u8w("✗ 批量进程启动失败。").c_str());
+    std::string server = normalizeServer(getText(g_server));
+    std::string key = trimCopy(getText(g_key));
+    if (server.empty() || key.empty()) {
+        SetWindowTextW(g_status, u8w("批量上号要先填服务地址和 API Key。").c_str());
+        SetFocus(server.empty() ? g_server : g_key);
+        return;
     }
+    Config cfg = gatherUiConfig();
+    cfg.server = server; cfg.key = key;
+    if (cfg.proxyMode == 1 && trimCopy(cfg.proxyPool).empty()) {
+        SetWindowTextW(g_status, u8w("代理池是空的：粘贴多行代理，或切到「单个代理」。").c_str());
+        return;
+    }
+    if (cfg.proxyMode == 2 && trimCopy(cfg.proxyExtract).empty()) {
+        SetWindowTextW(g_status, u8w("先填提取链接，或切到「单个代理」。").c_str());
+        return;
+    }
+    SetWindowTextW(g_server, u8w(server).c_str());
+    saveConfig(cfg);
+    ensureDir(appDataDir());
+    if (!g_log) g_log = _wfopen(u8w(appDataDir() + "\\batch.log").c_str(), L"a");
+    std::vector<BatchItem> items; int badN = 0;
+    parseBatchContent(content, items, badN);
+    if (items.empty()) {
+        if (g_log) { fclose(g_log); g_log = nullptr; }
+        SetWindowTextW(g_status,
+            u8w("没解析到账号：一行一个，格式 标签|邮箱|密码 或 邮箱|密码。").c_str());
+        logLine("✗ 批量文本没解析到账号，检查格式（一行一个：标签|邮箱|密码）");
+        return;
+    }
+    g_listRows.clear();
+    for (auto& it : items)
+        g_listRows.push_back({it.label, it.email, "pending", ""});
+    refreshList();
+    if (cfg.proxyMode == 2 && g_pool.mode == 2 &&
+        g_pool.extractUrl == trimCopy(cfg.proxyExtract) &&
+        !g_pool.items.empty()) {
+        blog("… 使用提取测试时留下的代理继续分配");
+    } else {
+        poolInit(cfg.proxyMode, cfg.proxy, cfg.proxyPool, cfg.proxyExtract);
+    }
+    BatchOpts opts;
+    opts.poolMode = cfg.proxyMode;
+    opts.singleProxy = cfg.proxy;
+    opts.poolText = cfg.proxyPool;
+    opts.extractUrl = cfg.proxyExtract;
+    g_guiBatchRunning = true;
+    g_batchCancel = false;
+    lockInputs(true);
+    EnableWindow(g_btn, FALSE);
+    SetWindowTextW(g_btn, u8w("批量上号中…").c_str());
+    EnableWindow(g_cancel, TRUE);
+    SetWindowTextW(g_status, u8w("批量队列运行中：逐个在右侧登录同步，进度看账号列表和日志。").c_str());
+    setPlaceholder("批量上号中",
+        "正在逐个登录同步，账号列表和日志区实时更新进度。\n"
+        "需要验证码/Google 登录时，在右侧窗口人工完成即可。");
+    logLine("… 批量上号启动（" + sourceDesc + "），共 " +
+            std::to_string(items.size()) + " 个账号");
+    std::thread(guiBatchWorker, items, badN, server, key, opts).detach();
 }
 static void onBatchFile() {
     wchar_t path[MAX_PATH] = {};
@@ -1535,7 +3287,17 @@ static void onBatchFile() {
     ofn.lpstrFile = path; ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"选择账号文本（一行一个：标签|邮箱|密码）";
-    if (GetOpenFileNameW(&ofn)) spawnBatch(wu8(path), false);
+    if (!GetOpenFileNameW(&ofn)) return;
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) {
+        SetWindowTextW(g_status, u8w("✗ 打不开这个文件，换一个账号文本再试。").c_str());
+        return;
+    }
+    std::string content; char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, n);
+    fclose(f);
+    startGuiBatch(content, "文件");
+    content.assign(content.size(), 0);
 }
 static void onBatchPaste() {
     if (!OpenClipboard(g_mainWnd)) return;
@@ -1550,42 +3312,82 @@ static void onBatchPaste() {
         SetWindowTextW(g_status, u8w("剪贴板是空的：先复制账号文本（一行一个）再点粘贴批量。").c_str());
         return;
     }
-    ensureDir(appDataDir());
-    std::string tmp = appDataDir() + "\\batch-input.txt";
-    FILE* f = _wfopen(u8w(tmp).c_str(), L"wb");
-    if (!f) {
-        SetWindowTextW(g_status, u8w("✗ 临时文件写失败。").c_str());
-        return;
-    }
-    fwrite(text.c_str(), 1, text.size(), f); fclose(f);
+    startGuiBatch(text, "剪贴板粘贴");
     text.assign(text.size(), 0);
-    spawnBatch(tmp, true);
 }
+// ------------------------------------------------------------ 自动更新检查
+static bool versionNewer(const std::string& remote, const std::string& local) {
+    auto parse = [](std::string v) {
+        std::vector<int> out;
+        if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v = v.substr(1);
+        size_t i = 0;
+        while (i <= v.size()) {
+            size_t j = v.find('.', i);
+            out.push_back(atoi(v.substr(i, j == std::string::npos
+                                               ? j : j - i).c_str()));
+            if (j == std::string::npos) break;
+            i = j + 1;
+        }
+        return out;
+    };
+    auto a = parse(remote), b = parse(local);
+    for (size_t i = 0; i < std::max(a.size(), b.size()); i++) {
+        int x = i < a.size() ? a[i] : 0, y = i < b.size() ? b[i] : 0;
+        if (x != y) return x > y;
+    }
+    return false;
+}
+static void checkForUpdate() {
+    // 后台查 GitHub Release，有新版提示下载，不强制；失败静默
+    std::thread([]() {
+        std::string resp, err;
+        if (!httpGetUrl("https://api.github.com/repos/textxin886/"
+                        "muse2api-integrator/releases/latest", resp, err))
+            return;
+        bool f1, f2;
+        std::string tag = jsonStr(resp, "tag_name", f1);
+        std::string url = jsonStr(resp, "html_url", f2);
+        if (!f1 || tag.empty() || !versionNewer(tag, kAppVersion)) return;
+        if (!f2 || url.empty())
+            url = "https://github.com/textxin886/muse2api-integrator/releases";
+        auto* p = new std::wstring(u8w(tag + "|" + url));
+        if (!PostMessageW(g_mainWnd, WM_UPDATE_AVAIL, 0, (LPARAM)p)) delete p;
+    }).detach();
+}
+// ------------------------------------------------------------ 自绘控件
 static void drawButton(DRAWITEMSTRUCT* d) {
     HDC dc = d->hDC; RECT r = d->rcItem;
     bool primary = d->CtlID == 100;
+    bool modeBtn = d->CtlID >= 107 && d->CtlID <= 109;
+    bool modeSel = modeBtn && (int)d->CtlID - 107 == g_proxyMode;
     bool disabled = (d->itemState & ODS_DISABLED) != 0;
     bool pressed = (d->itemState & ODS_SELECTED) != 0;
     COLORREF fill, border, text;
     if (primary) {
-        fill = disabled ? RGB(0xA0,0xC3,0xFF) : pressed ? RGB(0x33,0x7F,0xCC)
-                                                  : RGB(0x40,0x9E,0xFF);
-        border = fill; text = RGB(255,255,255);
+        fill = disabled ? RGB(0x8A, 0x4A, 0x22)
+             : pressed ? RGB(0xD9, 0x5A, 0x12) : RGB(0xF0, 0x6A, 0x1A);
+        border = fill; text = RGB(255, 255, 255);
+    } else if (modeSel) {
+        fill = RGB(0x3A, 0x2A, 0x1E);
+        border = RGB(0xF0, 0x6A, 0x1A);
+        text = RGB(0xFF, 0xB2, 0x7A);
     } else {
-        fill = pressed ? RGB(0xE8,0xF3,0xFF) : RGB(255,255,255);
-        border = RGB(0xC9,0xCD,0xD4);
-        text = disabled ? RGB(0xC0,0xC4,0xCC)
-             : d->CtlID == 103 ? RGB(0xF5,0x3F,0x3F) : RGB(0x1F,0x23,0x29);
+        fill = pressed ? RGB(0x3A, 0x3B, 0x40) : RGB(0x2E, 0x2F, 0x33);
+        border = RGB(0x3F, 0x40, 0x46);
+        text = disabled ? RGB(0x5F, 0x64, 0x6C)
+             : d->CtlID == 103 ? RGB(0xFF, 0x7A, 0x6B)
+                               : RGB(0xE8, 0xE9, 0xEB);
     }
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(14), S(14));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(12), S(12));
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(br); DeleteObject(pen);
     wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, text);
-    HFONT f = makeFont(primary ? 16 : 14, primary ? FW_SEMIBOLD : FW_NORMAL);
+    HFONT f = makeFont(primary ? 16 : 14,
+                       primary || modeSel ? FW_SEMIBOLD : FW_NORMAL);
     HGDIOBJ of = SelectObject(dc, f);
     DrawTextW(dc, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, of); DeleteObject(f);
@@ -1594,44 +3396,136 @@ static void drawButton(DRAWITEMSTRUCT* d) {
         DrawFocusRect(dc, &fr);
     }
 }
+static void drawListRow(DRAWITEMSTRUCT* d) {
+    HDC dc = d->hDC; RECT r = d->rcItem;
+    int idx = (int)d->itemID;
+    COLORREF bg = idx % 2 ? RGB(0x26, 0x27, 0x2B) : RGB(0x23, 0x24, 0x28);
+    HBRUSH br = CreateSolidBrush(bg);
+    FillRect(dc, &r, br); DeleteObject(br);
+    if (idx < 0 || idx >= (int)g_listRows.size()) return;
+    const ListRow& row = g_listRows[idx];
+    COLORREF dot = row.status == "ok" ? RGB(0x2E, 0xCC, 0x71)
+                 : row.status == "fail" ? RGB(0xFF, 0x5A, 0x4D)
+                 : row.status == "running" ? RGB(0xF0, 0x6A, 0x1A)
+                                           : RGB(0x6B, 0x70, 0x78);
+    int cy = (r.top + r.bottom) / 2, rad = S(5);
+    HBRUSH db = CreateSolidBrush(dot);
+    HGDIOBJ ob = SelectObject(dc, db);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, r.left + S(10), cy - rad, r.left + S(10) + 2 * rad, cy + rad);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(db);
+    std::wstring text = listRowText(row);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0xE8, 0xE9, 0xEB));
+    HFONT f = makeFont(13, FW_NORMAL);
+    HGDIOBJ of = SelectObject(dc, f);
+    RECT tr = {r.left + S(28), r.top, r.right - S(8), r.bottom};
+    DrawTextW(dc, text.c_str(), -1, &tr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, of); DeleteObject(f);
+}
+static void appendLog(const std::wstring& line) {
+    if (!g_logEdit) return;
+    int len = GetWindowTextLengthW(g_logEdit);
+    if (len > 60000) { // 防日志无限涨：砍掉前一半
+        SendMessageW(g_logEdit, EM_SETSEL, 0, len / 2);
+        SendMessageW(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM)L"");
+        len = GetWindowTextLengthW(g_logEdit);
+    }
+    SendMessageW(g_logEdit, EM_SETSEL, len, len);
+    std::wstring s = line + L"\r\n";
+    SendMessageW(g_logEdit, EM_REPLACESEL, FALSE, (LPARAM)s.c_str());
+    SendMessageW(g_logEdit, EM_SCROLLCARET, 0, 0);
+}
+static COLORREF statusColorFor(const std::string& u) {
+    if (u.rfind("✓", 0) == 0) return RGB(0x2E, 0xCC, 0x71);
+    if (u.rfind("✗", 0) == 0) return RGB(0xFF, 0x5A, 0x4D);
+    if (u.rfind("…", 0) == 0) return RGB(0xFF, 0xB2, 0x7A);
+    return RGB(0x9A, 0xA0, 0xA6);
+}
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND: {
             HDC dc = (HDC)wp; RECT rc; GetClientRect(hwnd, &rc);
-            HBRUSH bg = CreateSolidBrush(RGB(0xF2,0xF3,0xF5));
+            HBRUSH bg = CreateSolidBrush(RGB(0x1A, 0x1B, 0x1E));
             FillRect(dc, &rc, bg); DeleteObject(bg);
-            // 白色卡片
-            RECT card = {S(14), S(14), rc.right - S(14), rc.bottom - S(14)};
-            HBRUSH wb = CreateSolidBrush(RGB(255,255,255));
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xE5,0xE6,0xEB));
-            HGDIOBJ ob = SelectObject(dc, wb), op = SelectObject(dc, pen);
-            RoundRect(dc, card.left, card.top, card.right, card.bottom,
-                      S(18), S(18));
+            // 左侧面板
+            RECT panel = {S(12), S(12), S(12) + S(408), rc.bottom - S(12)};
+            HBRUSH pb = CreateSolidBrush(RGB(0x20, 0x21, 0x24));
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x33, 0x34, 0x3A));
+            HGDIOBJ ob = SelectObject(dc, pb), op = SelectObject(dc, pen);
+            RoundRect(dc, panel.left, panel.top, panel.right, panel.bottom,
+                      S(16), S(16));
+            // 输入框/列表/日志描边
+            HBRUSH eb = CreateSolidBrush(RGB(0x2A, 0x2B, 0x2F));
+            SelectObject(dc, eb);
+            for (auto& fr : g_frameRects)
+                RoundRect(dc, fr.left, fr.top, fr.right, fr.bottom,
+                          S(10), S(10));
             SelectObject(dc, ob); SelectObject(dc, op);
-            DeleteObject(wb); DeleteObject(pen);
+            DeleteObject(pb); DeleteObject(eb); DeleteObject(pen);
             return 1;
         }
         case WM_CTLCOLORSTATIC: {
             HDC dc = (HDC)wp;
-            SetBkColor(dc, RGB(255,255,255));
-            int id = GetDlgCtrlID((HWND)lp);
-            COLORREF c = (HWND)lp == g_status ? g_statusColor
-                       : id == 201 ? RGB(0x1F,0x23,0x29)
-                       : RGB(0x86,0x90,0x9C);
+            SetBkMode(dc, TRANSPARENT);
+            HWND h = (HWND)lp;
+            COLORREF c = h == g_status ? g_statusColor
+                       : h == g_title ? RGB(0xF2, 0xF3, 0xF5)
+                       : h == g_browserTitle ? RGB(0xE8, 0xE9, 0xEB)
+                                             : RGB(0x9A, 0xA0, 0xA6);
             SetTextColor(dc, c);
-            static HBRUSH b = CreateSolidBrush(RGB(255,255,255));
-            return (LRESULT)b;
+            return (LRESULT)GetStockObject(NULL_BRUSH);
         }
         case WM_CTLCOLOREDIT: {
             HDC dc = (HDC)wp;
-            SetBkColor(dc, RGB(0xF7,0xF8,0xFA));
-            SetTextColor(dc, RGB(0x1F,0x23,0x29));
-            static HBRUSH b = CreateSolidBrush(RGB(0xF7,0xF8,0xFA));
+            bool isLog = (HWND)lp == g_logEdit;
+            SetBkColor(dc, isLog ? RGB(0x17, 0x18, 0x1A)
+                                 : RGB(0x2A, 0x2B, 0x2F));
+            SetTextColor(dc, isLog ? RGB(0xC9, 0xCD, 0xD4)
+                                   : RGB(0xF2, 0xF3, 0xF5));
+            static HBRUSH b1 = CreateSolidBrush(RGB(0x2A, 0x2B, 0x2F));
+            static HBRUSH b2 = CreateSolidBrush(RGB(0x17, 0x18, 0x1A));
+            return (LRESULT)(isLog ? b2 : b1);
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, RGB(0x23, 0x24, 0x28));
+            SetTextColor(dc, RGB(0xE8, 0xE9, 0xEB));
+            static HBRUSH b = CreateSolidBrush(RGB(0x23, 0x24, 0x28));
             return (LRESULT)b;
         }
-        case WM_DRAWITEM:
-            drawButton((DRAWITEMSTRUCT*)lp);
+        case WM_DRAWITEM: {
+            auto* d = (DRAWITEMSTRUCT*)lp;
+            if (d->CtlID == 300) drawListRow(d);
+            else drawButton(d);
             return TRUE;
+        }
+        case WM_MEASUREITEM: {
+            auto* m = (MEASUREITEMSTRUCT*)lp;
+            if (m->CtlID == 300) m->itemHeight = S(30);
+            return TRUE;
+        }
+        case WM_SIZE:
+            layoutMain();
+            return 0;
+        case WM_GETMINMAXINFO: {
+            auto* mmi = (MINMAXINFO*)lp;
+            mmi->ptMinTrackSize.x = S(1024);
+            mmi->ptMinTrackSize.y = S(780);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            g_dpi = HIWORD(wp);
+            if (g_dpi < 96) g_dpi = 96;
+            applyFonts();
+            RECT* r = (RECT*)lp;
+            SetWindowPos(hwnd, nullptr, r->left, r->top,
+                         r->right - r->left, r->bottom - r->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            layoutMain();
+            return 0;
+        }
         case WM_COMMAND: {
             int id = LOWORD(wp);
             if (id == 100 || id == IDOK) { if (g_state < 2) onButton(hwnd); }
@@ -1640,6 +3534,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (id == 103) onCancel();
             else if (id == 105) onBatchFile();
             else if (id == 106) onBatchPaste();
+            else if (id >= 107 && id <= 109) {
+                if (!g_guiBatchRunning && g_state == 0)
+                    applyProxyMode(id - 107, true);
+            }
+            else if (id == 110) onTestProxy(hwnd);
             else if (id == 104) {
                 g_keyVisible = !g_keyVisible;
                 SendMessageW(g_key, EM_SETPASSWORDCHAR,
@@ -1652,29 +3551,158 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SET_STATUS: {
             auto* p = (std::wstring*)lp;
             std::string u = wu8(*p);
-            g_statusColor = u.rfind("✓", 0) == 0 ? RGB(0x00,0xB4,0x2A)
-                          : u.rfind("✗", 0) == 0 ? RGB(0xF5,0x3F,0x3F)
-                          : RGB(0x4E,0x59,0x69);
+            g_statusColor = statusColorFor(u);
             SetWindowTextW(g_status, p->c_str());
             InvalidateRect(g_status, nullptr, TRUE);
+            appendLog(*p);
             delete p;
+            return 0;
+        }
+        case WM_LOG: {
+            auto* p = (std::wstring*)lp;
+            appendLog(*p);
+            delete p;
+            return 0;
+        }
+        case WM_BROWSER_TITLE: {
+            auto* p = (std::wstring*)lp;
+            if (g_browserTitle) SetWindowTextW(g_browserTitle, p->c_str());
+            delete p;
+            return 0;
+        }
+        case WM_POOL_STATUS:
+            refreshPoolStatus();
+            return 0;
+        case WM_BATCH_ITEM: {
+            auto* u = (BatchItemUpdate*)lp;
+            if (u->idx >= 0 && u->idx < (int)g_listRows.size()) {
+                g_listRows[u->idx].status = u->status;
+                g_listRows[u->idx].msg = u->msg;
+                refreshList();
+                if (u->status == "running")
+                    SendMessageW(g_list, LB_SETTOPINDEX, u->idx, 0);
+            }
+            delete u;
+            return 0;
+        }
+        case WM_BATCH_DONE: {
+            g_guiBatchRunning = false;
+            int failN = (int)wp;
+            int okN = 0;
+            for (auto& r : g_listRows) if (r.status == "ok") okN++;
+            resetIdle("");
+            std::string msg = failN == 0
+                ? "✓ 批量完成：全部 " + std::to_string(okN) + " 个账号已同步。"
+                : "批量完成：成功 " + std::to_string(okN) + "，失败 " +
+                  std::to_string(failN) + "（看列表和日志，失败原因已标明）。";
+            g_statusColor = statusColorFor(msg);
+            SetWindowTextW(g_status, u8w(msg).c_str());
+            InvalidateRect(g_status, nullptr, TRUE);
+            setPlaceholder("批量完成",
+                "成功 " + std::to_string(okN) + " 个，失败 " +
+                std::to_string(failN) + " 个。\n"
+                "失败的看左侧列表和日志区原因，改好后可再次批量。");
+            setBrowserTitle("内置浏览器 · muse.ai");
+            refreshPoolStatus();
+            return 0;
+        }
+        case WM_OPEN_WEBVIEW: {
+            auto* req = (WebViewReq*)lp;
+            req->result = openEmbeddedBrowser(GetModuleHandleW(nullptr),
+                                              req->label, req->proxy);
+            SetEvent(req->done);
+            return 0;
+        }
+        case WM_CLOSE_WEBVIEW: {
+            closeWebView();
+            if (g_guiBatchRunning)
+                setPlaceholder("批量上号中",
+                    "正在处理下一个账号，进度看左侧列表和日志区。");
+            if (lp) SetEvent((HANDLE)lp);
+            return 0;
+        }
+        case WM_SINGLE_PROXY_DONE: {
+            auto* res = (SingleProxyResult*)lp;
+            bool cancelled = g_singleAllocCancel.load();
+            g_singleAllocPendingFwd = false;
+            if (!cancelled) {
+                if (res->ok) {
+                    openLoginWithProxy(res->label, res->proxy);
+                } else {
+                    upsertListRow(res->label, "", "fail", res->err);
+                    g_statusColor = statusColorFor("✗");
+                    SetWindowTextW(g_status, u8w("✗ " + res->err).c_str());
+                    InvalidateRect(g_status, nullptr, TRUE);
+                    logLine("✗ " + res->label + "：" + res->err);
+                    resetIdle("");
+                }
+            }
+            delete res;
             return 0;
         }
         case WM_TEST_DONE:
             EnableWindow(g_test, TRUE);
             SetWindowTextW(g_test, u8w("测试连接").c_str());
             return 0;
+        case WM_PROXY_DONE:
+            g_proxyTestRunning = false;
+            EnableWindow(g_testProxy, TRUE);
+            SetWindowTextW(g_testProxy, u8w(proxyTestLabel(g_proxyMode)).c_str());
+            refreshPoolStatus();
+            return 0;
         case WM_SYNC_DONE: {
-            std::wstring cur; int n = GetWindowTextLengthW(g_status);
-            cur.resize(n + 1); GetWindowTextW(g_status, &cur[0], n + 1);
-            std::string u = wu8(cur);
-            g_statusColor = u.rfind("✓", 0) == 0 ? RGB(0x00,0xB4,0x2A)
-                          : RGB(0xF5,0x3F,0x3F);
+            std::string u = getText(g_status);
+            g_statusColor = statusColorFor(u);
             InvalidateRect(g_status, nullptr, TRUE);
+            bool ok = u.rfind("✓", 0) == 0;
+            upsertListRow(g_curLabel, "", ok ? "ok" : "fail",
+                          ok ? "已同步" : u);
             if (g_useWebView || g_browserWnd) closeWebView();
+            setPlaceholder("内置浏览器",
+                "在左侧填好服务地址和 API Key，点「登录并同步」，\n"
+                "这里会打开 muse.ai 登录页，登录后自动同步到账号池。");
+            setBrowserTitle("内置浏览器 · muse.ai");
             resetIdle("");
             return 0;
         }
+        case WM_UPDATE_AVAIL: {
+            auto* p = (std::wstring*)lp;
+            std::string s = wu8(*p);
+            delete p;
+            size_t bar = s.find('|');
+            std::string tag = s.substr(0, bar);
+            std::string url = bar == std::string::npos ? "" : s.substr(bar + 1);
+            logLine("… 发现新版 " + tag + "（当前 " + kAppVersion +
+                    "），下载页：" + url);
+            if (MessageBoxW(hwnd,
+                    u8w("发现新版 " + tag + "（当前 " + kAppVersion +
+                        "）。\n打开下载页吗？不更新也能继续用。").c_str(),
+                    u8w("Muse 账号登录器").c_str(),
+                    MB_YESNO | MB_ICONINFORMATION) == IDYES &&
+                !url.empty())
+                ShellExecuteW(nullptr, L"open", u8w(url).c_str(), nullptr,
+                              nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        case WM_CLOSE:
+            if (g_guiBatchRunning && !g_batchCancel) {
+                onCancel();
+                logLine("… 已请求取消批量队列；再点一次关闭可强制退出");
+                return 0;
+            }
+            if (g_singleAllocPendingFwd) {
+                g_singleAllocCancel = true;
+                g_singleAllocPendingFwd = false;
+            }
+            if (g_useWebView || g_browserWnd) closeWebView();
+            if (g_proc.hProcess) {
+                TerminateProcess(g_proc.hProcess, 0);
+                CloseHandle(g_proc.hProcess); CloseHandle(g_proc.hThread);
+                g_proc = {};
+            }
+            stopLocalProxy();
+            DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -1685,12 +3713,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // WebView2 需要 STA
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
-    {   // 命令行批量模式
+    {   // 命令行批量/状态模式（Muse 操控）
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         Config cfg = loadConfig();
-        std::string txt, server = cfg.server, key = cfg.key, proxy = cfg.proxy;
-        BatchOpts opts; bool batch = false, statusOnly = false;
+        std::string txt, server = cfg.server, key = cfg.key;
+        BatchOpts opts;
+        opts.poolMode = cfg.proxyMode;
+        opts.singleProxy = cfg.proxy;
+        opts.poolText = cfg.proxyPool;
+        opts.extractUrl = cfg.proxyExtract;
+        bool batch = false, statusOnly = false;
         for (int i = 1; argv && i < argc; i++) {
             std::string a = wu8(argv[i]);
             auto next = [&]() { return i + 1 < argc ? wu8(argv[++i]) : std::string(); };
@@ -1704,15 +3737,33 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
             else if (a == "--engine") opts.engine = next();
             else if (a == "--status-file") g_statusFile = next();
             else if (a == "--delete-input") opts.deleteInput = true;
-            else if (a == "--proxy") proxy = next();
+            else if (a == "--proxy") {
+                opts.singleProxy = next();
+                opts.poolMode = 0;
+            } else if (a == "--proxy-pool") {
+                std::string path = next();
+                FILE* f = _wfopen(u8w(path).c_str(), L"rb");
+                if (f) {
+                    char buf[8192]; size_t n;
+                    opts.poolText.clear();
+                    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+                        opts.poolText.append(buf, n);
+                    fclose(f);
+                }
+                opts.poolMode = 1;
+            } else if (a == "--proxy-extract") {
+                opts.extractUrl = next();
+                opts.poolMode = 2;
+            }
         }
         if (opts.timeoutSec <= 0) opts.timeoutSec = 300;
         if (opts.intervalSec < 0) opts.intervalSec = 0;
         if (opts.retries < 0) opts.retries = 0;
         if (statusOnly) return printBatchStatus();
-        if (batch) return runBatch(txt, normalizeServer(server), key, opts, proxy);
+        if (batch) return runBatch(txt, normalizeServer(server), key, opts);
     }
-    // DPI 自适应：高分屏不糊（动态加载，旧系统自动降级）
+    // GUI 单窗口（冷启动不初始化 WebView2，首次登录才延迟加载）
+    g_guiMode = true;
     if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
         using Fn = BOOL(WINAPI*)(HANDLE);
         if (auto fn = (Fn)GetProcAddress(u32, "SetProcessDpiAwarenessContext"))
@@ -1728,83 +3779,126 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     wc.lpfnWndProc = WndProc; wc.hInstance = hi;
     wc.lpszClassName = L"MuseLogin";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    wc.hbrBackground = CreateSolidBrush(RGB(0x1A, 0x1B, 0x1E));
     RegisterClassW(&wc);
-    const int W = 480, H = 640;
+    // 右侧内嵌浏览器区域的窗口类（与 openEmbeddedBrowser 共用）
+    WNDCLASSW bc{};
+    bc.lpfnWndProc = BrowserWndProc; bc.hInstance = hi;
+    bc.lpszClassName = L"MuseLoginBrowser";
+    bc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    bc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));
+    bc.hbrBackground = CreateSolidBrush(RGB(0x23, 0x24, 0x28));
+    RegisterClassW(&bc);
+    const int W = 1280, H = 820;
     RECT wr = {0, 0, S(W), S(H)};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRect(&wr, style, FALSE);
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
     int y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-    HWND hwnd = CreateWindowExW(0, L"MuseLogin", u8w("Muse 账号登录器").c_str(),
-        style, x, y, ww, wh, nullptr, nullptr, hi, nullptr);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    HWND hwnd = CreateWindowExW(0, L"MuseLogin",
+        u8w("Muse 账号登录器").c_str(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, ww, wh,
+        nullptr, nullptr, hi, nullptr);
     g_mainWnd = hwnd;
-    HFONT font = makeFont(15, FW_NORMAL);
-    HFONT small = makeFont(13, FW_NORMAL);
-    HFONT titleFont = makeFont(23, FW_SEMIBOLD);
-    const int X = 38, CW = W - 76; // 卡内左右边距 / 内容宽
-    auto label = [&](const char* t, int yy, int id, HFONT f) {
-        HWND h = CreateWindowExW(0, L"STATIC", u8w(t).c_str(),
-            WS_CHILD | WS_VISIBLE, S(X), S(yy), S(CW), S(22),
-            hwnd, (HMENU)(INT_PTR)id, hi, nullptr);
-        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
+    Config cfg = loadConfig();
+    g_cfgProxy = cfg.proxy;
+    g_cfgProxyPool = cfg.proxyPool;
+    g_cfgProxyExtract = cfg.proxyExtract;
+    g_proxyMode = cfg.proxyMode;
+    auto addCtl = [&](HWND h, int kind) {
+        g_fontControls.push_back({h, kind});
         return h;
     };
-    auto edit = [&](const char* t, int yy, bool pwd, const char* cue,
-                    int w = -1) {
-        HWND h = CreateWindowExW(0, L"EDIT", u8w(t).c_str(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL |
-            (pwd ? ES_PASSWORD : 0),
-            S(X), S(yy), S(w < 0 ? CW : w), S(38), hwnd, nullptr, hi, nullptr);
-        SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+    auto label = [&](const char* t, int kind = 1) {
+        HWND h = CreateWindowExW(0, L"STATIC", u8w(t).c_str(),
+            WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, hi, nullptr);
+        return addCtl(h, kind);
+    };
+    auto edit = [&](const std::string& t, bool pwd, const char* cue,
+                    bool multiline = false) {
+        DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+                      (pwd ? ES_PASSWORD : 0) |
+                      (multiline ? (ES_MULTILINE | ES_AUTOVSCROLL |
+                                    WS_VSCROLL | ES_WANTRETURN) : 0);
+        HWND h = CreateWindowExW(0, L"EDIT", u8w(t).c_str(), style,
+            0, 0, 10, 10, hwnd, nullptr, hi, nullptr);
+        addCtl(h, 0);
         SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(S(10), S(10)));
         if (cue) SendMessageW(h, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
                               (LPARAM)u8w(cue).c_str());
         return h;
     };
-    auto button = [&](const char* t, int xx, int yy, int w, int h, int id) {
+    auto button = [&](const char* t, int id) {
         HWND b = CreateWindowExW(0, L"BUTTON", u8w(t).c_str(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            S(xx), S(yy), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, hi, nullptr);
-        SendMessageW(b, WM_SETFONT, (WPARAM)font, TRUE);
-        return b;
+            0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)id, hi, nullptr);
+        return addCtl(b, 0);
     };
-    Config cfg = loadConfig();
-    label("Muse 账号登录器", 34, 201, titleFont);
-    label("内置浏览器登录 muse.ai，自动同步到工作台账号池", 68, 202, small);
-    label("服务地址", 108, 203, small);
-    g_server = edit(cfg.server.c_str(), 132, false,
-                    "http://127.0.0.1:18610 或你的域名");
-    label("API Key（工作台管理密钥）", 186, 203, small);
-    g_key = edit(cfg.key.c_str(), 210, true, "首次运行控制台打印的管理密钥",
-                 CW - 76);
-    g_show = button("显示", X + CW - 68, 210, 68, 38, 104);
-    label("账号标签（留空自动生成，同标签覆盖更新）", 264, 203, small);
-    g_label = edit("", 288, false, "如 muse-01");
-    label("代理地址（可选，新账号同步后自动绑定）", 342, 203, small);
-    g_proxy = edit(cfg.proxy.c_str(), 366, false,
-                   "socks5://用户:密码@主机:端口");
-    g_btn = button("登录并同步", X, 424, CW, 48, 100);
-    int bw = (CW - 16) / 3;
-    g_test = button("测试连接", X, 484, bw, 38, 101);
-    g_open = button("打开工作台", X + bw + 8, 484, bw, 38, 102);
-    g_cancel = button("取消登录", X + (bw + 8) * 2, 484, bw, 38, 103);
+    g_title = label("Muse 账号登录器", 2);
+    g_subtitle = label("右侧内置浏览器登录 muse.ai，自动同步到工作台账号池");
+    g_lblServer = label("服务地址");
+    g_server = edit(cfg.server, false, "http://127.0.0.1:18610 或你的域名");
+    g_lblKey = label("API Key（工作台管理密钥）");
+    g_key = edit(cfg.key, true, "首次运行控制台打印的管理密钥");
+    g_show = button("显示", 104);
+    g_lblLabel = label("账号标签（留空自动生成，同标签覆盖更新）");
+    g_label = edit("", false, "如 muse-01");
+    g_proxyLabel = label(proxyModeLabel(g_proxyMode));
+    g_modeBtn[0] = button("单个代理", 107);
+    g_modeBtn[1] = button("文本代理池", 108);
+    g_modeBtn[2] = button("提取链接", 109);
+    g_proxy = edit("", false, nullptr, true);
+    g_testProxy = button(proxyTestLabel(g_proxyMode), 110);
+    g_poolStatus = label("");
+    g_btn = button("登录并同步", 100);
+    g_test = button("测试连接", 101);
+    g_open = button("打开工作台", 102);
+    g_cancel = button("取消", 103);
     EnableWindow(g_cancel, FALSE);
-    int hw = (CW - 8) / 2;
-    g_batchFile = button("批量文件上号", X, 532, hw, 38, 105);
-    g_batchPaste = button("粘贴批量上号", X + hw + 8, 532, hw, 38, 106);
-    g_status = CreateWindowExW(0, L"STATIC",
-        u8w("填好点「登录并同步」；配置会保存在 exe 同目录 config.json。").c_str(),
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        S(X), S(580), S(CW), S(42), hwnd, nullptr, hi, nullptr);
-    SendMessageW(g_status, WM_SETFONT, (WPARAM)small, TRUE);
+    g_batchFile = button("批量文件上号", 105);
+    g_batchPaste = button("粘贴批量上号", 106);
+    g_status = label("填好点「登录并同步」；配置保存在 exe 同目录 config.json。");
+    g_lblList = label("账号列表");
+    g_list = CreateWindowExW(0, L"LISTBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY,
+        0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)300, hi, nullptr);
+    addCtl(g_list, 1);
+    SendMessageW(g_list, LB_SETITEMHEIGHT, 0, S(30));
+    g_lblLog = label("日志");
+    g_logEdit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)301, hi, nullptr);
+    addCtl(g_logEdit, 3);
+    SendMessageW(g_logEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(S(8), S(8)));
+    g_browserTitle = label("内置浏览器 · muse.ai", 0);
+    g_browserHost = CreateWindowExW(0, L"MuseLoginBrowser", L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0, 0, 10, 10, hwnd, nullptr, hi, nullptr);
+    applyFonts();
+    applyProxyMode(g_proxyMode, false);
+    layoutMain();
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+    logLine(std::string("Muse 账号登录器 v") + kAppVersion +
+            " 已启动：左侧配置，右侧内置浏览器登录；批量逐号自动分配代理。");
+    checkForUpdate(); // 后台查新版，不阻塞启动
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(hwnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        HWND focus = GetFocus();
+        bool inTextArea = focus == g_logEdit || focus == g_list ||
+                          focus == g_proxy;
+        if (inTextArea && m.message == WM_KEYDOWN && m.wParam == VK_RETURN) {
+            TranslateMessage(&m); DispatchMessageW(&m);
+        } else if (!IsDialogMessageW(hwnd, &m)) {
+            TranslateMessage(&m); DispatchMessageW(&m);
+        }
     }
     return 0;
 }

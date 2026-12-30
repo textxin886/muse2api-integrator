@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 与工作台一致的暗色配色：深灰底 + 橙色强调 -->
+<resources>
+    <color name="bg">#16171C</color>
+    <color name="card">#23242A</color>
+    <color name="card_border">#34363F</color>
+    <color name="accent">#F5A623</color>
+    <color name="accent_dark">#D97706</color>
+    <color name="text_primary">#ECEEF2</color>
+    <color name="text_muted">#9AA0AD</color>
+    <color name="danger">#F56C6C</color>
+    <color name="ok">#7BD88A</color>
+    <color name="ic_launcher_background">#16171C</color>
+</resources>
