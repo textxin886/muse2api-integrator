@@ -126,14 +126,20 @@ def build_account_login(out: Path, platform: str):
     Release 不再单独发上号器 zip，用户解压绿色包即可在根目录找到。"""
     if platform != "windows":
         return
-    src = ROOT / "launcher" / "account-login" / "main.cpp"
+    here = ROOT / "launcher" / "account-login"
+    src = here / "main.cpp"
     dst = out / "Muse账号登录器.exe"
     zig = shutil.which("zig")
     if zig:
+        # 图标/版本信息走 app.rc（相对路径，在 here 下编）；ole32=WebView2 COM，
+        # comdlg32=批量文件选择框，缺了链接期 undefined symbol
+        res = here / "app.res"
+        subprocess.run([zig, "rc", "/c", "65001", "/I", ".", "app.rc", "app.res"],
+                       cwd=here, check=True)
         subprocess.run([zig, "c++", "-target", "x86_64-windows-gnu", "-O2",
-                        "-std=c++17", "-o", str(dst), str(src),
+                        "-std=c++17", "-o", str(dst), str(src), str(res),
                         "-lws2_32", "-lwinhttp", "-lshell32", "-lgdi32",
-                        "-luser32", "-lkernel32",
+                        "-luser32", "-lkernel32", "-lole32", "-lcomdlg32",
                         "-Wl,--subsystem,windows", "-static"], check=True)
     else:
         print("[build] 无 zig，跳过上号器 exe（CI 上构建）")
