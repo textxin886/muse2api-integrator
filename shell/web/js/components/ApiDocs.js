@@ -8,6 +8,8 @@ export default {
     key: (() => { try { return localStorage.getItem("wb_api_key") || ""; } catch { return ""; } })(),
     tryBody: {}, tryPath: {}, resp: {}, busy: {},
   }),
+  mounted() { addEventListener("scroll", this.onScroll, { passive: true }); },
+  unmounted() { removeEventListener("scroll", this.onScroll); clearTimeout(this._jumpFix); },
   computed: {
     groups() {
       return [
@@ -105,27 +107,49 @@ export default {
     jump(g, e) { const k = this.id(g, e);
       this.open = { [k]: true }; this.cur = k;
       this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : "";
-      this._jumpUntil = Date.now() + 800;  // 平滑滚动期间别让滚动监听改高亮
-      this.$nextTick(() => {
+      this._jumpUntil = Date.now() + 1200;  // 平滑滚动期间别让滚动监听改高亮
+      this.$nextTick(() => requestAnimationFrame(() => {
         // getElementById 用原始 id，不能 CSS.escape（转义后查不到元素，二级侧栏点了不滚）
-        const box = this.$refs.main, el = document.getElementById("ep-" + k);
+        const el = document.getElementById("ep-" + k);
         if (!el) return;
-        const scrollable = box && box.scrollHeight > box.clientHeight + 4
-          && getComputedStyle(box).overflowY !== "visible";
-        if (scrollable) {
-          const top = box.scrollTop + el.getBoundingClientRect().top
-            - box.getBoundingClientRect().top - 12;
-          box.scrollTo({ top, behavior: "smooth" });
-        } else {  // 窄屏 ad-main 不内滚，整页滚动定位
-          el.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-      }); },
+        this.scrollEpToTop(el, "smooth");
+        // 服务器真实布局下平滑滚动可能被外层容器/重排打断，停在文档顶部：
+        // 动画结束后校正一次，没到顶就瞬时定位兜底
+        clearTimeout(this._jumpFix);
+        this._jumpFix = setTimeout(() => {
+          if (this.cur !== k) return;
+          const top = el.getBoundingClientRect().top;
+          const boxTop = Math.max(this.$refs.main?.getBoundingClientRect().top ?? 0, 0);
+          if (Math.abs(top - boxTop - 12) > 60) this.scrollEpToTop(el, "auto");
+        }, 550);
+      })); },
+    scrollEpToTop(el, behavior) {
+      // 真实滚动容器随布局变：宽屏 ad-main 内滚，窄屏整页滚，
+      // 服务器外壳下还可能多一层祖先容器。沿祖先链逐个可滚容器定位，
+      // 不假设只有 ad-main 一个容器。
+      const chain = [];
+      for (let n = el.parentElement; n; n = n.parentElement) {
+        const oy = getComputedStyle(n).overflowY;
+        if ((oy === "auto" || oy === "scroll" || oy === "overlay")
+            && n.scrollHeight > n.clientHeight + 4) chain.push(n);
+      }
+      const doc = document.scrollingElement;
+      if (doc && doc.scrollHeight > doc.clientHeight + 4 && !chain.includes(doc)) chain.push(doc);
+      if (!chain.length) { el.scrollIntoView({ behavior, block: "start" }); return; }
+      chain.forEach((box, i) => {
+        const isDoc = box === doc;
+        const boxTop = isDoc ? 0 : box.getBoundingClientRect().top;
+        const top = box.scrollTop + el.getBoundingClientRect().top - boxTop - 12;
+        // 最内层平滑，其余瞬时，避免嵌套平滑互相打断
+        box.scrollTo({ top, behavior: i === 0 ? behavior : "auto" });
+      });
+    },
     onScroll() {  // 手动滚动时二级侧栏高亮跟随当前章节
       if (Date.now() < (this._jumpUntil || 0) || this._spyRaf) return;
       this._spyRaf = requestAnimationFrame(() => {
         this._spyRaf = 0;
         const box = this.$refs.main; if (!box) return;
-        const line = box.getBoundingClientRect().top + 80;
+        const line = Math.max(box.getBoundingClientRect().top, 0) + 80;
         let best = "";
         for (const g of this.groups) for (const e of g.eps) {
           const el = document.getElementById("ep-" + this.id(g, e));
