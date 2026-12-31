@@ -33,7 +33,8 @@ import type { AppConfig } from "../config.js";
 import { ExternalChannels, channelKeys, forwardExternal, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
-import { checkUpdate, applyUpdate } from "../updater.js";
+import { checkUpdate, applyUpdate, deployStampHead } from "../updater.js";
+import { LOGIN_EXE_NAME, loginExeBytes } from "../login-download.js";
 import { buildVersion, rewriteModuleImports, stampIndexHtml } from "../asset-version.js";
 import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
@@ -528,6 +529,17 @@ export function registerCoreRoutes(
   app.post("/api/cleanup/run", async () => ({
     ok: true, cleaned: 0, note: "Node 版未启用旁聊自动清理，未删除任何内容",
   }));
+  app.get("/api/downloads/account-login", async (req, reply) => {
+    if (!auth.authedOrKey(req.headers))
+      throw new HttpError(401, "请先登录工作台再下载登录器");
+    const exe = await loginExeBytes(config.rootDir, config.dataDir);
+    return reply
+      .type("application/octet-stream")
+      .header("content-length", String(exe.length))
+      .header("content-disposition",
+        `attachment; filename="muse-account-login.exe"; filename*=UTF-8''${encodeURIComponent(LOGIN_EXE_NAME)}`)
+      .send(exe);
+  });
   app.get("/api/update/check", async () => checkUpdate(config.rootDir));
   app.post("/api/update/apply", async () => applyUpdate(config.rootDir));
 
@@ -630,7 +642,6 @@ const NOT_IMPLEMENTED: Array<[string, RegExp]> = [
   ["POST", /^\/api\/console\/groups\/[^/]+\/(clear|task)$/],
   ["GET", /^\/api\/console\/tasks(\/[^/]+)?$/],
   // 任务 / 媒体 / 台账 / 清理 / 设置 / 更新 / 下载 / 协议透传
-  ["GET", /^\/api\/downloads\/account-login$/],
   ["GET", /^\/api\/protocol\/[^/]+\/(sessions|fs|approvals|spaces)$/],
   ["POST", /^\/api\/canvas-pro\/restart$/],
   // admin 写 / 对外接口
@@ -923,16 +934,19 @@ const NO_STORE_EXT = new Set([
   ".woff", ".woff2", ".html",
 ]);
 
-// 构建号进程内缓存：部署/热更新都会重启进程，重启即换新戳。
+// 构建号每次现读部署戳（读小文件便宜）：进程没真重启/戳后写时也不报旧版。
+// 无戳走内容哈希较贵，单独缓存。
 const buildVerCache = new Map<string, string>();
 function assetVersion(ctx: CoreContext): string {
+  const stamp = deployStampHead(ctx.config.rootDir);
+  if (stamp) return stamp;
   const key = ctx.config.rootDir + "|" + ctx.config.webDir;
-  let ver = buildVerCache.get(key);
-  if (!ver) {
-    ver = buildVersion(ctx.config.rootDir, ctx.config.webDir);
-    buildVerCache.set(key, ver);
+  let hit = buildVerCache.get(key);
+  if (!hit) {
+    hit = buildVersion(ctx.config.rootDir, ctx.config.webDir);
+    buildVerCache.set(key, hit);
   }
-  return ver;
+  return hit;
 }
 
 // 压缩缓存：vendor 大文件同步 brotli 默认最高质量单请求可达十余秒且阻塞

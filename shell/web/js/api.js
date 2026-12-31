@@ -145,7 +145,7 @@ export async function downloadLogin() {
     throw new Error(`下载失败（HTTP ${r.status}），请确认已登录且文件存在`);
   const a = document.createElement("a");
   a.href = URL.createObjectURL(await r.blob());
-  a.download = "Muse账号登录器.zip";
+  a.download = "Muse账号登录器.exe";
   document.body.appendChild(a); a.click(); a.remove();
   // 立刻 revoke 会让部分浏览器取消下载，延后释放
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);

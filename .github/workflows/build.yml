@@ -107,12 +107,16 @@ jobs:
       - name: Stage standalone exe asset (ascii name, GitHub mangles CJK asset names)
         if: matrix.platform == 'windows'
         shell: bash
-        run: cp "dist/muse2api-green-windows/北晨工作台.exe" dist/beichen-workbench.exe
+        run: |
+          cp "dist/muse2api-green-windows/北晨工作台.exe" dist/beichen-workbench.exe
+          cp "dist/muse2api-green-windows/Muse账号登录器.exe" dist/muse-account-login.exe
       - uses: actions/upload-artifact@v4
         if: matrix.platform == 'windows'
         with:
           name: beichen-workbench-exe
-          path: dist/beichen-workbench.exe
+          path: |
+            dist/beichen-workbench.exe
+            dist/muse-account-login.exe
           if-no-files-found: error
 
   android-workbench:
