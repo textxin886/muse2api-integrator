@@ -4,14 +4,14 @@
 出处与 LICENSE 见 vendor/THIRD_PARTY_NOTICES.md（packaging/install_canvas.py 生成））。不 fork、不改上游
 dist 产物；主题靠反代注入 CSS 变量，渠道靠它自己的 /api/channels 补缺写入。
 
-为什么是「独立端口反代」而不是挂 /canvas-pro/* 子路径：
-上游前端资源与 API 全是绝对路径（/assets、/api、/mcp、/events），挂子路径
-必然错位；路径重写要改 HTML/JS 产物字符串，上游一升级就碎。独立端口方案
-路径原样透传，代价是部署时要多放行一个端口（默认 18611），且 shell 若走
-https 反代、画布端口是 http，iframe 会被浏览器拦混合内容——入口页会明说
-并给出直达链接。canvas 本体只绑 127.0.0.1:<内网端口>（默认 17372，避开
-shell 18610 与上游默认 17371），永不直接对外；对外只有本模块的反代端口，
-每个连接先过工作台登录会话或管理密钥，未授权 401。
+入口走「同源根路径代理」：上游前端资源与 API 全是绝对路径（/assets、
+/api/storage、/events 等），挂 /canvas-pro/* 子路径必然错位；但这些根路径
+与工作台自有路由不冲突（工作台页面走 hash 路由、API 在 /api/<自有>），
+所以 shell 直接在同源下代理画布拥有的根路径（/create、/canvas、/assets
+文件、/api/storage 等，清单见 SAME_ORIGIN_*），https 域名下点开即达、
+无混合内容、不需额外放行端口。独立端口反代（默认 18611）保留作直达/
+MCP 备用通道。canvas 本体只绑 127.0.0.1:<内网端口>（默认 17372），
+永不直接对外；每个连接先过工作台登录会话或管理密钥，未授权 401。
 
 反代是原始 TCP 透传（改写 Host/Origin、剥掉 Cookie/管理密钥再转发），
 所以 WS（/events、/api/storage/events）Upgrade 与 SSE 流式都原样通过、
@@ -46,7 +46,9 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from api import auth
@@ -96,9 +98,14 @@ THEME_CSS = """
 --sidebar-ring:oklch(0.76 0.15 75)!important}
 body{background:#16171c}
 """.strip()
+HOME_SHIM = ("<script>document.addEventListener('click',function(e){"
+             "var a=e.target.closest&&e.target.closest('a[href=\"/\"]');"
+             "if(a){e.preventDefault();location.href='/create';}},true);"
+             "</script>")
 THEME_INJECT = ("<!-- muse2api canvas-pro theme (self-written, "
                 "upstream: basketikun/infinite-canvas MIT) -->"
-                f"<style id=\"muse2api-canvas-theme\">{THEME_CSS}</style>")
+                f"<style id=\"muse2api-canvas-theme\">{THEME_CSS}</style>"
+                + HOME_SHIM)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -307,6 +314,7 @@ class CanvasProManager:
             "channel_preset": self.channel_preset,
             "data_dir": str(self.data_dir),
             "legacy_canvas": "/#/canvas",
+            "same_origin_entry": "/create",
             "license": "MIT · Copyright (c) 2026 basketikun",
         }
 
@@ -754,6 +762,210 @@ async def canvas_pro_page(request: Request):
         return FileResponse(page, media_type="text/html",
                             headers={"Cache-Control": "no-store"})
     return JSONResponse({"detail": "canvas-pro 入口页缺失"}, status_code=500)
+
+
+# ---------- 同源根路径代理（https 域名下点开即达） ----------
+# 画布拥有的根路径清单：页面路由 + API 前缀 + 静态目录。与工作台自有
+# 路由核对无冲突（/mcp 是工作台 MCP，画布 MCP 走 18611 备用通道；
+# /assets/icons/* 是工作台图标，优先本地文件）。
+SAME_ORIGIN_PAGES = ("/create", "/canvas", "/assets", "/prompts",
+                     "/skills", "/extensions")
+SAME_ORIGIN_API = ("/api/storage", "/api/storage-inspection",
+                   "/api/channels", "/api/models", "/api/plugins",
+                   "/api/assets", "/api/workspace-config", "/api/network",
+                   "/api/archive", "/api/tools")
+SAME_ORIGIN_STATIC = ("/assets/", "/icons/", "/plugins/", "/agents/",
+                      "/sponsors/", "/__plugin_modules__/")
+SAME_ORIGIN_FILES = ("/logo.svg", "/config.js", "/plugin-files-sw.js")
+
+
+def _upstream_headers(request: Request) -> dict:
+    origin = f"http://127.0.0.1:{manager.internal_port}"
+    drop = {"host", "origin", "cookie", "authorization", "x-api-key",
+            "connection", "keep-alive", "content-length",
+            "accept-encoding", "if-none-match", "if-modified-since"}
+    out = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in drop:
+            continue
+        if lk == "referer":
+            x = urlsplit(v)
+            v = origin + (x.path or "/") + (f"?{x.query}" if x.query else "")
+        out[k] = v
+    out["Host"] = f"127.0.0.1:{manager.internal_port}"
+    if "origin" in request.headers:
+        out["Origin"] = origin
+    out["Accept-Encoding"] = "identity"
+    return out
+
+
+async def _same_origin_proxy(request: Request, path: str):
+    if not _authed(request):
+        return JSONResponse(
+            {"detail": "请先用管理密码登录工作台，或携带管理密钥"},
+            status_code=401)
+    if not await manager._healthy_cached():
+        return JSONResponse(
+            {"detail": f"无限画布服务未就绪（{manager.state}）："
+                       f"{manager.reason or manager.last_error or '启动中'}"},
+            status_code=502)
+    target = path + (f"?{request.url.query}" if request.url.query else "")
+    cli = httpx.AsyncClient(timeout=httpx.Timeout(30, read=600),
+                            follow_redirects=False, trust_env=False)
+    try:
+        req = cli.build_request(
+            request.method, f"http://127.0.0.1:{manager.internal_port}{target}",
+            headers=_upstream_headers(request),
+            content=request.stream())
+        r = await cli.send(req, stream=True)
+    except Exception as e:
+        await cli.aclose()
+        return JSONResponse({"detail": f"无限画布反代失败：{e}"},
+                            status_code=502)
+    skip = {"content-length", "content-encoding", "transfer-encoding",
+            "connection", "keep-alive"}
+    headers = {k: v for k, v in r.headers.items() if k.lower() not in skip}
+    if "text/html" in r.headers.get("content-type", "") \
+            and r.status_code == 200:
+        body = inject_theme((await r.aread()).decode("utf-8", "replace"))
+        await r.aclose()
+        await cli.aclose()
+        return StreamingResponse(
+            iter([body.encode()]), status_code=r.status_code,
+            headers=headers, media_type="text/html; charset=utf-8")
+    return StreamingResponse(
+        r.aiter_bytes(65536), status_code=r.status_code, headers=headers,
+        background=BackgroundTask(_close_upstream, r, cli))
+
+
+async def _close_upstream(r, cli) -> None:
+    try:
+        await r.aclose()
+    finally:
+        await cli.aclose()
+
+
+def _register_same_origin() -> None:
+    methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
+
+    async def page(request: Request, rest: str = ""):
+        path = request.url.path
+        local = (WEB / path.lstrip("/")).resolve()
+        if local.is_file() and str(local).startswith(str(WEB.resolve())):
+            return FileResponse(local)  # /assets/icons/* 等工作台静态优先
+        if path == "/canvas" and request.query_params.get("embed"):
+            return FileResponse(WEB / "canvas.html", media_type="text/html",
+                                headers={"Cache-Control": "no-store"})
+        return await _same_origin_proxy(request, path)
+
+    async def api(request: Request, rest: str = ""):
+        return await _same_origin_proxy(request, request.url.path)
+
+    async def static(request: Request, rest: str = ""):
+        path = request.url.path
+        local = (WEB / path.lstrip("/")).resolve()
+        if local.is_file() and str(local).startswith(str(WEB.resolve())):
+            return FileResponse(local)  # 工作台自有静态（如 icons）优先
+        return await _same_origin_proxy(request, path)
+
+    for base in SAME_ORIGIN_PAGES:
+        router.add_api_route(base, page, methods=["GET", "HEAD"],
+                             include_in_schema=False)
+        router.add_api_route(base + "/{rest:path}", page,
+                             methods=["GET", "HEAD", "POST"],
+                             include_in_schema=False)
+    for base in SAME_ORIGIN_API:
+        router.add_api_route(base, api, methods=methods,
+                             include_in_schema=False)
+        router.add_api_route(base + "/{rest:path}", api, methods=methods,
+                             include_in_schema=False)
+    for base in SAME_ORIGIN_STATIC:
+        router.add_api_route(base + "{rest:path}", static,
+                             methods=["GET", "HEAD"],
+                             include_in_schema=False)
+    for f in SAME_ORIGIN_FILES:
+        router.add_api_route(f, static, methods=["GET", "HEAD"],
+                             include_in_schema=False)
+
+
+_register_same_origin()
+
+
+async def _ws_proxy(websocket: WebSocket, path: str) -> None:
+    cookies = dict(websocket.cookies)
+    headers = {k.lower(): v for k, v in websocket.headers.items()}
+    if not _request_authed(cookies, headers):
+        await websocket.close(code=4401)
+        return
+    if not await manager._healthy_cached():
+        await websocket.close(code=4502)
+        return
+    import websockets
+    origin = f"http://127.0.0.1:{manager.internal_port}"
+    query = websocket.url.query
+    url = (f"ws://127.0.0.1:{manager.internal_port}{path}"
+           + (f"?{query}" if query else ""))
+    try:
+        upstream = await websockets.connect(
+            url, additional_headers={"Origin": origin},
+            max_size=None, open_timeout=10)
+    except Exception:
+        await websocket.close(code=4502)
+        return
+    await websocket.accept()
+
+    async def client_to_upstream():
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+                if msg.get("bytes") is not None:
+                    await upstream.send(msg["bytes"])
+                elif msg.get("text") is not None:
+                    await upstream.send(msg["text"])
+        except Exception:
+            pass
+
+    async def upstream_to_client():
+        try:
+            async for msg in upstream:
+                if isinstance(msg, bytes):
+                    await websocket.send_bytes(msg)
+                else:
+                    await websocket.send_text(msg)
+        except Exception:
+            pass
+
+    tasks = [asyncio.create_task(client_to_upstream()),
+             asyncio.create_task(upstream_to_client())]
+    try:
+        done, pending = await asyncio.wait(
+            tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+    finally:
+        for t in tasks:
+            t.cancel()
+        try:
+            await upstream.close()
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@router.websocket("/events")
+async def canvas_events_ws(websocket: WebSocket):
+    await _ws_proxy(websocket, "/events")
+
+
+@router.websocket("/api/storage/events")
+async def canvas_storage_events_ws(websocket: WebSocket):
+    await _ws_proxy(websocket, "/api/storage/events")
 
 
 async def startup() -> None:

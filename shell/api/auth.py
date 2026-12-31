@@ -175,12 +175,23 @@ def _api_key_ok(request: Request) -> bool:
     return bool(key and given and hmac.compare_digest(given, key))
 
 
+# 无限画布同源代理的 API 前缀（与 canvas_pro.SAME_ORIGIN_API 一致）：
+# 登录会话或管理密钥任一可进，canvas_pro 内部再验一次。
+CANVAS_API_PREFIXES = ("/api/storage", "/api/storage-inspection",
+                       "/api/channels", "/api/models", "/api/plugins",
+                       "/api/assets", "/api/workspace-config",
+                       "/api/network", "/api/archive", "/api/tools",
+                       "/api/canvas-pro/")
+
+
 async def guard(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/") and path not in PUBLIC:
         if not has_password():
             return JSONResponse({"detail": "请先设置管理密码"}, status_code=401)
-        if not is_authed(request):
+        if not is_authed(request) and not (
+                path.startswith(CANVAS_API_PREFIXES)
+                and _api_key_ok(request)):
             return JSONResponse({"detail": "请先登录工作台"}, status_code=401)
     if path == "/admin" or path.startswith("/admin/"):
         # 上游管理面板也必须先用通用管理密码登录工作台；

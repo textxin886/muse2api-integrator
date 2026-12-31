@@ -90,18 +90,12 @@
       showNotice("连不上工作台服务", "状态接口请求失败：" + e.message);
       return;
     }
-    var url = location.protocol + "//" + location.hostname + ":" + st.proxy_port + "/";
+    // 同源根路径代理：https/http 都直接内嵌，不走独立端口、无混合内容
+    var url = st.same_origin_entry || "/create";
     direct.href = url; direct.style.display = "";
     if (st.available) {
       state.textContent = "已连接 · " + st.upstream +
         (st.channel_preset && st.channel_preset.indexOf("ok") === 0 ? " · 渠道已预置" : "");
-      if (location.protocol === "https:") {
-        // shell 走 https、画布反代是 http 独立端口：iframe 会被混合内容拦截
-        showNotice("画布服务已就绪，但当前是 https 访问",
-          "无限画布走独立端口 " + st.proxy_port + "（http），浏览器会拦截 https 页面内嵌 http。" +
-          "请点「新窗口直达画布」，或给画布端口也配 https 反代。直达地址：" + url);
-        return;
-      }
       if (!loaded) { frame.src = url; loaded = true; }
       notice.style.display = "none"; frame.style.display = "block";
       if (timer) { clearInterval(timer); timer = null; }

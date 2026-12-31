@@ -72,7 +72,7 @@ class MockCanvas:
 
             if path == "/health":
                 reply(200, "{}")
-            elif path == "/" and method == "GET":
+            elif method == "GET" and path in ("/", "/create", "/canvas", "/prompts"):
                 reply(200, "<html><head><title>canvas</title></head>"
                            "<body>mock-canvas</body></html>",
                       "text/html; charset=utf-8")
@@ -349,7 +349,62 @@ class EntryPageTest(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json()["proxy_port"], 18611)
             self.assertEqual(r.json()["internal_port"], 17372)
+            self.assertEqual(r.json()["same_origin_entry"], "/create")
+            self.assertNotIn("https 页面内嵌", r.text)
         tmp.cleanup()
+
+
+class SameOriginProxyTest(unittest.TestCase):
+    """同源根路径代理：https 域名下 /create 等直达画布，无混合内容。"""
+
+    def test_same_origin_pages_and_api(self):
+        import threading
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        upstream = MockCanvas()
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(
+            target=lambda: (asyncio.set_event_loop(loop),
+                            loop.run_until_complete(upstream.start()),
+                            loop.run_forever()), daemon=True)
+        thread.start()
+        for _ in range(50):
+            if upstream.server is not None:
+                break
+            import time; time.sleep(0.1)
+        mgr = canvas_pro.manager
+        old_port, old_healthy = mgr.internal_port, mgr.healthy
+        mgr.internal_port, mgr.healthy = upstream.port, True
+        mgr._health_cache = (0.0, False)
+        try:
+            with mock.patch.object(auth, "AUTH_FILE", root / "auth.json"), \
+                    mock.patch.object(auth, "SESSION_FILE", root / "s.json"):
+                auth.set_password("pw")
+                tok, _ = auth.create_session(True)
+                app = FastAPI()
+                app.include_router(canvas_pro.router)
+                client = TestClient(app, raise_server_exceptions=False)
+                self.assertEqual(client.get("/create").status_code, 401)
+                self.assertEqual(
+                    client.get("/api/storage/projects").status_code, 401)
+                client.cookies.set(auth.COOKIE, tok)
+                r = client.get("/create")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("mock-canvas", r.text)
+                self.assertIn("muse2api-canvas-theme", r.text)
+                r = client.get("/api/channels")
+                self.assertEqual(r.status_code, 200, r.text[:200])
+                self.assertIn("channels", r.json())
+                # 工作台图标优先本地文件，不被画布 /assets 代理吞掉
+                r = client.get("/assets/icons/logo.png")
+                self.assertEqual(r.status_code, 200)
+                self.assertIn("image/png", r.headers["content-type"])
+        finally:
+            mgr.internal_port, mgr.healthy = old_port, old_healthy
+            loop.call_soon_threadsafe(loop.stop)
+            tmp.cleanup()
 
 
 if __name__ == "__main__":
