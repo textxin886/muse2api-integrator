@@ -38,6 +38,31 @@
   footer{padding:6px 16px;color:var(--muted);font-size:12px;
          border-top:1px solid var(--border);background:var(--panel)}
   footer a{color:var(--muted)}
+
+  /* 画布内小助理：右侧抽屉，帮写/优化提示词 */
+  #assistant{width:340px;flex:none;display:none;flex-direction:column;gap:10px;
+    padding:14px;background:var(--panel);border-left:1px solid var(--border);
+    overflow:auto}
+  #assistant.open{display:flex}
+  #assistant h3{margin:0;font-size:15px}
+  #assistant .modes{display:flex;gap:6px}
+  #assistant .modes button{flex:1}
+  #assistant button{color:var(--text);cursor:pointer;border:1px solid var(--border);
+    border-radius:8px;padding:6px 10px;background:var(--bg);font-size:13px}
+  #assistant button.on{border-color:var(--accent);color:var(--accent)}
+  #assistant button.primary{background:var(--accent);border-color:var(--accent);
+    color:#16171c;font-weight:600}
+  #assistant button:disabled{opacity:.5;cursor:wait}
+  #assistant select,#assistant textarea{width:100%;background:var(--bg);
+    color:var(--text);border:1px solid var(--border);border-radius:8px;
+    padding:8px;font:inherit;font-size:13px}
+  #assistant textarea{resize:vertical}
+  #assistant .row{display:flex;gap:8px}
+  #assistant .row button{flex:1}
+  #assistant .hint{color:var(--muted);font-size:12px;min-height:18px}
+  header button{color:var(--text);cursor:pointer;border:1px solid var(--border);
+    border-radius:8px;padding:5px 12px;background:var(--bg);font-size:14px}
+  header button:hover{border-color:var(--accent);color:var(--accent)}
 </style>
 </head>
 <body>
@@ -45,6 +70,7 @@
   <span class="title">无限画布</span>
   <span class="sub" id="state">正在连接画布服务…</span>
   <span class="spacer"></span>
+  <button type="button" id="assistant-toggle">小助理 · 写提示词</button>
   <a href="/" >返回工作台</a>
 </header>
 <main>
@@ -57,6 +83,24 @@
       <a id="direct" href="#" target="_blank" rel="noopener" style="display:none">新窗口直达画布</a>
     </div>
   </div>
+
+  <aside id="assistant">
+    <h3>小助理 · 写提示词</h3>
+    <div class="modes">
+      <button type="button" data-mode="image" class="on">生图提示词</button>
+      <button type="button" data-mode="video">生视频提示词</button>
+      <button type="button" data-mode="polish">扩写优化</button>
+    </div>
+    <select id="assistant-model"></select>
+    <textarea id="assistant-input" rows="4" placeholder="说说你的想法，如：雨夜街道，少女撑伞"></textarea>
+    <button type="button" class="primary" id="assistant-send">生成提示词</button>
+    <textarea id="assistant-result" rows="8" placeholder="生成的提示词会出现在这里，可直接改"></textarea>
+    <div class="row">
+      <button type="button" id="assistant-copy">复制</button>
+      <button type="button" id="assistant-write">写入画布文本节点</button>
+    </div>
+    <div class="hint" id="assistant-hint"></div>
+  </aside>
 </main>
 <footer>
   无限画布由 <a href="https://www.npmjs.com/package/@basketikun/infinite-canvas"
@@ -110,6 +154,160 @@
   }
   document.getElementById("retry").addEventListener("click", check);
   check();
+})();
+</script>
+<script>
+// ---- 画布内小助理：写/优化提示词，模型取统一模型池 chat 模型 ----
+(function () {
+  var panel = document.getElementById("assistant");
+  var toggle = document.getElementById("assistant-toggle");
+  var modelSel = document.getElementById("assistant-model");
+  var input = document.getElementById("assistant-input");
+  var result = document.getElementById("assistant-result");
+  var send = document.getElementById("assistant-send");
+  var hint = document.getElementById("assistant-hint");
+  var mode = "image", modelsLoaded = false;
+  var ROLES = {
+    image: "你是生图提示词专家。把用户想法扩写成一条高质量中文生图提示词：主体、场景、构图、光影、风格、细节齐全。只输出提示词本身，不要解释。",
+    video: "你是生视频提示词专家。把用户想法扩写成一条高质量中文生视频提示词：主体动作、镜头运动、场景、光影、氛围、时长感齐全。只输出提示词本身，不要解释。",
+    polish: "你是提示词优化专家。把用户给的提示词扩写优化：补齐主体、场景、构图/镜头、光影、风格细节，保持原意。只输出优化后的提示词本身，不要解释。",
+  };
+  async function req(path, opt) {
+    var r = await fetch(path, Object.assign(
+      { credentials: "same-origin",
+        headers: { "Content-Type": "application/json" } }, opt || {}));
+    var data = {};
+    try { data = await r.json(); } catch (e) { /* 非 JSON */ }
+    if (!r.ok) throw new Error((data && (data.detail || data.message)) ||
+      ("HTTP " + r.status));
+    return data;
+  }
+  async function loadModels() {
+    if (modelsLoaded) return;
+    modelsLoaded = true;
+    try {
+      var d = await req("/api/model-pool?enabled=1");
+      var chat = (d.models || []).filter(function (m) {
+        return m.capability === "chat"; });
+      modelSel.innerHTML = "";
+      chat.forEach(function (m) {
+        var o = document.createElement("option");
+        o.value = m.id; o.textContent = m.label || m.id;
+        modelSel.appendChild(o);
+      });
+      if (!chat.length) {
+        var o = document.createElement("option");
+        o.value = "muse-spark"; o.textContent = "muse-spark";
+        modelSel.appendChild(o);
+      }
+    } catch (e) { hint.textContent = "模型池加载失败：" + e.message; }
+  }
+  toggle.addEventListener("click", function () {
+    panel.classList.toggle("open");
+    if (panel.classList.contains("open")) loadModels();
+  });
+  panel.querySelectorAll(".modes button").forEach(function (b) {
+    b.addEventListener("click", function () {
+      mode = b.dataset.mode;
+      panel.querySelectorAll(".modes button").forEach(function (x) {
+        x.classList.toggle("on", x === b); });
+    });
+  });
+  async function chat(model, text, role) {
+    if (String(model).indexOf("ext:") === 0) {
+      var r = await req("/api/external/generate", { method: "POST",
+        body: JSON.stringify({ kind: "chat", model: model,
+          prompt: text, role: role }) });
+      return r.reply || r.text || r.content || JSON.stringify(r);
+    }
+    var t = await req("/api/chat/single", { method: "POST",
+      body: JSON.stringify({ member: { name: "画布小助理", role: role },
+        message: text, history: [] }) });
+    var tid = t.task_id || t.id;
+    if (!tid || t.status !== "running")
+      return t.reply || t.text || t.content || JSON.stringify(t);
+    for (var i = 0; i < 200; i++) {
+      await new Promise(function (s) { setTimeout(s, 3000); });
+      var q = await req("/api/gen/task/" + encodeURIComponent(tid));
+      if (q.status === "done") {
+        var res = q.result || {};
+        return res.reply || res.text || res.content || JSON.stringify(res);
+      }
+      if (q.status === "failed") throw new Error(q.error || "生成失败");
+    }
+    throw new Error("生成超时");
+  }
+  send.addEventListener("click", async function () {
+    var text = input.value.trim();
+    if (!text) { hint.textContent = "先说说你的想法"; return; }
+    send.disabled = true; hint.textContent = "小助理生成中…";
+    try {
+      result.value = String(await chat(modelSel.value, text, ROLES[mode]));
+      hint.textContent = "已生成，可复制或写入画布";
+    } catch (e) { hint.textContent = "出错了：" + e.message; }
+    send.disabled = false;
+  });
+  document.getElementById("assistant-copy").addEventListener("click",
+    async function () {
+      if (!result.value.trim()) { hint.textContent = "还没有提示词"; return; }
+      try {
+        await navigator.clipboard.writeText(result.value);
+        hint.textContent = "已复制";
+      } catch (e) {
+        result.select(); document.execCommand("copy");
+        hint.textContent = "已复制";
+      }
+    });
+  // 写入画布：经本体 storage API 给当前/最近项目新建文本节点，写后刷新画布
+  document.getElementById("assistant-write").addEventListener("click",
+    async function () {
+      var text = result.value.trim();
+      if (!text) { hint.textContent = "还没有提示词"; return; }
+      hint.textContent = "写入画布中…";
+      try {
+        var list = await req("/api/storage/projects");
+        var items = Array.isArray(list) ? list :
+          (list.items || list.projects || []);
+        var frame = document.getElementById("frame");
+        var curId = "";
+        try {
+          var m = frame.contentWindow.location.pathname
+            .match(/\/canvas\/([^/]+)/);
+          if (m) curId = decodeURIComponent(m[1]);
+        } catch (e) { /* 跨源取不到则用最近项目 */ }
+        var proj = null;
+        items.forEach(function (it) {
+          var v = it.value || it;
+          if (!v || !Array.isArray(v.nodes)) return;
+          if (curId && (v.id === curId || it.key === curId)) proj = it;
+          else if (!proj || String(v.updatedAt || "") >
+            String(((proj.value || proj).updatedAt) || "")) {
+            if (!curId) proj = it;
+          }
+        });
+        if (!proj) throw new Error("画布里还没有项目，先新建一个画布项目");
+        var doc = proj.value || proj;
+        var key = proj.key || doc.id;
+        var maxY = 80;
+        doc.nodes.forEach(function (n) {
+          if (n.position && n.position.y > maxY) maxY = n.position.y;
+        });
+        doc.nodes.push({
+          id: "prompt-" + Date.now().toString(36), type: "text",
+          title: "小助理提示词",
+          position: { x: 80, y: maxY + 260 }, width: 340, height: 220,
+          metadata: { prompt: text },
+        });
+        doc.updatedAt = new Date().toISOString();
+        await req("/api/storage/projects/" + encodeURIComponent(key),
+          { method: "PUT", body: JSON.stringify(
+            { value: doc, clientId: "beichen-assistant" }) });
+        hint.textContent = "已写入文本节点，刷新画布中…";
+        frame.src = frame.src;
+      } catch (e) {
+        hint.textContent = "写入失败：" + e.message + "（可先复制粘贴）";
+      }
+    });
 })();
 </script>
 </body>
