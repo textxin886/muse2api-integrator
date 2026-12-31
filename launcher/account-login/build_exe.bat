@@ -1,21 +1,24 @@
 @echo off
 chcp 65001 >nul
 cd /d %~dp0
-echo 正在安装打包工具 PyInstaller（首次较慢）...
-python -m pip install --upgrade pyinstaller
+echo 正在构建 Muse账号登录器.exe（需要 zig）...
+powershell -ExecutionPolicy Bypass -File fetch_webview2_loader.ps1
 if errorlevel 1 (
-  echo pip 安装失败，请确认已装 Python 并勾选 Add to PATH。
+  echo WebView2Loader 获取失败，看上方报错。
   pause
   exit /b 1
 )
-echo 正在打包 Muse账号登录器.exe ...
-python -m PyInstaller --noconsole --onefile --name "Muse账号登录器" gui.py
+zig rc /c 65001 /I . app.rc app.res
 if errorlevel 1 (
-  echo 打包失败，看上方报错。
+  echo 资源编译失败。没装 zig 的话到 https://ziglang.org/download/ 下载解压并加 PATH。
   pause
   exit /b 1
 )
-echo.
-echo 打包完成：dist\Muse账号登录器.exe
-echo 把 exe 放到任意目录双击运行，config.json 和 data 会生成在 exe 同目录。
+zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse账号登录器.exe main.cpp app.res -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 -lole32 -lcomdlg32 -Wl,--subsystem,windows -static
+if errorlevel 1 (
+  echo 构建失败，看上方报错。
+  pause
+  exit /b 1
+)
+echo 构建完成：Muse账号登录器.exe（单文件、无黑窗口），config.json 生成在 exe 同目录。
 pause

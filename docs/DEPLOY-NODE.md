@@ -1,8 +1,7 @@
 # muse2api Node/Fastify 宝塔部署说明
 
-> 状态：部署准备（未部署）。本文与 `packaging/deploy-node.sh`、
-> `packaging/ecosystem.config.cjs` 只写不执行；真正上服务器、停旧
-> 进程、改 nginx 均须主人另行批准后操作。
+> 状态：代码已就绪（Python 已删除，根 package.json start 单项目形态）；
+> 真正上服务器、停旧进程、改 nginx 由部署侧按本文执行。
 > 依据：`docs/FASTIFY-MIGRATION.md` §9.2/§9.5、规格
 > `integrator/shell/docs/canvas-https-node.md`（同源代理定版）、
 > `packaging/CANVAS-PACKAGING.md`（vendor/Node 锁定口径）。
@@ -13,7 +12,8 @@
 浏览器 ──https 443──> nginx（muse-api 站点，现有证书）
                         │ proxy_pass http://127.0.0.1:18610
                         ▼
-                   Fastify（PM2 守护 muse2api）
+                   launcher（宝塔 Node 项目 npm run start 守护）
+                        ├─ Fastify 主服务 127.0.0.1:18610
                         │ 同源代理 /create /canvas /assets /api/storage …
                         │ 渠道预置（onReady 自动，见 §5）
                         ▼
@@ -31,20 +31,15 @@
 
 以下未就绪项在部署当天逐项核对，未清零不上线：
 
-1. **画布子进程守护**：Node 版代码内尚无拉起画布本体的守护
-   （`src/routes/core.ts` 状态口明说守护归模块路，
-   `POST /api/canvas-pro/restart` 仍是骨架 501）。二选一：
-   - 主代理把守护集成进后端（拉起 vendor、退让重启、关停收子进程）；
-   - 或部署侧用 PM2 双进程（本文 §3 的 ecosystem 已备好第二进程）。
-   两者只能选一，避免两个实例共用 `data/canvas-pro` 撞单进程锁。
-   渠道预置不依赖守护实现：`registerCanvas` 已挂 onReady 自动探活
-   `127.0.0.1:17372/health` 并预置，谁拉起画布都适用。
+1. **画布子进程守护**：已集成进 launcher（`npm run start` 同时拉起
+   Fastify 与画布，画布崩溃退让重启，关停收子进程）。不要再用
+   PM2 双进程同时拉画布，避免共用 `data/canvas-pro` 撞单进程锁；
+   ecosystem 双进程仅作备选形态，二选一。
 2. **executor 注入**：启动日志若出现「未注入 ctx.executor，走 mock」
    警告，说明真实协议内核未接线，聊天/生成是假数据，不得上线。
-3. **vendor 现装**：`vendor/infinite-canvas` 与（可选）`runtime/node`
-   不进 git，服务器上须先装好（§2）。Node 版 vendor 安装脚本
-   （替代 `packaging/install_canvas.py`）尚未落地前，安装这一步
-   仍借旧脚本或在本地装好后整目录上传，部署后按 §8 清理确认。
+3. **vendor 现装**：`vendor/infinite-canvas` 不进 git；launcher 首跑
+   后台自动现装（`packaging/install-canvas.mjs --system-node`），
+   也可部署时手动先装好再起项目（§2）。
 4. **重复注册警告**：画布代理的重复路由警告已根因修复；
    全量组装仍有一条 multipart content-type 解析器重复警告
    （`src/modules/index.ts` 与骨架 `app.ts` 各注册一次），
@@ -60,9 +55,10 @@
   同样要求 Node>=22，锁定参考版本 v22.24.0）。宝塔 Node 项目
   与画布共用同一 Node 即可；不用内嵌 `runtime/node` 时，
   升级 Node 不得降到 22 以下。
-- 项目目录（下称 `$ROOT`，宝塔站点/项目目录）包含：
-  `backend-node/`、`shell/web/`、`data/`、`.env`、
-  `vendor/infinite-canvas/`（现装产物）、`packaging/`。
+- 项目目录（下称 ``，宝塔 Node 项目目录，如
+  `/www/wwwroot/muse2api`）包含工程根全部代码：`package.json`
+  （start 入口）、`backend-node/`、`shell/web/`、`launcher/`、
+  `packaging/`、`data/`、`.env`；`vendor/` 首跑现装。
 - vendor 现装口径（`packaging/CANVAS-PACKAGING.md`）：
   `@basketikun/infinite-canvas@1.0.0` 作为依赖装进
   `vendor/infinite-canvas/`，入口
@@ -73,49 +69,29 @@
   （渠道、探活）不得走环境代理，确认 PM2 环境里没有把
   `HTTP_PROXY` 等指向回环劫持的设置。
 
-## 3. 进程守护（宝塔 Node / PM2）
+## 3. 进程守护（宝塔 Node 项目，单项目形态）
 
-宝塔 Node 项目二选一（推荐 A，画布守护未进代码前必须 A）：
+主人定版：通过宝塔面板添加 Node 项目，绑定 muse-api.yqtoolbox.cn。
 
-### A. PM2 双进程（ecosystem 文件）
+- 项目目录：工程根（如 `/www/wwwroot/muse2api`），根目录有
+  `package.json`，启动命令 `npm run start`，端口 18610。
+- `npm run start` = `node launcher/launcher.mjs --no-browser`：
+  首跑自动构建后端（缺 dist 时 npm ci + build）、后台现装画布
+  vendor（缺失时），同时守护 Fastify 主服务与无限画布子进程
+  （画布崩溃退让重启；后端退出则 launcher 退出，面板守护重启）。
+- 宝塔面板开守护/开机自启；域名 muse-api.yqtoolbox.cn 绑站点，
+  nginx 反代 127.0.0.1:18610（§6）。
+- 管理密钥由部署侧生成写入服务器 `.env`（`MUSE2API_KEY=`，权限
+  600，不进 git）；.env 缺失时 launcher 首跑自动生成并打印日志。
+- 备选形态：`packaging/ecosystem.config.cjs` PM2 双进程
+  （主服务+画布各一 app）。与单项目形态二选一，不要同时拉画布。
 
-`packaging/ecosystem.config.cjs` 已备好两个 app：
-
-| app | 命令 | 监听 | 说明 |
-|---|---|---|---|
-| `muse2api` | `node backend-node/dist/src/server.js` | `127.0.0.1:18610` | Fastify 主服务 |
-| `infinite-canvas` | `node vendor/.../dist/index.js serve --data-dir data/canvas-pro --port 17372` | `127.0.0.1:17372` | 画布本体 |
-
-- 宝塔 Node 项目：启动文件指向 ecosystem 或用
-  `pm2 start packaging/ecosystem.config.cjs`，工作目录 `$ROOT`，
-  开机自启（`pm2 startup` + `pm2 save` 或宝塔面板自启开关）。
-- 两进程 `autorestart: true`、日志落 `logs/`、单实例
-  （`instances: 1`，画布数据目录有单进程锁，禁止 cluster 多开）。
-- 主服务收到 SIGTERM/SIGINT 会干净退出（`src/server.ts` 已处理），
-  PM2 重启不留孤儿连接；画布进程由 PM2 独立守护，
-  主服务重启期间画布不中断，预置循环恢复后自动对齐渠道。
-- 若主代理已把画布守护集成进后端，删除 ecosystem 里的
-  `infinite-canvas` app，只留 `muse2api`，避免双拉。
-
-### B. 宝塔 Node 项目单进程
-
-守护进代码后：启动命令 `node backend-node/dist/src/server.js`
-（或在 `backend-node/` 下 `npm start`），端口 18610，
-宝塔面板开守护/自启。构建产物路径以 `backend-node/package.json`
-的 `start` 脚本为准。
-
-构建（部署机或本地构建后上传均可）：
+构建（可选，首跑自动；部署时先构建可缩短首次启动）：
 
 ```bash
-cd "$ROOT/backend-node"
-npm ci --omit=dev   # 或 npm install；dev 依赖含 tsc/tsx，构建需要
-npm run build       # tsc -> dist/src/server.js
-npm run typecheck && npm test   # 上线前本地/CI 全绿再发
+bash packaging/deploy-node.sh build   # npm ci + build + typecheck
+node packaging/install-canvas.mjs --system-node   # 预装画布 vendor
 ```
-
-> 注：`npm ci --omit=dev` 后没有 tsc 无法 build。顺序应为
-> 先 `npm ci`（含 dev）→ build → 需要瘦身再 `npm prune --omit=dev`，
-> 或本地构建好 `dist/` 连同生产 `node_modules` 一起上传。
 
 ## 4. 端口与数据目录
 
@@ -155,7 +131,7 @@ npm run typecheck && npm test   # 上线前本地/CI 全绿再发
 | `MUSE2API_HOME` | 否 | `$ROOT/data` | data 目录外置 |
 | `MUSE_ACCOUNTS_FILE` | 否 | `data/accounts.json` | 账号文件路径覆盖 |
 | `CANVAS_PRO_ENABLED` | 否 | `1` | `0` 关闭画布集成与渠道自动预置 |
-| `CANVAS_PRO_INTERNAL_PORT` | 否 | `17372` | 画布本体回环端口（改时 PM2 第二进程 `--port` 同步改） |
+| `CANVAS_PRO_INTERNAL_PORT` | 否 | `17372` | 画布本体回环端口（launcher 按此拉起子进程） |
 | `CANVAS_PRO_PROXY_PORT` | 否 | `18611` | 备用反代端口号（状态口回显；监听未实现） |
 | `SCHED_MAX_CONCURRENT` | 否 | `8` | 调度全局并发 |
 | `TZ` | 否 | — | 建议 `Asia/Shanghai` |
@@ -214,12 +190,12 @@ ss -ltnp | grep -E '18610|17372|18611' || true
 # 3. 构建与自检
 bash packaging/deploy-node.sh check   # 只读检查：Node 版本/入口/vendor/env 名
 bash packaging/deploy-node.sh build   # npm ci + build + typecheck（可选 test）
-# 4. 起进程（宝塔面板或 PM2）
-pm2 start packaging/ecosystem.config.cjs && pm2 save
+# 4. 起进程：宝塔面板添加 Node 项目（目录=工程根，启动命令
+#    npm run start，端口 18610，绑定 muse-api.yqtoolbox.cn）后启动
 # 5. 本机探活
 curl -s http://127.0.0.1:18610/api/health
 curl -s http://127.0.0.1:17372/health
-pm2 logs muse2api --lines 50   # 确认无 mock 警告、无重复注册警告、
+宝塔项目日志   # 确认无 mock 警告、无重复注册警告、
                                # 出现「渠道预置完成」
 # 6. https 验收（§9 清单逐项真测）
 ```
@@ -243,9 +219,8 @@ pm2 logs muse2api --lines 50   # 确认无 mock 警告、无重复注册警告�
 - [ ] 文件残留：旧 `venv`/site-packages、`__pycache__`、
       `runtime/python` 若还在，确认 Node 版不依赖后按主人
       批准清理；`data/` 与 `.env` 是共享数据，**不在清理范围**。
-- [ ] vendor 安装借旧脚本时：`packaging/install_canvas.py`
-      仅作安装工具使用一次，Node 版安装脚本落地后随
-      FASTIFY-MIGRATION §11 删除清单处置，不长期保留 Python 依赖。
+- [ ] vendor 现装走 Node 脚本 `packaging/install-canvas.mjs`
+      （launcher 首跑自动或手动预装），无 Python 依赖残留。
 - [ ] nginx：muse-api 站点反代目标仍为 `127.0.0.1:18610`，
       无指向旧 Python 端口/目录的残留 location。
 
@@ -270,12 +245,12 @@ pm2 logs muse2api --lines 50   # 确认无 mock 警告、无重复注册警告�
       available/running，渠道预置状态正常。
 - [ ] www、apis 两站点仍 200，未受影响。
 - [ ] 安全组未新增放行端口；外网直连 18610/17372/18611 不通。
-- [ ] PM2 重启主服务后自动恢复，画布渠道不丢失、不重复；
-      服务器重启后两进程自启（或宝塔守护拉起）。
+- [ ] 宝塔面板重启项目后自动恢复，画布渠道不丢失、不重复；
+      服务器重启后宝塔守护自启。
 
 ## 10. 回滚
 
-- 代码回滚：保留上一版发布目录/压缩包；回滚 = PM2 指向旧版
+- 代码回滚：保留上一版发布目录/压缩包；回滚 = 面板指向旧版
   `dist/`（或整目录切回）后重启，`data/`、`.env`、`vendor/`
   原样保留（数据零迁移，旧版可读同一份 data）。
 - 画布回滚：vendor 目录整包替换回上一锁定版本后重启画布进程；

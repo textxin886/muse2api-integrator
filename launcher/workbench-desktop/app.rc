@@ -1,5 +1,5 @@
 // Muse2API 工作台桌面版资源：图标 + 版本信息 + 清单
-// 版本号由 build_exe.py 生成 version.inc 注入（源头是仓库根 VERSION），
+// 版本号由 build-exe.mjs 生成 version.inc 注入（源头是仓库根 VERSION），
 // 缺省值保证单独 rc 编译也能过。
 #include <windows.h>
 #include "version.inc"

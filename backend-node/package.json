@@ -5,7 +5,7 @@
     "socks-proxy-agent": "^10.1.1",
     "ws": "^8.23.4"
   },
-  "description": "muse2api Fastify 后端（替代 Python shell，全量对齐后删 Python）",
+  "description": "muse2api Fastify 后端（Python 已删除）",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/ws": "^8.18.2",

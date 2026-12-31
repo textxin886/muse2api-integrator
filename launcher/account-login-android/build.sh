@@ -62,7 +62,7 @@ else
     if command -v unzip >/dev/null 2>&1; then
       unzip -q -o "$ZIP" -d .gradle-dist
     else
-      python3 -c "import zipfile; zipfile.ZipFile('$ZIP').extractall('.gradle-dist')"
+      (cd .gradle-dist && "$JAVA_HOME/bin/jar" xf ../$ZIP 2>/dev/null || jar xf ../$ZIP)
     fi
     chmod +x "$DIST/bin/gradle"
   fi

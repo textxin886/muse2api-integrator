@@ -5,7 +5,7 @@
 #   bash packaging/deploy-node.sh check   # 只读：Node 版本/入口/vendor/env 名/端口占用
 #   bash packaging/deploy-node.sh build   # npm ci + build + typecheck
 #   bash packaging/deploy-node.sh test    # build 后跑后端测试
-# 进程启停走宝塔面板 / PM2（packaging/ecosystem.config.cjs）人工确认。
+# 进程启停走宝塔 Node 项目（工程根 npm run start）人工确认。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -82,7 +82,7 @@ build() {
   note "npm run typecheck ..."
   (cd "$BACKEND" && npm run typecheck) || return 1
   [ -f "$BACKEND/dist/src/server.js" ] || { bad "构建后仍缺 dist/src/server.js"; return 1; }
-  note "构建完成。起进程走宝塔/PM2: pm2 start packaging/ecosystem.config.cjs"
+  note "构建完成。起进程走宝塔 Node 项目: 工程根 npm run start（端口 18610）"
 }
 
 case "$CMD" in

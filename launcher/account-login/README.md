@@ -63,26 +63,15 @@ zig rc /c 65001 app.rc app.res
 zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse账号登录器.exe main.cpp app.res -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 -lole32 -lcomdlg32 -Wl,--subsystem,windows -static
 ```
 
-图标重生成：`python make_icon.py`（需 Pillow，产物 `app.ico` 已随
-仓库提交，一般不用重跑）。`app.res` 是构建中间产物，不进 git。
+图标产物 `app.ico` 已随仓库提交（原 Python 生成脚本已删除），
+一般不用重跑；需重生成时按同设计用任意图标工具导出多尺寸 ICO。`app.res` 是构建中间产物，不进 git。
 
-## 准备
+## 准备与使用
 
-1. 复制 `config.example.json` 为 `config.json`，填服务器地址和管理密钥。
-2. 本机装有 Edge 或 Chrome，Python 3.10+。
-
-## 使用
-
-```
-python account_login.py add muse2834    # 开隔离容器，登录 muse.ai 后回终端按回车，自动同步
-python account_login.py sync muse2834   # 不开窗，无头从已有 profile 重新同步（续期/失效时用）
-python account_login.py open muse2834   # 打开该号容器看登录状态
-python account_login.py list            # 列本地账号与上次同步时间
-```
-
-每个账号的登录态保存在 `data/profiles/<label>/`。加新号就换 label 再 `add` 一次，
-不用退出任何账号。服务器上会话失效（401）时，先 `sync` 一次；
-sync 报缺 `hatch_sess` 说明本地登录也失效了，用 `add` 重新登录。
+双击 `Muse账号登录器.exe` 即全部（旧 Python 版 account_login.py/gui.py
+已删除，只留 C++ exe）：填服务地址/API Key/账号标签/代理，点「登录并同步」
+在内嵌 WebView 登录 muse.ai，检测到登录自动同步。`config.json` 首次
+同步时在 exe 同目录自动生成。服务器上会话失效（401）时重新登录同步覆盖即可。
 
 ## 安全说明
 
@@ -93,24 +82,11 @@ sync 报缺 `hatch_sess` 说明本地登录也失效了，用 `add` 重新登录
   或只在可信网络里同步。
 - 本地只记录 cookie 名字和同步时间（account-login-meta.json），不另存 cookie 值。
 
-## 可视化窗口
-
-```
-python gui.py
-```
-
-窗口里填服务器地址和管理密钥（保存到 config.json，密钥掩码显示），
-点「添加账号」输标签，弹出隔离容器登录 muse.ai，登录完点「同步选中」。
-账号列表显示本地账号与上次同步时间；「打开容器」看登录状态。
-耗时操作在后台线程跑，日志区显示进度。
-
 ## 打包 exe（Windows）
 
-PyInstaller 不能跨系统打包，exe 必须在 Windows 上生成：
-双击 `build_exe.bat`，自动装 PyInstaller 并打包，
-产物在 `dist\Muse账号登录器.exe`（单文件、无黑窗口）。
-把 exe 放任意目录双击运行，`config.json` 与 `data/`（登录态）
-生成在 exe 同目录，不要外传这个目录。
+双击 `build_exe.bat`（需 zig）：先取 WebView2Loader 嵌入，再 zig
+交叉编译，产物 `Muse账号登录器.exe`（单文件、无黑窗口）。
+绿色包构建时 CI 同样用 zig 出包并放包根目录。
 
 ## 覆盖与批量模式（2026-12-29）
 - 同步先按标签查账号池：同标签已存在则更新其 cookie（代理等设置保留，不再产生重复号），不存在才新增。此前已产生的重复号需在面板手动删多余的，之后同标签只会剩一个。

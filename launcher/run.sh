@@ -1,28 +1,15 @@
 #!/usr/bin/env bash
-# 单项目启动：自研 shell + 协议直连内核，127.0.0.1:18610（域名经 nginx 反代）。
-# 宝塔 Python 项目启动命令填：bash launcher/run.sh
+# 单项目启动（宝塔 Node 项目形态）：工程根 npm run start 等价物。
+# 宝塔 Node 项目：项目目录填工程根，启动命令 npm run start，端口 18610，
+# 域名 muse-api.yqtoolbox.cn 经 nginx 反代 127.0.0.1:18610。
+# 本脚本作兜底：bash launcher/run.sh（前台守护 Fastify + 无限画布子进程）。
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$ROOT/logs"
 [ -f "$ROOT/.env" ] && set -a && . "$ROOT/.env" && set +a
-PY="${PYTHON:-python3}"
-[ -x "/www/server/pyporject_evn/muse2api/bin/python" ] && PY="/www/server/pyporject_evn/muse2api/bin/python"
-export MUSE2API_HOST=127.0.0.1
-export MUSE2API_PORT=18610
-for _ in $(seq 1 30); do
-  "$PY" -c "
-import socket,sys
-s=socket.socket()
-try:
-    s.bind(('127.0.0.1',18610))
-except OSError:
-    sys.exit(1)
-s.close()
-" 2>/dev/null && break
-  sleep 1
-done
-cd "$ROOT/shell"
-"$PY" -m uvicorn api.main:app --host 127.0.0.1 --port 18610 --timeout-keep-alive 30 --backlog 2048 --no-access-log &
-SHELL_PID=$!
-echo "$SHELL_PID" >"$ROOT/logs/shell.pid"
-wait "$SHELL_PID"
+NODE="${NODE:-node}"
+[ -x "$ROOT/runtime/node/bin/node" ] && NODE="$ROOT/runtime/node/bin/node"
+export MUSE2API_HOST="${MUSE2API_HOST:-127.0.0.1}"
+export MUSE2API_PORT="${MUSE2API_PORT:-18610}"
+cd "$ROOT"
+exec "$NODE" launcher/launcher.mjs --no-browser --port "$MUSE2API_PORT"

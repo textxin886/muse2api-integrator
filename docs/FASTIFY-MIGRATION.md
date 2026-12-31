@@ -723,3 +723,28 @@ Fastify。顺序：先全量对齐验收（§10 阶段 0–6），再删 Python 
 
 - 旧画布删除：Fastify 版只留无限画布。`shell/web/canvas.html` 已删，首页/侧边栏旧画布入口已删，旧画布后端 `/api/canvas/*` 与 MCP 12 个 canvas_* 工具不移植（迁移矩阵相关项按删除处理），无限画布与生成/账号类 MCP 工具保留。
 - Python 删除清单不变：对齐验收后删，APK 不考虑；Docker 保留、设置页照旧、account-login 不删（保守默认，待主人拍板）。
+
+## 执行完成（2026-12-31，阶段 7 落地）
+
+主人指令「python删了吧」+ 宝塔 Node 项目部署，§11 清单已逐项执行：
+
+- 全仓 44 个 .py 全部删除（后端 17、测试 13、launcher/packaging/
+  skills 等 14），`git ls-files '*.py'` 为零，无保留例外。
+  `shell/api/`、`shell/tests/`、`shell/requirements.txt`、
+  `kernels/muse-cli/` 一并删除。
+- Node 替代：`packaging/install-canvas.mjs` / `canvas-check.mjs` /
+  `build-green.mjs`、`launcher/launcher.mjs` /
+  `reset-password.mjs`、`skills/muse-media/scripts/muse-media.mjs`、
+  workbench-desktop `build-exe.mjs` / `fetch-webview2-loader.mjs` /
+  `make-icon.mjs`；原生启动器与桌面壳 C++ 改拉包内 Node；
+  account-login 只留 C++ exe（旧 Python 版删除，图标产物保留）。
+- 无替代删除（功能暂缺，如实标注）：`launcher/cleanup_chats.py`
+  旁聊清理（待 Node 协议内核实现）、工作台 APK 构建
+  `build_apk.py`（APK 暂不考虑，CI job 停用标注）、
+  account-login 图标生成脚本（app.ico 已入库）。
+- 宝塔单项目形态：工程根 `package.json`，`npm run start` 拉起
+  Fastify 并守护画布子进程（首跑自动构建后端、现装 vendor）；
+  项目目录 /www/wwwroot/muse2api、端口 18610、绑定
+  muse-api.yqtoolbox.cn。管理密钥由部署侧生成写入服务器 .env。
+- Docker 改 Node 镜像；CI 去 Python 步骤、新增后端测试 job；
+  README/开发说明/部署文档同步 Node 口径。

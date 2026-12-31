@@ -295,7 +295,7 @@ export class AuthService {
       throw new HttpError(
         403,
         "忘记管理密码只能在本机重置：服务器上运行 " +
-          "python launcher/reset_password.py，或删 data/auth.json 后重启重新设置",
+          "node launcher/reset-password.mjs，或删 data/auth.json 后重启重新设置",
       );
     }
     const next = String(body.new ?? "");

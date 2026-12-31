@@ -1,1 +1,1 @@
-{"dependencies":[],"description":"muse2api 对话/生图/生视频/查额度 CLI，供其他 AI 调用","entry":"scripts/muse_media.py","name":"muse-media","slots":["chat","media"],"version":"0.1.0"}
+{"dependencies":[],"description":"muse2api 对话/生图/生视频/查额度 CLI，供其他 AI 调用","entry":"scripts/muse-media.mjs","name":"muse-media","slots":["chat","media"],"version":"0.1.0"}

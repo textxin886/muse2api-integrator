@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Muse2API 工作台安卓版：本地模式（手机内服务+协议直连）与连服务器两种模式。
-     版本号由 build_apk.py 按仓库根 VERSION 注入（aapt2 version-code/name），
+     版本号由构建脚本按仓库根 VERSION 注入（APK 构建已停用）（aapt2 version-code/name），
      清单里不写占位，否则会盖住注入值。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.muse2api.workbench">

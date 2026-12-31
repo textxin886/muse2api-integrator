@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 拉起自研 shell（协议直连内核）。密钥从 .env 读，不写死。
+# 后台拉起 Fastify 工作台 + 无限画布（launcher 守护两进程）。密钥从 .env 读。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$ROOT/logs" "$ROOT/data"
 [ -f "$ROOT/.env" ] && set -a && . "$ROOT/.env" && set +a
-PY="${PYTHON:-python3}"
-[ -x "$ROOT/runtime/python/bin/python" ] && PY="$ROOT/runtime/python/bin/python"
-(cd "$ROOT/shell" && nohup "$PY" -m uvicorn api.main:app \
-  --host "${SHELL_HOST:-127.0.0.1}" --port "${SHELL_PORT:-18610}" --timeout-keep-alive 30 --backlog 2048 --no-access-log \
+NODE="${NODE:-node}"
+[ -x "$ROOT/runtime/node/bin/node" ] && NODE="$ROOT/runtime/node/bin/node"
+(cd "$ROOT" && nohup "$NODE" launcher/launcher.mjs --no-browser \
+  --port "${MUSE2API_PORT:-18610}" \
   >>"$ROOT/logs/shell.log" 2>&1 & echo $! >"$ROOT/logs/shell.pid")
-echo "shell: http://${SHELL_HOST:-127.0.0.1}:${SHELL_PORT:-18610}"
+echo "muse2api: http://${MUSE2API_HOST:-127.0.0.1}:${MUSE2API_PORT:-18610}"

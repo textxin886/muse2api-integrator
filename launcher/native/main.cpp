@@ -1,4 +1,4 @@
-// 原生启动器（Win/Linux 同一份源码）：定位包目录 -> 包内 Python -> launcher/launcher.py
+// 原生启动器（Win/Linux 同一份源码）：定位包目录 -> 包内 Node -> launcher/launcher.mjs
 // Win 构建: zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse2API.exe main.cpp -static
 //           或 MSVC: cl /O2 /EHsc main.cpp /Fe:Muse2API.exe
 // Linux 构建: g++ -O2 -std=c++17 -o Muse2API main.cpp
@@ -47,23 +47,23 @@ int main(int argc, char** argv) {
 #else
         "/";
 #endif
-    std::vector<std::string> pys = {
-        root + sep + "runtime" + sep + "python" + sep +
+    std::vector<std::string> nodes = {
+        root + sep + "runtime" + sep + "node" + sep +
 #ifdef _WIN32
-            "python.exe",
+            "node.exe",
 #else
-            "bin" + sep + "python3",
+            "bin" + sep + "node",
 #endif
-        root + sep + "runtime" + sep + "python" + sep + "bin" + sep + "python",
+        root + sep + "runtime" + sep + "node" + sep + "node",
     };
-    std::string py;
-    for (auto& c : pys) if (exists(c)) { py = c; break; }
-    if (py.empty()) {
-        std::fprintf(stderr, "未找到包内 Python（runtime/python），绿色包不完整。\n");
+    std::string node;
+    for (auto& c : nodes) if (exists(c)) { node = c; break; }
+    if (node.empty()) {
+        std::fprintf(stderr, "未找到包内 Node（runtime/node），绿色包不完整。\n");
         return 1;
     }
-    std::string script = root + sep + "launcher" + sep + "launcher.py";
-    std::vector<std::string> args = {py, script};
+    std::string script = root + sep + "launcher" + sep + "launcher.mjs";
+    std::vector<std::string> args = {node, script};
     for (int i = 1; i < argc; i++) args.push_back(argv[i]);
 
 #ifdef _WIN32
@@ -84,8 +84,8 @@ int main(int argc, char** argv) {
     std::vector<char*> cargs;
     for (auto& a : args) cargs.push_back(a.data());
     cargs.push_back(nullptr);
-    execv(py.c_str(), cargs.data());
-    std::perror("exec python");
+    execv(node.c_str(), cargs.data());
+    std::perror("exec node");
     return 1;
 #endif
 }

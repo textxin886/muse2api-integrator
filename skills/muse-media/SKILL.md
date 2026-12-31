@@ -18,20 +18,20 @@ export MUSE2API_KEY=<密钥>
 
 ## 命令用法
 
-脚本纯 Python 标准库，无需安装依赖：
+脚本纯 Node 标准库（Node>=22），无需安装依赖：
 
 ```bash
 # 查额度：账号总数/可用数、每号周已用%、重置日、额外额度、24h 视频数、冷却状态（JSON）
-python3 scripts/muse_media.py quota
+node scripts/muse-media.mjs quota
 
 # 对话（模型 muse-spark，纯文本输出）
-python3 scripts/muse_media.py chat "用三句话介绍 FastAPI"
+node scripts/muse-media.mjs chat "用三句话介绍 Fastify"
 
 # 文生图（模型 muse-image；--size 画幅 16:9/9:16/1:1 等；--out 下载保存）
-python3 scripts/muse_media.py image "一只猫坐在窗台上，阳光" --size 16:9 --out cat.webp
+node scripts/muse-media.mjs image "一只猫坐在窗台上，阳光" --size 16:9 --out cat.webp
 
 # 文生视频（模型 muse-video-2.0；时长 4-30 秒超出自动收紧；创建任务后自动轮询并下载）
-python3 scripts/muse_media.py video "金色枫叶在微风中飘落" --duration 10 --ratio 16:9 --out leaf.mp4
+node scripts/muse-media.mjs video "金色枫叶在微风中飘落" --duration 10 --ratio 16:9 --out leaf.mp4
 ```
 
 ## 返回格式

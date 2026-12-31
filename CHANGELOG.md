@@ -3,6 +3,7 @@
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
 ## 未发布
+- 后端全量迁 Node/Fastify 并删除 Python（工程内零 .py）：宝塔 Node 项目单项目形态（工程根 npm run start，端口 18610，launcher 守护后端+无限画布）；绿色包只带 Node 运行时；旧画布删除只留无限画布；工作台 APK 暂时不考虑、构建停用；旁聊清理待 Node 实现后恢复
 - 工作台 APK 本地模式：手机内跑协议内核+账号池+画布/聊天，不连服务器，账号 cookie 存手机本地，内嵌 WebView 上号，每号/全局 S5·HTTP 代理，生图生视频直连，额度冷却换号；与连服务器模式同一 APK 双入口
 - 构建流水线统一：只维护一套代码，编译全走 GitHub Actions（push main 编译验证全部产物、打 tag 发 Release），Windows/Linux 绿色包、工作台 APK、安卓上号器 APK 全 CI 出，不再本地编译
 

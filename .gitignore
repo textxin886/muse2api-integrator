@@ -1,6 +1,5 @@
 # 内核本体不进仓库（用户面板/启动器下载）
 upstream/
-venv-cleanup/
 # 数据与密钥
 data/*
 !data/.gitkeep
@@ -16,8 +15,6 @@ launcher/account-login/config.json
 launcher/account-login/data/
 *.zip
 *.exe
-__pycache__/
-*.pyc
 
 # 工作台桌面版/安卓版构建产物与签名（绝不进仓库）
 webview2_loader_bytes.h
@@ -25,8 +22,10 @@ app.res
 *.keystore
 *.apk
 launcher/workbench-android/build/
+launcher/account-login-android/.gradle-dist/
+launcher/account-login-android/app/build/
 
-# 专业画布 vendor 与内嵌 Node：构建/部署时由 packaging/install_canvas.py
+# 专业画布 vendor 与内嵌 Node：构建/部署时由 packaging/install-canvas.mjs
 # 现装（锁定版本），不进仓库；data/canvas-pro 已被 data/* 覆盖
 vendor/
 # 前端本地 vendor（Vue/Element 等锁定版本）进仓库

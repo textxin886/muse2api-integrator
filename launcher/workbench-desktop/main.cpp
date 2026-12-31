@@ -1,23 +1,23 @@
 // Muse2API 工作台桌面版（Windows 单机壳，Win32 + WebView2，单文件 exe）
 //
 // 定位：绿色包根目录双击即开的商业化入口。壳本身不含业务：
-//   1) 定位包目录（exe 同目录，含 shell/ + runtime/python 嵌入式 Python）
+//   1) 定位包目录（exe 同目录，含 shell/ + runtime/node 内嵌 Node）
 //   2) 若 127.0.0.1:18610 已有工作台在跑则直接复用（不重复起服务、关窗不杀它）
-//   3) 否则用包内 pythonw 无黑窗拉起 launcher/launcher.py --no-browser，
+//   3) 否则用包内 Node 无黑窗拉起 launcher/launcher.mjs --no-browser，
 //      子进程进 Job Object，壳退出/崩溃时整棵进程树一起收尾，不留僵尸服务
 //   4) 轮询 /api/health 就绪后，WebView2 全窗打开本地工作台；
 //      启动中显示暗色启动页，失败给人话原因 + 打开日志/重试按钮
 //   5) 关窗默认收进系统托盘（服务继续跑，API 客户端不断线），托盘菜单可真退出
 //   6) 后台检查 GitHub Release 新版，有新版在状态栏提示，点开走工作台一键更新
 //
-// WebView2Loader.dll 构建时嵌入 exe（fetch_webview2_loader.py 生成
+// WebView2Loader.dll 构建时嵌入 exe（fetch-webview2-loader.mjs 生成
 // webview2_loader_bytes.h，运行时释放到 data/ 再加载），不打包 Chromium，
 // 用系统 Edge WebView2 运行时（Win10/11 基本自带）；无运行时时回退系统浏览器打开。
 // COM 调用沿用上号器验证过的 vtable 索引法，不依赖 WebView2 SDK 头文件。
 //
 // 命令行：--port 18610  --root <包目录>  --url <远程工作台地址，只开窗不起服务>
 //         --no-tray（关窗即退出并停服务）  --force-dark（网页强制深色，实验）
-// 构建：python build_exe.py（zig 交叉编译或 MSVC，见 README.md）
+// 构建：node build-exe.mjs（zig 交叉编译或 MSVC，见 README.md）
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -179,24 +179,23 @@ static bool httpHealth(int port, int timeoutMs = 800) {
 }
 
 // ------------------------------------------------------------------ 服务进程
-static std::string findPython() {
-    const char* cands[] = {"\\runtime\\python\\pythonw.exe",   // 无黑窗优先
-                           "\\runtime\\python\\python.exe"};
+static std::string findNode() {
+    const char* cands[] = {"\\runtime\\node\\node.exe"};  // CREATE_NO_WINDOW 无黑窗
     for (auto c : cands)
         if (exists(g_root + c)) return g_root + c;
     return "";
 }
 
 static bool spawnServer(std::wstring& err) {
-    std::string py = findPython();
-    if (py.empty()) {
-        err = L"没找到包内 Python（runtime\\python）。\n"
+    std::string node = findNode();
+    if (node.empty()) {
+        err = L"没找到包内 Node（runtime\\node）。\n"
               L"桌面版 exe 要放在绿色包根目录里运行，单独一个 exe 没有服务本体。\n"
               L"请下载 muse2api-green-windows.zip 解压后，把本 exe 放回包根目录再双击。";
         return false;
     }
-    if (!exists(g_root + "\\launcher\\launcher.py")) {
-        err = L"包目录不完整：缺 launcher\\launcher.py。\n"
+    if (!exists(g_root + "\\launcher\\launcher.mjs")) {
+        err = L"包目录不完整：缺 launcher\\launcher.mjs。\n"
               L"请重新解压绿色包，或确认 exe 放在包根目录（和 shell、runtime 同级）。";
         return false;
     }
@@ -206,8 +205,8 @@ static bool spawnServer(std::wstring& err) {
     HANDLE log = CreateFileW(u8w(logPath()).c_str(), FILE_APPEND_DATA,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    std::wstring cmd = L"\"" + u8w(py) + L"\" \"" + u8w(g_root) +
-                       L"\\launcher\\launcher.py\" --no-browser --port " +
+    std::wstring cmd = L"\"" + u8w(node) + L"\" \"" + u8w(g_root) +
+                       L"\\launcher\\launcher.mjs\" --no-browser --port " +
                        std::to_wstring(g_port);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -219,12 +218,12 @@ static bool spawnServer(std::wstring& err) {
                         CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
                         u8w(g_root).c_str(), &si, &g_child)) {
         err = L"启动服务进程失败（错误码 " + std::to_wstring(GetLastError()) +
-              L"）。\n请打开日志查看，或确认杀毒软件没有拦截包内 Python。";
+              L"）。\n请打开日志查看，或确认杀毒软件没有拦截包内 Node。";
         if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
         return false;
     }
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
-    // Job Object：壳退出/被杀时整棵树（launcher + uvicorn）一起结束
+    // Job Object：壳退出/被杀时整棵树（launcher + Fastify + 画布）一起结束
     if (!g_job) {
         g_job = CreateJobObjectW(nullptr, nullptr);
         if (g_job) {
@@ -256,7 +255,7 @@ static void stopServer() {
 static void startServerAsync() {
     int gen = ++g_generation;
     g_ready = false;
-    setStatus(L"正在启动本地服务…（首次运行要下载内核，可能等一两分钟）");
+    setStatus(L"正在启动本地服务…（首次运行可能要装画布，可能等一两分钟）");
     std::thread([gen]() {
         if (httpHealth(g_port)) {  // 已有服务在跑：复用，不接管生杀
             if (gen == g_generation) {
@@ -273,7 +272,7 @@ static void startServerAsync() {
             }
             return;
         }
-        for (int i = 0; i < 360; i++) {  // 最多等 180 秒（首跑下载内核）
+        for (int i = 0; i < 360; i++) {  // 最多等 180 秒（首跑装画布）
             if (gen != g_generation) return;
             if (httpHealth(g_port)) {
                 PostMessageW(g_wnd, WM_APP_READY, 0, 0);
@@ -302,13 +301,13 @@ static void startServerAsync() {
                 }
                 return;
             }
-            if (i == 30) setStatus(L"还在启动…首次运行在下载内核，请稍等（不要关窗）");
+            if (i == 30) setStatus(L"还在启动…首次运行在准备画布，请稍等（不要关窗）");
             Sleep(500);
         }
         if (gen == g_generation) {
             auto* p = new std::wstring(
                 L"等了 3 分钟服务还没就绪。\n"
-                L"请打开日志看卡在哪一步；网络不通时首次下载内核会一直重试。");
+                L"请打开日志看卡在哪一步；网络不通时首次装画布会重试。");
             PostMessageW(g_wnd, WM_APP_FAIL, 0, (LPARAM)p);
         }
     }).detach();
@@ -981,11 +980,11 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int) {
     if (g_port <= 0 || g_port > 65535) g_port = 18610;
     // 包目录：--root > exe 同目录 > 上一级（exe 被放进子目录时兜底）
     g_root = !rootArg.empty() ? rootArg : exeDir();
-    if (!exists(g_root + "\\launcher\\launcher.py")) {
+    if (!exists(g_root + "\\launcher\\launcher.mjs")) {
         std::string parent = g_root;
         size_t pos = parent.find_last_of("\\/");
         if (pos != std::string::npos &&
-            exists(parent.substr(0, pos) + "\\launcher\\launcher.py"))
+            exists(parent.substr(0, pos) + "\\launcher\\launcher.mjs"))
             g_root = parent.substr(0, pos);
     }
     if (!g_remote)

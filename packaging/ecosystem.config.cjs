@@ -1,7 +1,8 @@
-// 宝塔 Node / PM2 双进程守护（见 docs/DEPLOY-NODE.md §3）。
+// PM2 双进程守护（备选形态，见 docs/DEPLOY-NODE.md §3）。
+// 主形态是宝塔 Node 项目单项目：工程根 npm run start，launcher
+// 同时守护 Fastify 与画布子进程。用本文件时不要再同时跑 launcher，
+// 避免两个画布实例共用 data/canvas-pro 撞单进程锁。
 // 用法（项目根目录）: pm2 start packaging/ecosystem.config.cjs && pm2 save
-// 若主代理已把画布子进程守护集成进后端，删掉 infinite-canvas app，
-// 避免两个实例共用 data/canvas-pro 撞单进程锁。
 // 敏感值不写本文件：管理密钥走项目根 .env 或宝塔环境变量。
 const path = require("node:path");
 

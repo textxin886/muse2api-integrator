@@ -7,7 +7,7 @@
 **把 Muse 账号变成你自己的 OpenAI 兼容 API，再配一个好看的工作台。**
 
 全自研：协议直连内核（Noise 加密 WebSocket 真会话，不开无头浏览器）+
-Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 exe、旁聊自动清理。
+Vue 工作台、多账号控制台、无限画布、账号登录器 exe。
 **从内核到界面全部自己的，单进程单端口。**
 
 > ⭐ **觉得有用欢迎点个 Star！** 你的星标是持续更新的最大动力，
@@ -28,7 +28,7 @@ Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 
 - **面板简陋**：只有运维面板，没有额度总览、媒体库、任务记录一体的好用工作台。
 - **改了不能更新**：在别人代码上改功能，更新就冲突，越改越不敢更新。
 - **旁聊爆炸**：每次 API 调用都在账号里新建一个旁聊，几天就刷满几百个。
-- **部署折腾**：装 Python、装依赖、配环境变量、占 C 盘，换台机器又来一遍。
+- **部署折腾**：装运行时、装依赖、配环境变量、占 C 盘，换台机器又来一遍。
 - **给 AI 调用不方便**：别的 AI/Agent 想查额度、生图生视频，没有现成封装。
 
 ## 优势
@@ -48,20 +48,15 @@ Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 
 - **账号登录器 exe**（Windows）：隔离浏览器容器登录 muse.ai，
   自动同步会话，同标签覆盖更新不重复建号，支持批量 txt 导入，
   代理一并绑定。不用浏览器扩展。
-- **节点画布**：多工作区标签页（新建/复制/改名/删除），提示词/
-  上传图片/首帧生图 → 视频 → 预览，多张首帧连入同一视频节点
-  （第一张作首帧、其余作参考），自动保存，侧边栏内打开。
 - **专业画布**：内嵌 infinite-canvas（MIT，© basketikun，许可与出处
   随包保留），项目/素材库/提示词库/插件，生成走自家账号池 `/v1`；
-  绿色包与 Docker 开箱可用，服务器装一次即可（见下），旧画布保留兜底。
+  绿色包与 Docker 开箱可用，服务器装一次即可（见下）；旧画布已删除。
 - **任务记录 / 媒体库**：生成任务列表、媒体预览与批量删除。
 - **接口文档页**：chat/image/video/quota/cleanup 示例带一键复制。
 - **OpenAI 兼容接口**：`/v1/chat/completions`、`/v1/responses`、
   `/v1/images/generations`、`/v1/videos`，Trae/Codex 等客户端直接接。
-- **旁聊清理任务**：每天检查一次（调用时也可触发，一天最多一次），
-  只删超过 7 天未更新的旁聊，保留主对话；面板状态 + API。
-- **内核管理**：内核/技能分类标签页，一内核一清单隔离，检测最新版、
-  有新版才显示更新、批量更新，更新前自动备份 data/.env。
+- **旁聊清理**：原 Python/muse-cli 实现已随 Python 删除，待 Node 协议内核实现后恢复。
+- **内核管理**：内核/技能一清单隔离，协议直连内核自研随包。
 - **本体一键更新**：工作台自动检测新版，点「有新版 → 一键更新」在
   程序内完成下载与覆盖，不用去 GitHub 手动下载；账号、配置与密钥
   全部保留，更新前自动备份，失败自动回滚。
@@ -107,12 +102,11 @@ Linux 绿色包不带 exe，上号请在 Windows 电脑上运行上号器，
 下载对应平台绿色包：Windows 解压后双击根目录 `Muse2API工作台.exe`
 （无黑窗、自动开工作台窗口，关窗收托盘；想看日志用控制台版 `Muse2API.exe`），
 Linux 解压运行启动器后浏览器打开 http://127.0.0.1:18610 进入工作台。
-手机装安卓版 APK，填服务器地址（局域网 IP 或域名）即可连同一工作台。首次运行自动下载内核、
-生成 `.env` 与随机管理密钥（`.env` 不用自己建，已在 `.gitignore`）。
+手机装安卓版 APK，填服务器地址（局域网 IP 或域名）即可连同一工作台。首次运行自动构建后端、现装画布、生成 `.env` 与随机管理密钥（`.env` 不用自己建，已在 `.gitignore`）。
 首次打开工作台会让你设置**通用管理密码（自己定，不限格式）**（登录与查看密钥用它，
 可勾选记住密码），设置后没密码进不了工作台；
 `/v1` API 调用不受影响。忘记管理密码只能在本机重置：运行
-`python launcher/reset_password.py`（远程无法重置）。
+`node launcher/reset-password.mjs`（远程无法重置）。
 
 ### 管理密钥在哪（登录器/客户端填的 API Key）
 
@@ -141,7 +135,7 @@ Linux 解压运行启动器后浏览器打开 http://127.0.0.1:18610 进入工�
 ```bash
 git clone https://github.com/textxin886/muse2api-integrator.git
 cd muse2api-integrator
-python launcher/launcher.py   # 生成 .env、单进程拉起 shell
+npm run start   # 首跑自动构建后端+现装画布，生成 .env，守护后端+画布
 ```
 
 ## 专业画布与三形态
@@ -153,14 +147,13 @@ python launcher/launcher.py   # 生成 .env、单进程拉起 shell
 | 形态 | 新画布 | 说明 |
 |---|---|---|
 | Windows/Linux 绿色包 | ✅ 开箱可用 | 包内已带 Node 运行时 + 画布，不用自己装 Node |
-| 服务器（宝塔/Docker） | ✅ 装一次 | Docker 镜像已内嵌；宝塔在项目目录跑 `python packaging/install_canvas.py`（内嵌 Node），或面板装 Node>=22 后跑 `--system-node` |
-| 安卓 APK 本地模式 | 旧画布 | 手机跑不了 Node 服务，本地模式继续用旧画布 |
-| 安卓 APK 连服务器 | ✅ 跟随服务器 | 服务器有新画布就用新画布，无需更新 APK |
+| 服务器（宝塔/Docker） | ✅ 装一次 | Docker 镜像已装 vendor；宝塔 Node 项目目录填工程根、启动命令 `npm run start`、端口 18610，首跑自动现装 vendor（也可手动 `node packaging/install-canvas.mjs --system-node`） |
+| 安卓 APK | 暂不考虑 | 工作台 APK 本轮移出，构建停用；安卓上号器 APK 照常 |
 
-降级：服务器没装 Node/vendor 或 Node 版本 <22 时，工作台自动改用
-旧画布，其余功能不受影响；补跑安装脚本并重启即恢复。
-自检：`python packaging/canvas_check.py --smoke`。
-强制旧画布：环境变量 `CANVAS_PRO_ENABLED=0`。
+服务器没装 vendor 时 launcher 首跑后台现装；装不上画布不可用，
+其余功能不受影响，补跑安装脚本并重启即恢复。
+自检：`node packaging/canvas-check.mjs --smoke`。
+关闭画布：环境变量 `CANVAS_PRO_ENABLED=0`。
 
 画布数据在 `data/canvas-pro/`（项目/素材/渠道配置，渠道密钥在
 `private/` 子目录）：备份整个 `data/` 即同时备份账号池与画布，
@@ -170,13 +163,12 @@ python launcher/launcher.py   # 生成 .env、单进程拉起 shell
 ## 架构
 
 ```
-shell/      自有工程（全原创）
-  web/      工作台（Vue 3 + Element Plus CDN，组件拆分）
-  api/      后端 FastAPI + 协议直连内核 + /v1 接口 + 账号池，前端不带钥
-launcher/   启动器 + 账号登录器 + 工作台桌面版 exe + 安卓版 APK + 清理脚本
-packaging/  绿色包组装 + 专业画布安装/检测（install_canvas.py / canvas_check.py）
+backend-node/ Fastify 后端 + 协议直连内核 + /v1 接口 + 账号池
+shell/web/  工作台（Vue 3 + Element Plus 本地 vendor，组件拆分）
+launcher/   启动器（守护后端+画布）+ 账号登录器 + 工作台桌面版 exe
+packaging/  绿色包组装 + 专业画布安装/检测（install-canvas.mjs / canvas-check.mjs）
 vendor/     专业画布 infinite-canvas（构建/部署时现装，不进 git）
-runtime/    包内 Python 与 Node 运行时（绿色包/内嵌形态，不进 git）
+runtime/    包内 Node 运行时（绿色包/内嵌形态，不进 git）
 kernels/    内核清单（只放 kernel.json，不带本体）
 skills/     技能插槽，一技能一文件夹
 data/       运行时数据与密钥（不进 git，更新永不覆盖）
@@ -189,11 +181,10 @@ data/       运行时数据与密钥（不进 git，更新永不覆盖）
 
 | 内核 | 类型 | 说明 |
 |---|---|---|
-| 协议直连内核 | 自研随包 | Noise 真会话对话/生图/生视频，shell/api/protocol_kernel.py |
-| muse-cli | pip | 旁聊清理用的 VM 网关协议包，独立 venv |
+| 协议直连内核 | 自研随包 | Noise 真会话对话/生图/生视频，backend-node/src/protocol+noise+executor |
 | muse-media-skill | local | 自有技能，随仓库走 |
 
-协议内核随包自研；muse-cli 等外部内核首次运行/面板内下载。
+协议内核随包自研，无外部内核下载。
 
 ## FAQ
 
@@ -216,7 +207,7 @@ data/       运行时数据与密钥（不进 git，更新永不覆盖）
 不用。工作台顶部出现「有新版」时点进去选「一键更新」，程序自己
 下载新版并覆盖，更新完点重启生效；启动器 exe 与上号器 exe 会在
 下次启动启动器时自动换新版。去 GitHub 下载绿色包手动覆盖只是备选
-（比如包内 Python 运行时大版本变化时）。
+（比如包内 Node 运行时大版本变化时）。
 
 **更新会覆盖我的账号和配置吗？**
 不会。`data/`、`.env`、`config.json` 都不覆盖，账号状态
@@ -241,7 +232,7 @@ docker compose up -d
 ```
 打开 http://127.0.0.1:18610 ，管理密钥首次运行日志打印（docker logs muse2api-integrator）。
 
-> 首次运行自动下载外部内核与技能：muse-cli（pip 装 venv-cleanup）、skills 清单依赖，逐个重试 3 次。协议直连内核随包自研，无需下载。
+> 协议直连内核随包自研，无需下载外部内核。
 
 ## 免责声明
 

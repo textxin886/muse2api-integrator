@@ -1,16 +1,18 @@
 # 构建上下文瘦身与防密钥进镜像：运行时数据/产物/本地安装的画布都不进上下文，
-# 画布 vendor 与 Node 运行时在镜像构建时由 packaging/install_canvas.py 现装。
+# 画布 vendor 在镜像构建时由 packaging/install-canvas.mjs 现装。
 .git
 dist/
 vendor/
 runtime/
+node_modules/
+backend-node/node_modules/
+backend-node/dist/
+backend-node/accept/
 data/*
 logs/
 tmp/
 .env
 .env.*
-__pycache__/
-*.pyc
 *.zip
 *.exe
 *.apk

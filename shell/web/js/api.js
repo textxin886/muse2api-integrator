@@ -1,7 +1,7 @@
 // 统一接口层：页面只调自家 /api/*，密钥在服务端，前端不带钥。
 import { fmtDateTime } from "./utils/time.js";
 export { fmtDateTime, fmtDate, fmtClock } from "./utils/time.js";
-// 接口报错统一成可读文案：FastAPI 的 detail 可能是字符串 / 数组(422) / 对象，
+// 接口报错统一成可读文案：后端 detail 可能是字符串 / 数组(422) / 对象，
 // 网关错误可能是整页 HTML，都不能原样甩给用户（更不能变成 [object Object]）。
 function errText(data, status) {
   let d = data?.detail ?? data?.message ?? data?.error;

@@ -1,4 +1,8 @@
-# Muse2API 工作台安卓版（APK）
+# Muse2API 工作台安卓版（APK，暂时不考虑）
+
+> 主人定版：APK 本轮移出，构建已停用（build_apk.py 已随 Python
+> 删除，CI android-workbench job 停用）。源码保留，重启 APK 线时
+> 改 Node/shell 构建脚本再启用。下文为停用前形态记录。
 
 两种模式，记住上次选择，顶栏菜单可切换：
 
@@ -83,19 +87,18 @@ minSdk 26（Android 8.0+），targetSdk 34，版本号取仓库根 `VERSION`
 
 - `MainActivity`：双模式入口/切换、WebView 壳。
 - `local/LocalServer`：本地 HTTP 服务（回环）+ API 路由（形状照
-  `shell/api/main.py`、`console.py`）。
+  `backend-node` 路由形状）。
 - `local/LocalStore`：本地 JSON 存储（账号字段兼容服务器版）。
 - `local/LocalEngine`：后台任务 + 账号调度（冷却/换号）+ 群聊派活。
 - `local/LoginActivity`：WebView 登录 muse.ai 上号入池。
 - `local/MuseProtocol` 等：协议内核（直连 muse.ai）。
 
-## 构建（CI）
+## 构建（已停用）
 
-APK 由 GitHub Actions 构建（`.github/workflows/build.yml` 的 android
-job 调 `build_apk.py`），不在本地出包。`build_apk.py` 保留给 CI 调用：
-前置 JDK 17 + Android SDK（`platforms;android-34`、`build-tools;34.0.0`），
-SDK 位置从 `ANDROID_HOME` 等自动探测，构建时自动把 `../../shell/web`
-拷贝进 assets。
+原构建脚本 build_apk.py 已随 Python 删除，CI job 停用标注。
+重启时改 Node/shell 构建：前置 JDK 17 + Android SDK
+（`platforms;android-34`、`build-tools;34.0.0`），构建时把
+`../../shell/web` 拷贝进 assets。
 
 签名：默认自动生成 debug keystore（`build/debug.keystore`，自用侧载够用，
 每次 CI 构建签名不同、覆盖安装可能要先卸载）。正式分发用自己的 keystore，

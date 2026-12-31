@@ -7,9 +7,8 @@
 
 | 方案 | 结论 |
 |---|---|
-| **绿色包 + 单文件壳 exe（采用）** | 复用现有 launcher 嵌入 Python（`runtime/python`），壳只负责拉服务+开窗，551KB 单文件、秒开、数据全在包内、删文件夹即卸载；一键更新的 `*.exe.new` 机制天然覆盖它 |
-| PyInstaller onefile 把 Python+shell 全塞一个 exe | 否：每次启动解压几十 MB 到临时目录（慢）、杀毒误报率高、data/.env 落点别扭、更新要整包换 |
-| Electron / Tauri 打包 | 否：Electron 体积 100MB+；Tauri 仍要带 Python 服务进程，多一层 Rust 工具链，收益不抵成本 |
+| **绿色包 + 单文件壳 exe（采用）** | 壳拉包内 Node 跑 launcher（守护后端+画布），单文件、秒开、数据全在包内、删文件夹即卸载；一键更新的 `*.exe.new` 机制天然覆盖它 |
+| Electron / Tauri 打包 | 否：Electron 体积 100MB+；Tauri 仍要带 Node 服务进程，多一层 Rust 工具链，收益不抵成本 |
 | 只开浏览器（旧启动器） | 保留为 `Muse2API.exe` 控制台版（看日志方便）；桌面版是给日常使用的商业化入口 |
 
 壳用系统 Edge WebView2 运行时渲染（Win10/11 基本自带，不打包 Chromium），
@@ -19,7 +18,7 @@
 ## 行为
 
 - **双击启动**：暗色启动页 → 轮询 `/api/health` 就绪 → 工作台全窗打开。
-  首次运行下载内核可能等一两分钟，启动页有提示，不要关窗。
+  首次运行可能要装画布，可能等一两分钟，启动页有提示，不要关窗。
 - **已有服务在跑**（比如控制台版先开了）：直接复用，关窗不杀它。
 - **关窗收托盘**：服务继续跑，API 客户端不断线；托盘右键「退出（停止服务）」才真停。
   子进程进 Job Object，壳被强杀也不会留僵尸服务。
@@ -52,10 +51,10 @@ Muse2API工作台.exe                双击等价：拉本地服务开窗
 ## 构建
 
 ```bash
-python build_exe.py              # zig 交叉编译（Linux/CI/Windows）或 MSVC 自动探测
-python build_exe.py --out <路径> # 绿色包构建 packaging/build_green.py 这样调用
-python make_icon.py              # 重新生成图标（exe + 安卓共用）
+node build-exe.mjs              # zig 交叉编译（Linux/CI/Windows）或 MSVC 自动探测
+node build-exe.mjs --out <路径> # 绿色包构建 packaging/build_green.py 这样调用
+node make-icon.mjs              # 重新生成图标（exe + 安卓共用）
 ```
 
-构建前自动从微软 NuGet 取 WebView2Loader 嵌入（`fetch_webview2_loader.py`，
+构建前自动从微软 NuGet 取 WebView2Loader 嵌入（`fetch-webview2-loader.mjs`，
 生成物不进 git）；离线构建加 `--no-loader`，运行时找同目录 DLL，再没有回退浏览器。

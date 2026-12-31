@@ -4,8 +4,8 @@ services:
     container_name: muse2api-integrator
     restart: unless-stopped
     ports:
-      # 只映射工作台/API。专业画布的内部端口（默认 17372）只绑容器内
-      # 127.0.0.1、由 shell 鉴权反代，绝不要在这里映射到宿主机/公网。
+      # 只映射工作台/API。专业画布的内部端口（17372）只绑容器内
+      # 127.0.0.1、由工作台同源代理，绝不要在这里映射到宿主机/公网。
       - "18610:18610"
     volumes:
       # data 含账号池与画布数据 data/canvas-pro（含渠道密钥 private/），
@@ -13,6 +13,8 @@ services:
       - ./data:/app/data
     environment:
       - TZ=Asia/Shanghai
-      # 专业画布开关：默认开启（镜像已内嵌 Node+vendor）；
-      # CANVAS_PRO_ENABLED=0 强制旧画布，无 Node/vendor 时自动降级。
+      # 管理密钥：首次运行自动生成写入容器 .env 并打印日志；
+      # 也可在此注入固定密钥（勿把真实密钥提交进 git）：
+      # - MUSE2API_KEY=
+      # 专业画布开关：默认开启（镜像已装 vendor）；CANVAS_PRO_ENABLED=0 关闭画布。
       # - CANVAS_PRO_ENABLED=0

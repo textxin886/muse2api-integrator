@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
 cd /d %~dp0
-echo 正在构建 Muse2API工作台.exe（需要 zig 或 Visual Studio）...
-python build_exe.py %*
+echo 正在构建 Muse2API工作台.exe（需要 Node>=22 + zig 或 Visual Studio）...
+node build-exe.mjs %*
 if errorlevel 1 (
   echo 构建失败，看上方报错。没装 zig 的话到 https://ziglang.org/download/ 下载解压并加 PATH。
   pause
