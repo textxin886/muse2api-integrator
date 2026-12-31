@@ -234,19 +234,19 @@ export default {
     },
   },
   template: `
-  <div class="card">
-    <div class="card-title">版本更新</div>
-    <div class="row" style="gap:10px;align-items:center">
-      <el-button :loading="updChecking" @click="checkUpd">检查更新</el-button>
+  <div class="wb-card" v-loading="loading">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <h3 style="margin:0"><img class="wb-icon" src="assets/icons/settings.png" alt=""> 设置</h3>
+      <span style="flex:1"></span>
+      <span class="muted">版本更新</span>
+      <el-button size="small" :loading="updChecking" @click="checkUpd">检查更新</el-button>
       <span v-if="upd" class="muted">当前 v{{ upd.current }}<span v-if="upd.head">（{{ upd.head }}）</span>
         <span v-if="upd.has_update">→ 有新版 v{{ upd.latest }}<span v-if="upd.remote_head">（{{ upd.remote_head }}）</span></span>
         <span v-else>已是最新</span></span>
-      <el-button v-if="upd?.has_update" type="primary" :loading="updApplying" @click="applyUpd">一键热更新</el-button>
+      <el-button v-if="upd?.has_update" size="small" type="primary" :loading="updApplying" @click="applyUpd">一键热更新</el-button>
       <a href="https://github.com/textxin886/muse2api-integrator" target="_blank" rel="noopener">GitHub</a>
     </div>
-  </div>
-  <div class="wb-card" v-loading="loading">
-    <h3><img class="wb-icon" src="assets/icons/settings.png" alt=""> 设置</h3>
+    <el-divider />
     <el-form label-width="200px">
       <el-form-item v-for="s in settings" :key="s.key" :label="s.label">
         <el-input v-model="s.value" style="max-width:320px" />
