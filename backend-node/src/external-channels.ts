@@ -26,6 +26,42 @@ export function mergeParams(
   if ("model" in explicit) out.model = explicit.model;
   return out;
 }
+/** 是否 Agnes 形态上游（图生图走 extra_body.image/response_format）。 */
+export function isAgnesLike(channel: { name?: string; baseUrl?: string }, modelId: string): boolean {
+  return /agnes/i.test(`${channel.name ?? ""} ${channel.baseUrl ?? ""} ${modelId}`);
+}
+function refStrings(v: unknown, out: string[]): void {
+  if (typeof v === "string" && v.trim()) out.push(v.trim());
+  else if (Array.isArray(v)) for (const x of v) refStrings(x, out);
+  else if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    for (const k of ["url", "image_url", "data", "b64_json"]) if (typeof o[k] === "string") { out.push(String(o[k])); break; }
+  }
+}
+/**
+ * Agnes 图生图适配：参考图（image/images/input_reference/reference_image(s)）
+ * 统一转 extra_body.image 数组；response_format 挪进 extra_body；
+ * output_format 剔除（Agnes 无此字段）。
+ */
+export function adaptAgnesImagePayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...payload };
+  delete out.output_format;
+  const extra: Record<string, unknown> =
+    out.extra_body && typeof out.extra_body === "object" && !Array.isArray(out.extra_body)
+      ? { ...(out.extra_body as Record<string, unknown>) } : {};
+  const refs: string[] = [];
+  refStrings(extra.image, refs);
+  for (const k of ["image", "images", "input_reference", "reference_image", "reference_images"]) {
+    refStrings(out[k], refs); delete out[k];
+  }
+  if (refs.length) extra.image = [...new Set(refs)];
+  if (out.response_format !== undefined) {
+    if (extra.response_format === undefined) extra.response_format = out.response_format;
+    delete out.response_format;
+  }
+  if (Object.keys(extra).length) out.extra_body = extra; else delete out.extra_body;
+  return out;
+}
 export function cleanParams(v: unknown): Record<string, unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return {};
   const out: Record<string, unknown> = {};

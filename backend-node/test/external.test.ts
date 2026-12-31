@@ -36,6 +36,15 @@ before(async () => {
         } else json({ choices: [{ message: { role: "assistant", content: "外部回复" } }] });
       } else if (req.url === "/v1/images/generations") {
         const ib = JSON.parse(body);
+        if (ib.model === "agnes-image-2.5-flash") {
+          // Agnes 形态：参考图/response_format 只认 extra_body，顶层字段拒
+          assert.equal("output_format" in ib, false);
+          assert.equal("response_format" in ib, false);
+          assert.equal("image" in ib, false);
+          assert.ok(Array.isArray(ib.extra_body?.image) && ib.extra_body.image.length >= 1, body);
+          assert.equal(ib.extra_body.response_format, "url");
+          json({ data: [{ url: "https://img.example/agnes-edit.png" }] }); return;
+        }
         assert.equal(ib.model, "qwen-image");
         for (const f of ["output_format", "quality"]) {
           if (f in ib) {
@@ -112,6 +121,30 @@ test("生图转发 + edits multipart 模型替换", async () => {
     headers: { authorization: `Bearer ${KEY}`, "content-type": `multipart/form-data; boundary=${boundary}` },
     payload: body });
   assert.equal(e.json().data[0].url, "https://img.example/edit.png");
+});
+
+test("Agnes 图生图：参考图转 extra_body.image（JSON + multipart）", async () => {
+  const port = (upstream.address() as { port: number }).port;
+  const created = await app.inject({ method: "POST", url: "/api/external-channels",
+    headers: { cookie }, payload: { name: "Agnes", baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: "sk-mock-123", models: [{ id: "agnes-image-2.5-flash", capability: "image" }] } });
+  assert.equal(created.statusCode, 200, created.body);
+  const agnesId = created.json().channel.id;
+  const r = await v1("/v1/images/generations", { model: `ext:${agnesId}:agnes-image-2.5-flash`,
+    prompt: "改成夜景", size: "1K", input_reference: "https://img.example/ref.png",
+    output_format: "png", response_format: "url" });
+  assert.equal(r.json().data?.[0]?.url, "https://img.example/agnes-edit.png", r.body);
+  const boundary = "----agnesboundary";
+  const body = `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\next:${agnesId}:agnes-image-2.5-flash\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="prompt"\r\n\r\n改图\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="size"\r\n\r\n1K\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="response_format"\r\n\r\nurl\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--${boundary}--\r\n`;
+  const e = await app.inject({ method: "POST", url: "/v1/images/edits",
+    headers: { authorization: `Bearer ${KEY}`, "content-type": `multipart/form-data; boundary=${boundary}` },
+    payload: body });
+  assert.equal(e.json().data?.[0]?.url, "https://img.example/agnes-edit.png", e.body);
+  await app.inject({ method: "DELETE", url: `/api/external-channels/${agnesId}`, headers: { cookie } });
 });
 
 test("视频创建包 id + 轮询 + content 透传", async () => {

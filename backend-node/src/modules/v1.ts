@@ -63,7 +63,7 @@ import {
   type ModuleContext,
 } from "./context.js";
 import { getDb } from "../db.js";
-import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, parseAutoLabel, extModelId, mergeParams, unsupportedField, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, parseAutoLabel, extModelId, mergeParams, unsupportedField, isAgnesLike, adaptAgnesImagePayload, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 
 function sendErr(
@@ -442,10 +442,12 @@ export async function registerV1(
         const key = extModelId(hit.channel.id, hit.model.id);
         tried.add(key);
         let resp: Response;
-        const payload: Record<string, unknown> =
+        let payload: Record<string, unknown> =
           mergeParams(hit.model.params, { ...body, model: hit.model.id });
-        // Agnes 等上游文生图不认 output_format，先剔除；其余字段靠报错重试
-        if (cap === "image") delete payload.output_format;
+        // Agnes 图生图：参考图转 extra_body.image、response_format 挪位、output_format 剔除
+        if (cap === "image" && isAgnesLike(hit.channel, hit.model.id))
+          payload = adaptAgnesImagePayload(payload);
+        else if (cap === "image") delete payload.output_format;
         try {
           resp = await forwardExternal(hit.channel, path,
             { body: JSON.stringify(payload), contentType: "application/json" });
@@ -497,10 +499,26 @@ export async function registerV1(
         if (!hit) { sendErr(reply, 503, "外部渠道全部失败或冷却中，稍后再试", "api_error", "channel_cooldown"); return true; }
         const key = extModelId(hit.channel.id, hit.model.id);
         tried.add(key);
-        const body = Buffer.from(utf8.split(modelValue).join(hit.model.id), "utf-8");
+        let body: Buffer = Buffer.from(utf8.split(modelValue).join(hit.model.id), "utf-8");
+        let contentType = String(req.headers["content-type"] ?? "multipart/form-data");
+        let fwdPath = path;
+        // Agnes 图生图无 multipart edits：文件转 DataURI 进 extra_body.image，改走 generations JSON
+        if (cap === "image" && isAgnesLike(hit.channel, hit.model.id)) {
+          const parsed = parseMultipart(contentType, raw);
+          if (parsed) {
+            const payload: Record<string, unknown> = { ...parsed.fields, model: hit.model.id };
+            if (typeof payload.n === "string" && /^\d+$/.test(payload.n)) payload.n = Number(payload.n);
+            const refs: string[] = [];
+            for (const f of parsed.files)
+              refs.push(`data:${f.contentType || "image/png"};base64,${Buffer.from(f.data).toString("base64")}`);
+            if (refs.length) payload.image = refs;
+            body = Buffer.from(JSON.stringify(adaptAgnesImagePayload(payload)), "utf-8");
+            contentType = "application/json"; fwdPath = "/images/generations";
+          }
+        }
         let resp: Response;
         try {
-          resp = await forwardExternal(hit.channel, path, { body, contentType: String(req.headers["content-type"] ?? "multipart/form-data") });
+          resp = await forwardExternal(hit.channel, fwdPath, { body, contentType });
         } catch (e) {
           extChannels.markFailure(key);
           if (auto && extChannels.hasAvailable(cap, tried)) continue;
