@@ -4,10 +4,10 @@
 [![Release](https://img.shields.io/github/v/release/textxin886/muse2api-integrator)](https://github.com/textxin886/muse2api-integrator/releases/latest)
 [![Build](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml/badge.svg)](https://github.com/textxin886/muse2api-integrator/actions/workflows/build.yml)
 
-**把 Muse 账号变成你自己的 OpenAI 兼容 API，再配一个好看的工作台。**
+**把 Muse 账号变成你自己的 OpenAI 兼容 API，再配一个好看的北晨工作台。**
 
 全自研：协议直连内核（Noise 加密 WebSocket 真会话，不开无头浏览器）+
-Vue 工作台、多账号控制台、无限画布、账号登录器 exe。
+Vue 北晨工作台、多账号控制台、无限画布、账号登录器 exe。
 **从内核到界面全部自己的，单进程单端口。**
 
 > ⭐ **觉得有用欢迎点个 Star！** 你的星标是持续更新的最大动力，

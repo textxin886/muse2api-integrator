@@ -21,7 +21,7 @@ export default {
       this.msgs.push({ role: "user", text });
       this.sending = true;
       try {
-        const role = "你是工作台小助理，帮主人创作与管理。" +
+        const role = "你是北晨工作台小助理，帮主人创作与管理。" +
           (this.memory ? `\n长期记忆：${this.memory}` : "") +
           (this.skills.length ? `\n已启用技能：${this.skills.join("、")}` : "");
         const r = String(this.model).startsWith("ext:")
@@ -51,7 +51,7 @@ export default {
   template: `
   <div>
     <div class="wb-card">
-      <h3>小助理 <span class="muted">Agent Hub · 工具经 MCP 暴露</span>
+      <h3>北晨工作台小助理 <span class="muted">Agent Hub · 工具经 MCP 暴露</span>
         <el-select v-model="model" size="small" style="width:260px;margin-left:10px">
           <el-option label="muse-spark · 自家账号池" value="muse-spark" />
           <el-option v-for="m in extModels" :key="m.id" :label="m.label + ' · 外部'" :value="m.id" />

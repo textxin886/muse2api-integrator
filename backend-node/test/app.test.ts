@@ -26,7 +26,7 @@ before(async () => {
   writeFileSync(
     join(webDir, "index.html"),
     '<!DOCTYPE html><html><head><link rel="stylesheet" href="css/workbench.css"></head>' +
-      '<body><div id="app">Muse 工作台</div><script type="module" src="js/app.js"></script></body></html>',
+      '<body><div id="app">北晨工作台</div><script type="module" src="js/app.js"></script></body></html>',
   );
   writeFileSync(join(webDir, "js", "app.js"), "console.log('wb');\n");
   writeFileSync(join(webDir, "css", "workbench.css"), "body{}\n");
@@ -88,7 +88,7 @@ test("静态首页注入指纹 + no-store，SPA fallback 回首页", async () =>
   assert.match(r.body, /css\/workbench\.css\?v=[0-9a-f]{12}/);
   const spa = await app.inject({ method: "GET", url: "/some/spa/route" });
   assert.equal(spa.statusCode, 200);
-  assert.match(spa.body, /Muse 工作台/);
+  assert.match(spa.body, /北晨工作台/);
   const js = await app.inject({ method: "GET", url: "/js/app.js" });
   assert.equal(js.statusCode, 200);
   assert.match(js.body, /console\.log/);

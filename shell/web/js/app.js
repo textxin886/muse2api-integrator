@@ -135,7 +135,7 @@ const App = {
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
     <aside class="wb-side">
-      <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">Muse 工作台</div>
+      <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">北晨工作台</div>
       <div class="wb-side-group">创作</div>
       <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作台</button>
       <button class="wb-side-item" @click="openCanvasPro">无限画布</button>
