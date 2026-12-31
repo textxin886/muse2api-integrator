@@ -63,7 +63,7 @@ import {
   type ModuleContext,
 } from "./context.js";
 import { getDb } from "../db.js";
-import { ExternalChannels, forwardExternal, parseExtModel, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, extModelId, type Capability } from "../external-channels.js";
 
 function sendErr(
   reply: FastifyReply,
@@ -407,7 +407,7 @@ export async function registerV1(
   }
 
 
-  // ---- 自定义 OpenAI 兼容渠道转发（ext:渠道:模型）----
+  // ---- API 渠道转发（ext:渠道:模型 直达；ext:auto:能力 轮询）----
   const extChannels = new ExternalChannels(mc.dataDir);
   async function sendUpstream(reply: FastifyReply, resp: Response, rewriteVideoId?: string): Promise<FastifyReply> {
     const ctype = resp.headers.get("content-type") ?? "";
@@ -430,17 +430,33 @@ export async function registerV1(
   async function tryExternalJson(req: FastifyRequest, reply: FastifyReply, cap: Capability, path: string): Promise<boolean> {
     const body = jsonBody(req);
     if (!body || !parseExtModel(body.model)) return false;
+    const auto = isAutoModel(body.model, cap);
+    const tried = new Set<string>();
     try {
-      const hit = extChannels.resolve(body.model, cap)!;
-      const payload = { ...body, model: hit.model.id };
-      const resp = await forwardExternal(hit.channel, path, { body: JSON.stringify(payload), contentType: "application/json" });
-      const wrap = cap === "video" ? undefined : undefined;
-      void wrap;
-      if (cap === "video" && resp.ok) {
-        const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
-        if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; data.model = body.model; return reply.code(resp.status).send(data), true; }
+      for (;;) {
+        const hit = auto ? extChannels.pickAuto(cap, tried) : extChannels.resolve(body.model, cap);
+        if (!hit) { sendErr(reply, 503, "外部渠道全部失败或冷却中，稍后再试", "api_error", "channel_cooldown"); return true; }
+        const key = extModelId(hit.channel.id, hit.model.id);
+        tried.add(key);
+        let resp: Response;
+        try {
+          resp = await forwardExternal(hit.channel, path,
+            { body: JSON.stringify({ ...body, model: hit.model.id }), contentType: "application/json" });
+        } catch (e) {
+          extChannels.markFailure(key);
+          if (auto && extChannels.hasAvailable(cap, tried)) continue;
+          throw e;
+        }
+        if (!resp.ok) {
+          extChannels.markFailure(key, resp.status);
+          if (auto && extChannels.hasAvailable(cap, tried)) { await resp.arrayBuffer().catch(() => {}); continue; }
+        } else extChannels.markSuccess(key);
+        if (cap === "video" && resp.ok) {
+          const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
+          if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; data.model = key; return reply.code(resp.status).send(data), true; }
+        }
+        await sendUpstream(reply, resp); return true;
       }
-      await sendUpstream(reply, resp); return true;
     } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
   }
   /** multipart 外部模型转发（edits/videos）：原始字节透传，model 字段值替换为上游 id。 */
@@ -449,15 +465,33 @@ export async function registerV1(
     const text = raw.toString("latin1");
     const m = /ext:[A-Za-z0-9_-]+:[^\s"'\r\n]+/.exec(text);
     if (!m) { (req as unknown as JsonObject).__rawBody = raw; return false; }
+    const auto = isAutoModel(m[0], cap);
+    const tried = new Set<string>();
     try {
-      const hit = extChannels.resolve(m[0], cap)!;
-      const body = Buffer.from(text.split(m[0]).join(hit.model.id), "latin1");
-      const resp = await forwardExternal(hit.channel, path, { body, contentType: String(req.headers["content-type"] ?? "multipart/form-data") });
-      if (cap === "video" && resp.ok) {
-        const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
-        if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; return reply.code(resp.status).send(data), true; }
+      for (;;) {
+        const hit = auto ? extChannels.pickAuto(cap, tried) : extChannels.resolve(m[0], cap);
+        if (!hit) { sendErr(reply, 503, "外部渠道全部失败或冷却中，稍后再试", "api_error", "channel_cooldown"); return true; }
+        const key = extModelId(hit.channel.id, hit.model.id);
+        tried.add(key);
+        const body = Buffer.from(text.split(m[0]).join(hit.model.id), "latin1");
+        let resp: Response;
+        try {
+          resp = await forwardExternal(hit.channel, path, { body, contentType: String(req.headers["content-type"] ?? "multipart/form-data") });
+        } catch (e) {
+          extChannels.markFailure(key);
+          if (auto && extChannels.hasAvailable(cap, tried)) continue;
+          throw e;
+        }
+        if (!resp.ok) {
+          extChannels.markFailure(key, resp.status);
+          if (auto && extChannels.hasAvailable(cap, tried)) { await resp.arrayBuffer().catch(() => {}); continue; }
+        } else extChannels.markSuccess(key);
+        if (cap === "video" && resp.ok) {
+          const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
+          if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; return reply.code(resp.status).send(data), true; }
+        }
+        await sendUpstream(reply, resp); return true;
       }
-      await sendUpstream(reply, resp); return true;
     } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
   }
 

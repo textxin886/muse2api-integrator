@@ -108,25 +108,8 @@ export const api = {
   resetKey: (confirm) => post("/api/settings/reset-key", { confirm }),
   saveSettings: (settings, queue) => req("/api/settings",
     { method: "PUT", body: JSON.stringify({ settings, queue }) }),
-  // 多账号控制台（协议直连唯一通道）
-  consoleChannels: () => req("/api/console/channels"),
-  consoleAccounts: (sort = "quota") => req(`/api/console/accounts?sort=${encodeURIComponent(sort)}`),
-  consoleSwitch: (body) => post("/api/console/switch", body),
   consoleQuota: () => req("/api/console/quota"),
   consoleQuotaRefresh: () => post("/api/console/quota/refresh"),
-  consoleChat: (account_id, message, history, attachments = []) =>
-    postTask("/api/console/chat", { account_id, message, history, attachments }),
-  consoleChatHistory: (id) => req(`/api/console/chat/${seg(id)}`),
-  consoleChatClear: (id) => post(`/api/console/chat/${seg(id)}/clear`),
-  consoleGroups: () => req("/api/console/groups"),
-  consoleGroupCreate: (name, members) =>
-    post("/api/console/groups", { name, members }),
-  consoleGroupUpdate: (id, body) => req(`/api/console/groups/${seg(id)}`,
-    { method: "PUT", body: JSON.stringify(body) }),
-  consoleGroupDelete: (id) => req(`/api/console/groups/${seg(id)}`, { method: "DELETE" }),
-  consoleGroupTask: (id, message, mode, extra = {}) =>
-    post(`/api/console/groups/${seg(id)}/task`, { message, mode, ...extra }),
-  consoleGroupClear: (id) => post(`/api/console/groups/${seg(id)}/clear`),
   consoleTasks: () => req("/api/console/tasks"),
   // 首页创作台：图/视频走画布生成链路，Agent/音频走单聊链路（均后台任务轮询）
   createImage: (prompt, refs = []) =>
@@ -139,6 +122,7 @@ export const api = {
   externalChannelUpdate: (id, body) => req(`/api/external-channels/${seg(id)}`,
     { method: "PUT", body: JSON.stringify(body) }),
   externalChannelDelete: (id) => req(`/api/external-channels/${seg(id)}`, { method: "DELETE" }),
+  externalChannelTest: (body) => post("/api/external-channels/test", body),
   externalModels: () => req("/api/external-models"),
   externalGenerate: (body) => post("/api/external/generate", body),
   createChat: (message, role) =>

@@ -355,7 +355,7 @@ export async function runWithFallback<T>(
           `${soon.quota_label}：已自动切换 ${quotaTried.length} 个账号（${names}）` +
           `均额度不足，已标记冷却。最早恢复：${soon.label}，` +
           `${fmtUntil(soon.cooldown_until)}（约 ${fmtLeft(soon.cooldown_left_s)}后）。` +
-          `可换 Agnes 通道或等额度恢复`,
+          `可换 API 渠道或等额度恢复`,
         tried,
         soonest: soon,
       });

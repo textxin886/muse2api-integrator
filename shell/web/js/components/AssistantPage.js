@@ -54,7 +54,7 @@ export default {
       <h3>北晨工作台小助理 <span class="muted">Agent Hub · 工具经 MCP 暴露</span>
         <el-select v-model="model" size="small" style="width:260px;margin-left:10px">
           <el-option label="muse-spark · 自家账号池" value="muse-spark" />
-          <el-option v-for="m in extModels" :key="m.id" :label="m.label + ' · 外部'" :value="m.id" />
+          <el-option v-for="m in extModels" :key="m.id" :label="m.label + (m.auto ? '' : ' · 外部')" :value="m.id" />
         </el-select></h3>
       <div style="max-height:420px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px 0">
         <div v-if="!msgs.length" class="muted">问我创作、画布、账号池的事，或让我帮你写提示词。</div>

@@ -204,7 +204,7 @@ describe("runWithFallback", () => {
         assert.equal(e.detail.code, "quota_exhausted");
         assert.equal(e.detail.tried.length, 2);
         assert.match(e.detail.message, /最早恢复/);
-        assert.match(e.detail.message, /Agnes/);
+        assert.match(e.detail.message, /API 渠道/);
         return true;
       },
     );

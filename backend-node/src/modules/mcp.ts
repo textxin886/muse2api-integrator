@@ -66,7 +66,7 @@ export const MCP_TOOLS: JsonObject[] = [
   ),
   tool(
     "video_generate",
-    "生视频：默认协议账号池；model=agnes-video-2.5-flash 走 Agnes 通道（720P/4-12秒/参考图最多5张）",
+    "生视频：默认协议账号池；model=ext:auto:video 走 API 渠道自动轮询，ext:渠道:模型 直达",
     {
       prompt: { type: "string" },
       first_frame: { type: "string" },

@@ -21,8 +21,14 @@ before(async () => {
       seen.push(`${req.method} ${req.url} auth=${req.headers.authorization} body=${body.slice(0, 200)}`);
       assert.equal(req.headers.authorization, "Bearer sk-mock-123");
       const json = (o: unknown) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
-      if (req.url === "/v1/chat/completions") {
+      if (req.url === "/v1/models") {
+        json({ data: [{ id: "qwen-plus" }, { id: "qwen-image" }, { id: "wan-t2v" }] });
+      } else if (req.url === "/v1/chat/completions") {
         const b = JSON.parse(body);
+        if (b.model === "bad-chat") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "上游故障" } })); return;
+        }
         assert.equal(b.model, "qwen-plus");
         if (b.stream) {
           res.writeHead(200, { "content-type": "text/event-stream" });
@@ -53,7 +59,7 @@ before(async () => {
     payload: { password: "pw123456", remember: true } });
   cookie = String(setup.headers["set-cookie"]).split(";")[0];
   const created = await app.inject({ method: "POST", url: "/api/external-channels",
-    headers: { cookie }, payload: { name: "千问", baseUrl: `http://127.0.0.1:${port}/v1`,
+    headers: { cookie }, payload: { name: "渠道一", baseUrl: `http://127.0.0.1:${port}/v1`,
       apiKey: "sk-mock-123", models: [
         { id: "qwen-plus", capability: "chat" },
         { id: "qwen-image", capability: "image" },
@@ -73,7 +79,8 @@ test("外部模型出现在 /v1/models 与工作台模型表", async () => {
   const r = await app.inject({ url: "/v1/models", headers: { authorization: `Bearer ${KEY}` } });
   assert.ok(r.json().data.some((m: { id: string }) => m.id === ext("qwen-plus")));
   const w = await app.inject({ url: "/api/external-models", headers: { cookie } });
-  assert.equal(w.json().models.length, 3);
+  assert.equal(w.json().models.length, 6); // 3 具体 + 3 自动轮询
+  assert.ok(w.json().models.some((m: { id: string }) => m.id === "ext:auto:chat"));
 });
 
 test("聊天转发 + 流式透传 + 工作台 generate", async () => {
@@ -109,6 +116,57 @@ test("视频创建包 id + 轮询 + content 透传", async () => {
   const c = await app.inject({ url: `/v1/videos/${encodeURIComponent(r.json().id)}/content`,
     headers: { authorization: `Bearer ${KEY}` } });
   assert.equal(c.body, "MP4DATA");
+});
+
+
+test("测试连接 + 多渠道自动轮询失败换下一个 + 冷却恢复", async () => {
+  const t = await app.inject({ method: "POST", url: "/api/external-channels/test",
+    headers: { cookie }, payload: { id: channelId } });
+  assert.equal(t.json().ok, true, t.body);
+  assert.equal(t.json().models, 3);
+  const port = (upstream.address() as { port: number }).port;
+  const c2 = await app.inject({ method: "POST", url: "/api/external-channels",
+    headers: { cookie }, payload: { name: "渠道二",
+      baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "sk-mock-123",
+      models: [{ id: "bad-chat", capability: "chat" }] } });
+  assert.equal(c2.statusCode, 200, c2.body);
+  const ch2 = c2.json().channel.id;
+  const badCount = () => seen.filter((x) => x.includes("bad-chat")).length;
+  process.env.EXT_CHANNEL_COOLDOWN_MS = "80";
+  try {
+    // 轮询多轮：坏模型被试到后自动换下一个，全部成功
+    for (let i = 0; i < 4; i++) {
+      const g = await app.inject({ method: "POST", url: "/api/external/generate",
+        headers: { cookie },
+        payload: { kind: "chat", model: "ext:auto:chat", prompt: "hi" } });
+      assert.equal(g.statusCode, 200, g.body);
+      assert.equal(g.json().text, "外部回复");
+      assert.match(g.json().model, /^ext:ch_/);
+    }
+    assert.ok(badCount() >= 1, "坏模型应被轮询试到并故障转移");
+    // /v1 自动轮询同样通
+    const v = await v1("/v1/chat/completions",
+      { model: "ext:auto:chat", messages: [{ role: "user", content: "hi" }] });
+    assert.equal(v.json().choices[0].message.content, "外部回复");
+    // 冷却恢复：等冷却过期后坏模型会再次被轮询到
+    const beforeCount = badCount();
+    await new Promise((r) => setTimeout(r, 150));
+    for (let i = 0; i < 4 && badCount() === beforeCount; i++) {
+      await app.inject({ method: "POST", url: "/api/external/generate",
+        headers: { cookie },
+        payload: { kind: "chat", model: "ext:auto:chat", prompt: "hi" } });
+    }
+    assert.ok(badCount() > beforeCount, "冷却后应恢复轮询");
+  } finally { delete process.env.EXT_CHANNEL_COOLDOWN_MS; }
+  // 停用渠道二后其模型不再出现
+  const off = await app.inject({ method: "PUT", url: `/api/external-channels/${ch2}`,
+    headers: { cookie }, payload: { enabled: false } });
+  assert.equal(off.json().channel.enabled, false);
+  const w = await app.inject({ url: "/api/external-models", headers: { cookie } });
+  assert.ok(!w.json().models.some((m: { model: string }) => m.model === "bad-chat"));
+  const del2 = await app.inject({ method: "DELETE",
+    url: `/api/external-channels/${ch2}`, headers: { cookie } });
+  assert.equal(del2.statusCode, 200);
 });
 
 test("能力不匹配与删渠道", async () => {

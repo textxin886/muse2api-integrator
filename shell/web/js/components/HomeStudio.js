@@ -12,8 +12,7 @@ const MODES = [
 const MODELS = {
   agent: [["muse-spark", "muse-spark · 对话"]],
   image: [["muse-image", "muse-image · 生图"]],
-  video: [["muse-video", "muse-video · 生视频"],
-          ["agnes-video-2.5-flash", "agnes-video-2.5-flash · Agnes"]],
+  video: [["muse-video", "muse-video · 生视频"]],
   audio: [["muse-spark", "muse-spark · 配音脚本"]],
 };
 const PROMPTS = [
@@ -71,7 +70,7 @@ export default {
     models() {
       const cap = { agent: "chat", image: "image", video: "video", audio: "chat" }[this.mode];
       const ext = this.extModels.filter(m => m.capability === cap)
-        .map(m => [m.id, m.label + " · 外部"]);
+        .map(m => [m.id, m.label + (m.auto ? "" : " · 外部")]);
       return [...(MODELS[this.mode] || MODELS.agent), ...ext];
     },
     placeholder() {

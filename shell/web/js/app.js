@@ -1,8 +1,6 @@
 import { api, fmtDateTime } from "./api.js";
 import AccountPool from "./components/AccountPool.js";
-import AccountConsole from "./components/AccountConsole.js";
 import QuotaBoard from "./components/QuotaBoard.js";
-import GroupChat from "./components/GroupChat.js";
 import CleanupPanel from "./components/CleanupPanel.js";
 import QuickLinks from "./components/QuickLinks.js";
 import TasksPage from "./components/TasksPage.js";
@@ -22,7 +20,6 @@ const NAV = [
   ["home", "home", "首页"],
   ["accounts", "accounts", "账号池"],
   ["quota", "receipt", "额度看板"],
-  ["chat", "rocket", "聊天"],
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
   ["tasks", "tasks", "任务记录"],
@@ -32,17 +29,13 @@ const NAV = [
   ["settings", "settings", "设置"],
 ];
 const ALIAS = {
-  console: "chat",        // 旧「多账号控制台」= 私聊
   skills: "home", skill: "home", kernels: "home",  // 内核/技能已下线（全自研）
   overview: "home", bigscreen: "home", dashboard: "home",
-  canvas: "home", groups: "chat", group: "chat", api: "docs", im: "chat", private: "chat",
+  canvas: "home", api: "docs",
+  // 聊天/群聊已下线（主人定版），旧链接回首页
+  chat: "home", groups: "home", group: "home", console: "home", im: "home", private: "home",
 };
 const hashOf = (k) => (k === "home" ? "#/" : "#/" + k);
-// 聊天页内切换：#/chat 私聊，旧 #/groups（及 #/group）直达群聊页签
-const chatTabFromHash = () => {
-  const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
-  return (k === "groups" || k === "group") ? "groups" : "chat";
-};
 const pageFromHash = () => {
   const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
   if (!k) return "home";
@@ -51,13 +44,13 @@ const pageFromHash = () => {
 };
 
 const App = {
-  components: { AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
+  components: { AccountPool, QuotaBoard, CleanupPanel, QuickLinks,
     TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage, AssistantPage, ScheduleBoard },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
-    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, chatTab: chatTabFromHash() }),
+    authChecked: false, needSetup: false, authed: false, updating: false, summary: null }),
   async mounted() {
-    addEventListener("hashchange", () => { this.page = pageFromHash(); this.chatTab = chatTabFromHash(); });
+    addEventListener("hashchange", () => { this.page = pageFromHash(); });
     const setVvh = () => document.documentElement.style.setProperty(
       "--vvh", (window.visualViewport?.height || innerHeight) + "px");
     setVvh(); addEventListener("resize", setVvh);
@@ -104,18 +97,12 @@ const App = {
       this.summary = null; this.update = null; this.err = "";
     },
     go(k) {
-      if (k === "groups" || k === "group") this.chatTab = "groups";
-      else if (k === "chat") this.chatTab = "chat";
       const key = ALIAS[k] || k;
       this.page = NAV.some(n => n[0] === key) ? key : "home";
-      // 用 location.hash 写入规范路由（#/xxx），可分享/可前进后退；
-      // hashchange 会再同步一次 page，结果一致。
-      const target = (this.page === "chat" && this.chatTab === "groups")
-        ? "#/groups" : hashOf(this.page);
+      const target = hashOf(this.page);
       if (location.hash !== target) location.hash = target;
       window.scrollTo({ top: 0 });
     },
-    switchChat(tab) { this.go(tab === "groups" ? "groups" : "chat"); },
     openCanvasPro() { location.href = "/canvas-pro"; },
     async refresh() {
       this.loading = true; this.err = "";
@@ -139,7 +126,6 @@ const App = {
       <div class="wb-side-group">创作</div>
       <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作台</button>
       <button class="wb-side-item" @click="openCanvasPro">无限画布</button>
-      <button class="wb-side-item" :class="{on: page==='chat'}" @click="go('chat')">聊天<span class="wb-side-badge">单聊/群聊</span></button>
       <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
       <button class="wb-side-item" :class="{on: page==='assistant'}" @click="go('assistant')">小助理</button>
       <div class="wb-side-group">管理</div>
@@ -158,7 +144,7 @@ const App = {
         </span>
       </div>
     </aside>
-    <main class="wb-main" :class="{ full: page==='chat' }">
+    <main class="wb-main">
       <header v-if="page!=='home'" class="wb-header">
         <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
@@ -171,7 +157,7 @@ const App = {
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
-      <nav v-if="page!=='home' && page!=='chat'" class="wb-crumb" aria-label="面包屑">
+      <nav v-if="page!=='home'" class="wb-crumb" aria-label="面包屑">
         <a href="#/" @click.prevent="go('home')">首页</a>
         <span class="sep">/</span>
         <span class="cur">{{ nav.find(n=>n[0]===page)?.[2] }}</span>
@@ -180,16 +166,6 @@ const App = {
 
       <home-studio v-if="page==='home'" :accounts="accounts" :health="health"
                    :summary="summary" @go="go" />
-      <template v-else-if="page==='chat'">
-        <div class="chat-tabs" role="tablist" aria-label="私聊群聊切换">
-          <button type="button" role="tab" :aria-selected="chatTab==='chat'"
-                  :class="{ on: chatTab==='chat' }" @click="switchChat('chat')">私聊</button>
-          <button type="button" role="tab" :aria-selected="chatTab==='groups'"
-                  :class="{ on: chatTab==='groups' }" @click="switchChat('groups')">群聊</button>
-        </div>
-        <account-console v-if="chatTab==='chat'" />
-        <group-chat v-else />
-      </template>
       <quota-board v-else-if="page==='quota'" />
       <template v-else-if="page==='accounts'"><schedule-board :accounts="accounts" /><account-pool :accounts="accounts" :loading="loading" @refresh="refresh" /></template>
       <proxy-page v-else-if="page==='proxy'" :accounts="accounts" @refresh="refresh" @go="go" />

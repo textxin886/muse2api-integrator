@@ -1,9 +1,10 @@
 /**
- * 自定义 OpenAI 兼容渠道（千问/DeepSeek/硅基流动等 OpenAI 格式 API）。
+ * API 渠道（OpenAI 格式）：用户自加多个渠道，每渠道多个聊天/生图/生视频模型。
  * 配置存 data/external-channels.json（600，API Key 只写不回显）；
- * 外部模型对外 id = ext:<渠道id>:<上游模型id>，聊天/生图/生视频
- * 经后端代理转发到渠道 Base URL 的 OpenAI 格式接口。
- * 视频各家差异大：按 OpenAI /videos 透传+轮询，任务 id 包一层渠道前缀。
+ * 模型对外 id = ext:<渠道id>:<上游模型id>，经后端带钥转发。
+ * 自动轮询 id = ext:auto:<chat|image|video>：同能力跨渠道轮换选用，
+ * 失败自动换下一个重试，失败模型冷却后恢复（同 Muse 账号池调度）；
+ * 指定具体模型直达，不轮换。
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,9 +26,28 @@ export function parseExtModel(v: unknown): { channelId: string; modelId: string 
   return { channelId: rest.slice(0, i), modelId: rest.slice(i + 1) };
 }
 
+export const isAutoModel = (v: unknown, cap?: Capability): boolean => {
+  const s = String(v ?? "");
+  return s === "auto" || (cap ? s === `ext:auto:${cap}` : /^ext:auto:(chat|image|video)$/.test(s));
+};
+export const autoModelId = (cap: Capability) => `ext:auto:${cap}`;
+const CAP_LABEL: Record<Capability, string> = { chat: "聊天", image: "生图", video: "生视频" };
+
+interface SchedState { rr: Record<string, number>; cooldown: Map<string, number> }
+const SCHED = new Map<string, SchedState>();
+const cooldownMs = (status?: number) =>
+  Number(process.env.EXT_CHANNEL_COOLDOWN_MS) ||
+  (status === 429 ? 300_000 : 60_000);
+
 export class ExternalChannels {
   private file: string;
-  constructor(dataDir: string) { this.file = join(dataDir, "external-channels.json"); }
+  private sched: SchedState;
+  constructor(dataDir: string) {
+    this.file = join(dataDir, "external-channels.json");
+    let st = SCHED.get(this.file);
+    if (!st) { st = { rr: {}, cooldown: new Map() }; SCHED.set(this.file, st); }
+    this.sched = st;
+  }
   list(): ExternalChannel[] {
     try {
       const v = JSON.parse(readFileSync(this.file, "utf-8"));
@@ -47,13 +67,56 @@ export class ExternalChannels {
       has_key: Boolean(c.apiKey), models: c.models,
     }));
   }
-  models() {
+  /** 同能力全部可用候选（启用渠道），顺序即配置顺序。 */
+  candidates(cap: Capability) {
     return this.list().filter((c) => c.enabled !== false).flatMap((c) =>
+      c.models.filter((m) => m.capability === cap)
+        .map((m) => ({ channel: c, model: m, key: extModelId(c.id, m.id) })));
+  }
+  models() {
+    const real = this.list().filter((c) => c.enabled !== false).flatMap((c) =>
       c.models.map((m) => ({
         id: extModelId(c.id, m.id), channel_id: c.id, channel_name: c.name,
-        model: m.id, capability: m.capability,
+        model: m.id, capability: m.capability, auto: false,
         label: `${c.name} · ${m.id}`,
       })));
+    const autos = (["chat", "image", "video"] as Capability[])
+      .filter((cap) => this.candidates(cap).length)
+      .map((cap) => ({
+        id: autoModelId(cap), channel_id: "auto", channel_name: "自动轮询",
+        model: "auto", capability: cap, auto: true,
+        label: `自动轮询 · ${CAP_LABEL[cap]}`,
+      }));
+    return [...autos, ...real];
+  }
+  /** 轮询取下一个候选：轮换顺序、跳过冷却与已试；全冷却返回 null。 */
+  pickAuto(cap: Capability, exclude: Set<string> = new Set()) {
+    const all = this.candidates(cap).filter((x) => !exclude.has(x.key));
+    if (!all.length) return null;
+    const now = Date.now();
+    const start = (this.sched.rr[cap] ?? 0) % all.length;
+    for (let i = 0; i < all.length; i++) {
+      const cand = all[(start + i) % all.length];
+      if ((this.sched.cooldown.get(cand.key) ?? 0) <= now) {
+        this.sched.rr[cap] = start + i + 1;
+        return cand;
+      }
+    }
+    return null;
+  }
+  /** 是否还有未冷却、未试过的候选（不推进轮换指针）。 */
+  hasAvailable(cap: Capability, exclude: Set<string> = new Set()): boolean {
+    const now = Date.now();
+    return this.candidates(cap).some((x) =>
+      !exclude.has(x.key) && (this.sched.cooldown.get(x.key) ?? 0) <= now);
+  }
+  markFailure(key: string, status?: number): void {
+    this.sched.cooldown.set(key, Date.now() + cooldownMs(status));
+  }
+  markSuccess(key: string): void { this.sched.cooldown.delete(key); }
+  /** 冷却剩余毫秒（0=可用），供状态展示/测试。 */
+  cooldownLeft(key: string): number {
+    return Math.max(0, (this.sched.cooldown.get(key) ?? 0) - Date.now());
   }
   resolve(modelValue: unknown, capability?: Capability) {
     const p = parseExtModel(modelValue);
