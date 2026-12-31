@@ -26,5 +26,49 @@
 <body>
 <div id="app"></div>
 <script type="module" src="js/app.js"></script>
+<script>
+/* 画布入口：首页「创作画布」卡默认进无限画布（/canvas-pro，infinite-canvas
+   集成）；旧画布保留为「本地/兜底」入口（#/canvas），Node 不可用时兜底。
+   只在 index.html 挂钩子，不改工作台组件。 */
+(function () {
+  function isCanvasTile(el) {
+    var tile = el.closest && el.closest(".hg-tile");
+    if (!tile) return false;
+    var name = tile.querySelector(".hg-name");
+    return name && name.textContent.trim() === "创作画布";
+  }
+  document.addEventListener("click", function (e) {
+    if (e.target.closest && e.target.closest("[data-canvas-legacy]")) return;
+    var link = e.target.closest && e.target.closest('a[href="#/canvas"]');
+    if (link || isCanvasTile(e.target)) {
+      e.preventDefault(); e.stopPropagation();
+      location.href = "/canvas-pro";
+    }
+  }, true);
+  function decorate() {
+    var tiles = document.querySelectorAll(".hg-tile");
+    for (var i = 0; i < tiles.length; i++) {
+      var name = tiles[i].querySelector(".hg-name");
+      if (!name || name.textContent.trim() !== "创作画布") continue;
+      var desc = tiles[i].querySelector(".hg-desc");
+      if (desc && desc.textContent.indexOf("无限画布") < 0)
+        desc.textContent = "无限画布：节点编排生图、生视频与对话";
+      tiles[i].title = "打开无限画布（默认）";
+      var grid = tiles[i].closest(".hg");
+      if (grid && !grid.querySelector("[data-canvas-legacy]")) {
+        var row = document.createElement("div");
+        row.style.cssText = "margin-top:10px;font-size:13px;color:#9aa0ad";
+        row.innerHTML = '旧版创作画布仍可使用：<a data-canvas-legacy href="#/canvas" ' +
+          'style="color:#9aa0ad;text-decoration:underline">旧画布（本地/兜底）</a>' +
+          '（无限画布需要 Node 运行时，不可用时用它）';
+        grid.appendChild(row);
+      }
+    }
+  }
+  new MutationObserver(decorate).observe(document.body,
+    { childList: true, subtree: true });
+  decorate();
+})();
+</script>
 </body>
 </html>

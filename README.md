@@ -51,6 +51,9 @@ Vue 工作台数据大屏、多账号控制台、节点画布、账号登录器 
 - **节点画布**：多工作区标签页（新建/复制/改名/删除），提示词/
   上传图片/首帧生图 → 视频 → 预览，多张首帧连入同一视频节点
   （第一张作首帧、其余作参考），自动保存，侧边栏内打开。
+- **专业画布**：内嵌 infinite-canvas（MIT，© basketikun，许可与出处
+  随包保留），项目/素材库/提示词库/插件，生成走自家账号池 `/v1`；
+  绿色包与 Docker 开箱可用，服务器装一次即可（见下），旧画布保留兜底。
 - **任务记录 / 媒体库**：生成任务列表、媒体预览与批量删除。
 - **接口文档页**：chat/image/video/quota/cleanup 示例带一键复制。
 - **OpenAI 兼容接口**：`/v1/chat/completions`、`/v1/responses`、
@@ -141,6 +144,29 @@ cd muse2api-integrator
 python launcher/launcher.py   # 生成 .env、单进程拉起 shell
 ```
 
+## 专业画布与三形态
+
+专业画布是 Node>=22 的本地服务，由工作台自动拉起、只绑 127.0.0.1，
+对外经工作台鉴权访问，**画布端口（默认 17372）不要对外开放**
+（安全组/防火墙/Docker 都不要映射，它本体无登录保护）。
+
+| 形态 | 新画布 | 说明 |
+|---|---|---|
+| Windows/Linux 绿色包 | ✅ 开箱可用 | 包内已带 Node 运行时 + 画布，不用自己装 Node |
+| 服务器（宝塔/Docker） | ✅ 装一次 | Docker 镜像已内嵌；宝塔在项目目录跑 `python packaging/install_canvas.py`（内嵌 Node），或面板装 Node>=22 后跑 `--system-node` |
+| 安卓 APK 本地模式 | 旧画布 | 手机跑不了 Node 服务，本地模式继续用旧画布 |
+| 安卓 APK 连服务器 | ✅ 跟随服务器 | 服务器有新画布就用新画布，无需更新 APK |
+
+降级：服务器没装 Node/vendor 或 Node 版本 <22 时，工作台自动改用
+旧画布，其余功能不受影响；补跑安装脚本并重启即恢复。
+自检：`python packaging/canvas_check.py --smoke`。
+强制旧画布：环境变量 `CANVAS_PRO_ENABLED=0`。
+
+画布数据在 `data/canvas-pro/`（项目/素材/渠道配置，渠道密钥在
+`private/` 子目录）：备份整个 `data/` 即同时备份账号池与画布，
+备份文件按凭据库保管。细节与体积账见
+[packaging/CANVAS-PACKAGING.md](packaging/CANVAS-PACKAGING.md)。
+
 ## 架构
 
 ```
@@ -148,6 +174,9 @@ shell/      自有工程（全原创）
   web/      工作台（Vue 3 + Element Plus CDN，组件拆分）
   api/      后端 FastAPI + 协议直连内核 + /v1 接口 + 账号池，前端不带钥
 launcher/   启动器 + 账号登录器 + 工作台桌面版 exe + 安卓版 APK + 清理脚本
+packaging/  绿色包组装 + 专业画布安装/检测（install_canvas.py / canvas_check.py）
+vendor/     专业画布 infinite-canvas（构建/部署时现装，不进 git）
+runtime/    包内 Python 与 Node 运行时（绿色包/内嵌形态，不进 git）
 kernels/    内核清单（只放 kernel.json，不带本体）
 skills/     技能插槽，一技能一文件夹
 data/       运行时数据与密钥（不进 git，更新永不覆盖）

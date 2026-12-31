@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ SHELL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHELL))
 
 os.environ["UPSTREAM_API_KEY"] = "test-key"  # auth._api_key_ok 读 env 优先
+os.environ["MUSE2API_KEY"] = "test-key"  # 优先于 UPSTREAM，防其他测试文件污染 env
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -59,9 +61,16 @@ class OpenAIAPITest(unittest.TestCase):
         tmp.close()
         self.addCleanup(os.unlink, tmp.name)
 
+        # 视频任务落盘指到临时目录，测试绝不写真实 data/video_tasks.json
+        self._tasks_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tasks_dir.cleanup)
+        self.tasks_file = Path(self._tasks_dir.name) / "video_tasks.json"
+
         patchers = [
             mock.patch.object(protocol_kernel, "protocol_chat", fake_chat),
             mock.patch.object(openai_api, "ACCOUNTS_FILES", (Path(tmp.name),)),
+            mock.patch.object(openai_api, "VIDEO_TASKS_FILE",
+                              self.tasks_file),
         ]
         for p in patchers:
             p.start()
@@ -477,6 +486,387 @@ class OpenAIAPITest(unittest.TestCase):
         r = self.client.get("/v1/videos/nope", headers=AUTH)
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.json()["error"]["code"], "video_not_found")
+
+
+    # ---------------------------------------------- /v1 补齐（方案一）
+    PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"
+
+    def _decode_data_url(self, url):
+        header, _, payload = url.partition(",")
+        return header, base64.b64decode(payload)
+
+    def _raw_multipart(self, fields):
+        """手拼真 multipart（无文件时 httpx data= 会退化 urlencoded，
+        画布 FormData 永远是 multipart，须单独覆盖此形态）。"""
+        boundary = "----testboundary42"
+        chunks = []
+        for k, v in fields.items():
+            chunks.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; "
+                f'name="{k}"\r\n\r\n{v}\r\n'.encode())
+        chunks.append(f"--{boundary}--\r\n".encode())
+        return b"".join(chunks), {
+            "Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+    def test_images_edits_single_and_multi(self):
+        seen = []
+
+        async def fake_image(account, prompt, refs=None, **kw):
+            seen.append((prompt, list(refs or []), kw))
+            return {"url": "https://example.invalid/edited.png"}
+        with mock.patch.object(protocol_kernel, "protocol_image",
+                               fake_image, create=True):
+            # 单图：字段 image，n 字符串，画布脚本同款字段
+            r = self.client.post(
+                "/v1/images/edits", headers=AUTH,
+                data={"model": "muse-image", "prompt": "把猫改成狗",
+                      "n": "2", "output_format": "png",
+                      "response_format": "b64_json", "size": "1024x1024"},
+                files={"image": ("ref.png", self.PNG, "image/png")})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual([d["url"] for d in r.json()["data"]],
+                             ["https://example.invalid/edited.png"] * 2)
+            self.assertEqual(len(seen), 2)          # n=2 循环调内核
+            prompt, refs, kw = seen[0]
+            self.assertEqual(prompt, "把猫改成狗")
+            self.assertEqual(len(refs), 1)
+            header, raw = self._decode_data_url(refs[0])
+            self.assertEqual(header, "data:image/png;base64")
+            self.assertEqual(raw, self.PNG)          # 文件原样转 data_url
+            self.assertEqual(kw.get("size"), "1024x1024")  # size 下发
+
+            # 多图：字段 image[]，顺序保留
+            seen.clear()
+            png2 = b"\x89PNG\r\n\x1a\n" + b"second"
+            r = self.client.post(
+                "/v1/images/edits", headers=AUTH,
+                data={"model": "muse-image", "prompt": "融合两图", "n": "1"},
+                files=[("image[]", ("ref.png", self.PNG, "image/png")),
+                       ("image[]", ("ref2.png", png2, "image/png"))])
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(len(r.json()["data"]), 1)
+            refs = seen[0][1]
+            self.assertEqual([self._decode_data_url(u)[1] for u in refs],
+                             [self.PNG, png2])
+
+    def test_images_edits_errors_and_n_clamp(self):
+        async def fake_image(account, prompt, refs=None, **kw):
+            return ["https://example.invalid/x.png"]
+        with mock.patch.object(protocol_kernel, "protocol_image",
+                               fake_image, create=True):
+            # 无文件 -> 可读 400 _err（urlencoded 与真 multipart 两形态）
+            r = self.client.post("/v1/images/edits", headers=AUTH,
+                                 data={"prompt": "改图"})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"]["param"], "image")
+            body, ctype = self._raw_multipart({"prompt": "改图"})
+            r = self.client.post("/v1/images/edits", content=body,
+                                 headers={**AUTH, **ctype})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"]["param"], "image")
+            self.assertIn("参考图", r.json()["error"]["message"])
+            # 空 prompt（带文件）-> 400 prompt
+            r = self.client.post(
+                "/v1/images/edits", headers=AUTH, data={"prompt": "  "},
+                files={"image": ("ref.png", self.PNG, "image/png")})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"]["param"], "prompt")
+            # n 非整数 -> 400；n 超上限钳到 4（与 generations 一致）
+            r = self.client.post(
+                "/v1/images/edits", headers=AUTH,
+                data={"prompt": "改图", "n": "abc"},
+                files={"image": ("ref.png", self.PNG, "image/png")})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"]["param"], "n")
+            r = self.client.post(
+                "/v1/images/edits", headers=AUTH,
+                data={"prompt": "改图", "n": "99"},
+                files={"image": ("ref.png", self.PNG, "image/png")})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(r.json()["data"]), 4)
+            # 非 multipart -> 可读 400，不是 FastAPI detail
+            r = self.client.post("/v1/images/edits", headers=AUTH,
+                                 json={"prompt": "改图"})
+            self.assertEqual(r.status_code, 400)
+            self.assertIn("error", r.json())
+        # 鉴权与 generations 一致
+        r = self.client.post(
+            "/v1/images/edits", data={"prompt": "改图"},
+            files={"image": ("ref.png", self.PNG, "image/png")})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"]["code"], "invalid_api_key")
+
+    def test_images_generations_size_downstream_quality_ignored(self):
+        seen = []
+
+        async def fake_image(account, prompt, **kw):
+            seen.append(kw)
+            return ["https://example.invalid/cat.png"]
+        with mock.patch.object(protocol_kernel, "protocol_image",
+                               fake_image, create=True):
+            r = self.client.post("/v1/images/generations", headers=AUTH,
+                                 json={"prompt": "一只猫",
+                                       "size": "1024x1024",
+                                       "quality": "high",
+                                       "response_format": "b64_json"})
+            self.assertEqual(r.status_code, 200)
+            # size 内核支持 -> 下发；quality 无对应参数 -> 不硬塞
+            self.assertEqual(seen, [{"size": "1024x1024"}])
+            # 无 size 时不传任何 kwarg（旧内核签名兼容）
+            seen.clear()
+            r = self.client.post("/v1/images/generations", headers=AUTH,
+                                 json={"prompt": "一只猫"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(seen, [{}])
+
+    def test_videos_multipart_with_and_without_reference(self):
+        seen = []
+
+        async def fake_video(account, prompt, **kw):
+            seen.append((prompt, kw))
+            return {"url": "https://example.invalid/wave.mp4"}
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video, create=True):
+            # 无参考图：画布永远真 multipart，seconds 字符串
+            body, ctype = self._raw_multipart(
+                {"model": "muse-video", "prompt": "海浪",
+                 "seconds": "5", "size": "1280x720"})
+            r = self.client.post("/v1/videos", content=body,
+                                 headers={**AUTH, **ctype})
+            self.assertEqual(r.status_code, 200, r.text)
+            j = r.json()
+            self.assertEqual(j["status"], "completed")
+            self.assertEqual(j["url"], "https://example.invalid/wave.mp4")
+            self.assertEqual(j["seconds"], "5")       # 登记原样回显
+            self.assertEqual(j["size"], "1280x720")
+            prompt, kw = seen[-1]
+            self.assertEqual(prompt, "海浪")
+            self.assertNotIn("first_frame", kw)
+            self.assertEqual(kw.get("duration"), 5.0)  # seconds 下发
+            self.assertEqual(kw.get("size"), "1280x720")
+
+            # 带参考图：input_reference -> first_frame data_url
+            r = self.client.post(
+                "/v1/videos", headers=AUTH,
+                data={"model": "muse-video", "prompt": "让图动起来",
+                      "seconds": "5"},
+                files={"input_reference": ("reference.png", self.PNG,
+                                           "image/png")})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["status"], "completed")
+            _prompt, kw = seen[-1]
+            header, raw = self._decode_data_url(kw["first_frame"])
+            self.assertEqual(header, "data:image/png;base64")
+            self.assertEqual(raw, self.PNG)
+
+            # multipart 空 prompt -> 可读 400
+            r = self.client.post("/v1/videos", headers=AUTH,
+                                 data={"model": "muse-video", "prompt": ""})
+            self.assertEqual(r.status_code, 400)
+            self.assertEqual(r.json()["error"]["param"], "prompt")
+        # multipart 也要鉴权
+        r = self.client.post("/v1/videos", data={"prompt": "海浪"})
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()["error"]["code"], "invalid_api_key")
+
+    def test_videos_json_regression_seconds_size_downstream(self):
+        seen = []
+
+        async def fake_video(account, prompt, **kw):
+            seen.append((prompt, kw))
+            return "https://example.invalid/wave.mp4"
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video, create=True):
+            r = self.client.post("/v1/videos", headers=AUTH, json={
+                "model": "sora", "prompt": "海浪", "seconds": 5,
+                "size": "1280x720"})
+            self.assertEqual(r.status_code, 200)
+            j = r.json()
+            self.assertEqual(j["model"], "muse-video")  # 别名照旧
+            self.assertEqual(j["seconds"], 5)           # JSON 原样回显
+            self.assertEqual(seen[-1][1],
+                             {"size": "1280x720", "duration": 5.0})
+            # 无 seconds/size：不传 kwarg，旧签名兼容
+            r = self.client.post("/v1/videos", headers=AUTH,
+                                 json={"prompt": "海浪"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(seen[-1][1], {})
+        # 非法 JSON 照旧 400 _err
+        r = self.client.post("/v1/videos", headers=AUTH, content=b"not-json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("error", r.json())
+
+    def test_video_content_forward_no_url_and_unknown(self):
+        self._without_kernel_fn("protocol_video_status")
+
+        async def fake_video_url(account, prompt, **kw):
+            return "https://example.invalid/wave.mp4"
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video_url, create=True):
+            vid = self.client.post("/v1/videos", headers=AUTH,
+                                   json={"prompt": "海浪"}).json()["id"]
+
+        async def fake_fetch(url):
+            self.assertEqual(url, "https://example.invalid/wave.mp4")
+            return b"fake-mp4-bytes", "video/mp4"
+        with mock.patch.object(openai_api, "_fetch_url_bytes", fake_fetch):
+            r = self.client.get(f"/v1/videos/{vid}/content", headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"fake-mp4-bytes")
+        self.assertIn("video/mp4", r.headers["content-type"])
+
+        # 转发下载失败 -> 502 可读 _err
+        async def failing_fetch(url):
+            raise OSError("连接被重置（mock）")
+        with mock.patch.object(openai_api, "_fetch_url_bytes",
+                               failing_fetch):
+            r = self.client.get(f"/v1/videos/{vid}/content", headers=AUTH)
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json()["error"]["code"],
+                         "video_content_fetch_failed")
+
+        # 进行中无 url -> 可读 404 _err
+        async def fake_video_task(account, prompt, **kw):
+            return "task-pending"
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video_task, create=True):
+            self.client.post("/v1/videos", headers=AUTH,
+                             json={"prompt": "海浪"})
+        r = self.client.get("/v1/videos/task-pending/content",
+                            headers=AUTH)
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()["error"]["code"],
+                         "video_content_not_available")
+        self.assertIn("尚无可下载内容", r.json()["error"]["message"])
+
+        # 未知 id -> 404 video_not_found；无鉴权 -> 401
+        r = self.client.get("/v1/videos/nope/content", headers=AUTH)
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()["error"]["code"], "video_not_found")
+        r = self.client.get(f"/v1/videos/{vid}/content")
+        self.assertEqual(r.status_code, 401)
+
+        # 登记 url 是 data: 时直接解码，不走网络
+        async def fake_video_data(account, prompt, **kw):
+            return ("data:video/mp4;base64,"
+                    + base64.b64encode(b"data-mp4").decode())
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video_data, create=True):
+            vid2 = self.client.post("/v1/videos", headers=AUTH,
+                                    json={"prompt": "海浪"}).json()["id"]
+        r = self.client.get(f"/v1/videos/{vid2}/content", headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"data-mp4")
+        self.assertIn("video/mp4", r.headers["content-type"])
+
+        # completed 但登记无 url：先问内核补 url 再转发，不直接 404
+        openai_api._register_video_task({
+            "id": "task-nourl", "model": "muse-video",
+            "status": "completed", "progress": 100,
+            "created_at": 1000, "seconds": None, "size": None,
+            "url": None, "account_id": "a1"})
+
+        async def fake_status(account, task_id):
+            return {"status": "completed", "progress": 100,
+                    "url": "https://example.invalid/wave.mp4"}
+        with mock.patch.object(protocol_kernel, "protocol_video_status",
+                               fake_status, create=True), \
+                mock.patch.object(openai_api, "_fetch_url_bytes",
+                                  fake_fetch):
+            r = self.client.get("/v1/videos/task-nourl/content",
+                                headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"fake-mp4-bytes")
+
+    def test_video_tasks_persist_reload_and_status_change(self):
+        self._without_kernel_fn("protocol_video_status")
+
+        async def fake_video_url(account, prompt, **kw):
+            return "https://example.invalid/done.mp4"
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video_url, create=True):
+            done_id = self.client.post(
+                "/v1/videos", headers=AUTH,
+                data={"model": "muse-video", "prompt": "海浪",
+                      "seconds": "5"}).json()["id"]
+
+        async def fake_video_task(account, prompt, **kw):
+            return "task-persist"
+        with mock.patch.object(protocol_kernel, "protocol_video",
+                               fake_video_task, create=True):
+            self.client.post("/v1/videos", headers=AUTH,
+                             json={"prompt": "海浪"})
+
+        # 已落盘：两条都在，字段齐全
+        self.assertTrue(self.tasks_file.exists())
+        saved = json.loads(self.tasks_file.read_text(encoding="utf-8"))
+        by_id = {t["id"]: t for t in saved["tasks"]}
+        self.assertEqual(by_id[done_id]["status"], "completed")
+        self.assertEqual(by_id[done_id]["url"],
+                         "https://example.invalid/done.mp4")
+        self.assertEqual(by_id[done_id]["seconds"], "5")
+        self.assertTrue(by_id[done_id]["account_id"])
+        self.assertEqual(by_id["task-persist"]["status"], "in_progress")
+
+        # 模拟重启：清内存 -> 从盘加载 -> GET 不 404
+        openai_api._VIDEO_TASKS.clear()
+        openai_api._VIDEO_TASKS.update(openai_api._load_video_tasks())
+        r = self.client.get(f"/v1/videos/{done_id}", headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "completed")
+        self.assertEqual(r.json()["url"],
+                         "https://example.invalid/done.mp4")
+        r = self.client.get("/v1/videos/task-persist", headers=AUTH)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "in_progress")
+
+        # 状态变更（轮询刷到 completed）也落盘，重启后仍是 completed
+        async def fake_status(account, task_id):
+            return {"status": "completed", "progress": 100,
+                    "url": "https://example.invalid/late.mp4"}
+        with mock.patch.object(protocol_kernel, "protocol_video_status",
+                               fake_status, create=True):
+            r = self.client.get("/v1/videos/task-persist", headers=AUTH)
+        self.assertEqual(r.json()["status"], "completed")
+        openai_api._VIDEO_TASKS.clear()
+        openai_api._VIDEO_TASKS.update(openai_api._load_video_tasks())
+        r = self.client.get("/v1/videos/task-persist", headers=AUTH)
+        self.assertEqual(r.json()["status"], "completed")
+        self.assertEqual(r.json()["url"],
+                         "https://example.invalid/late.mp4")
+
+        # 文件损坏容错：加载回 {}，不抛
+        self.tasks_file.write_text("{不是 json", encoding="utf-8")
+        self.assertEqual(openai_api._load_video_tasks(), {})
+        self.tasks_file.write_text('{"tasks": "形态不对"}',
+                                   encoding="utf-8")
+        self.assertEqual(openai_api._load_video_tasks(), {})
+        # 文件缺失同样回 {}
+        self.tasks_file.unlink()
+        self.assertEqual(openai_api._load_video_tasks(), {})
+
+    def test_video_tasks_concurrent_register(self):
+        import threading
+        openai_api._VIDEO_TASKS.clear()
+
+        def register(i):
+            openai_api._register_video_task({
+                "id": f"task-{i}", "model": "muse-video",
+                "status": "completed", "progress": 100,
+                "created_at": 1000 + i, "seconds": None, "size": None,
+                "url": f"https://example.invalid/{i}.mp4",
+                "account_id": "a1"})
+        threads = [threading.Thread(target=register, args=(i,))
+                   for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 并发写盘不丢条目、不写坏文件
+        loaded = openai_api._load_video_tasks()
+        self.assertEqual(len(loaded), 20)
+        self.assertEqual(loaded["task-7"]["url"],
+                         "https://example.invalid/7.mp4")
 
 
 if __name__ == "__main__":

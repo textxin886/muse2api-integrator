@@ -7,8 +7,14 @@ Python 运行时进 runtime/python（Win embeddable / Linux standalone），
 依赖 pip install --target 进包内 site-packages，全程不写系统目录/变量。
 
 用法：
-  python packaging/build_green.py --platform linux|windows [--skip-python]
+  python packaging/build_green.py --platform linux|windows [--skip-python] [--skip-canvas]
   --skip-python  本地验证用：用当前 python 建 venv 到 runtime/python
+  --skip-canvas  跳过专业画布（vendor + 内嵌 Node）；正式出包禁止跳过，
+                 无画布的包在运行时自动降级旧画布
+
+专业画布：vendor/infinite-canvas（@basketikun/infinite-canvas@1.0.0 锁定，
+MIT 保留 LICENSE/出处）+ runtime/node 官方 Node 二进制（锁定版本+SHA-256
+校验，只带二进制）。安装逻辑在 packaging/install_canvas.py，三形态共用。
 """
 from __future__ import annotations
 
@@ -24,6 +30,8 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import install_canvas  # noqa: E402  专业画布 vendor + Node 运行时安装
 DEPS = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "pydantic>=2.9",
         "requests>=2.32", "websocket-client>=1.8", "python-multipart>=0.0.9",
         "httpx", "pip", "virtualenv", "noiseprotocol", "websockets", "python-socks"]  # pip/virtualenv: 绿色包内建 venv-cleanup 用
@@ -61,8 +69,14 @@ def assemble(out: Path):
     for d in ("data", "logs", "tmp", "runtime"):
         (out / d).mkdir(exist_ok=True)
     (out / "data" / ".gitkeep").touch()
-    # 安全检查：绝不带密钥/代理/内核本体
-    for bad in (".env", "upstream", "data/account-proxy.txt", "data/accounts.json"):
+    (out / "data" / "canvas-pro").mkdir(exist_ok=True)  # 专业画布数据目录（空）
+    # 画布安装/检测脚本随包：服务器或绿色包更新后可单独重装/自检画布
+    (out / "packaging").mkdir(exist_ok=True)
+    for f in ("install_canvas.py", "canvas_check.py"):
+        shutil.copy2(ROOT / "packaging" / f, out / "packaging" / f)
+    # 安全检查：绝不带密钥/代理/内核本体/画布私有数据（渠道密钥在 private/）
+    for bad in (".env", "upstream", "data/account-proxy.txt", "data/accounts.json",
+                "data/canvas-pro/private", "data/canvas-pro/projects"):
         assert not (out / bad).exists(), f"绿色包不应包含 {bad}"
 
 
@@ -167,11 +181,17 @@ def main():
     ap.add_argument("--platform", choices=["linux", "windows"],
                     default="windows" if os.name == "nt" else "linux")
     ap.add_argument("--skip-python", action="store_true")
+    ap.add_argument("--skip-canvas", action="store_true",
+                    help="跳过专业画布 vendor+Node（仅本地快速验证，正式出包禁用）")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     out = Path(a.out) if a.out else ROOT / "dist" / f"muse2api-green-{a.platform}"
     assemble(out)
     install_python(out, a.platform, a.skip_python)
+    if a.skip_canvas:
+        print("[build] 已跳过专业画布（--skip-canvas），此包运行时降级旧画布")
+    else:
+        install_canvas.install(out, platform=a.platform)
     build_native(out, a.platform)
     build_account_login(out, a.platform)
     build_workbench_desktop(out, a.platform)

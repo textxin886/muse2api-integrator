@@ -4,10 +4,19 @@ shell 直映射协议内核，不经任何上游进程。
 只依赖协议内核约定，不碰上游：
 
 - protocol_kernel.protocol_chat(account, messages) -> str   （已实现，真会话）
-- protocol_kernel.protocol_image(account, prompt) -> list[str]  URL 列表（并行任务）
-- protocol_kernel.protocol_video(account, prompt) -> str  任务 id 或 URL（并行任务）
+- protocol_kernel.protocol_image(account, prompt, refs=[data_url,...])
+  -> list[str]|dict  URL 列表（并行任务）；refs 为参考图（images/edits）。
+- protocol_kernel.protocol_video(account, prompt, first_frame=data_url)
+  -> str|dict  任务 id 或 URL（并行任务）；first_frame 为图生视频首帧。
   可选 protocol_video_status(account, task_id) -> dict|str，若内核提供则轮询时调用。
 媒体函数缺失时对应路由明确 503，不回退上游、不假装成功。
+
+媒体参数下发：内核 protocol_media 支持 size/duration，/v1 的 size 与
+seconds（->duration）有值时透传；quality/output_format/background/
+response_format 内核无对应参数，静默忽略、结果仍回 url（如实记录，
+不硬塞进 prompt）。videos 兼容 multipart（画布 openai-video 脚本形态）
+与原 JSON 两种请求体；视频任务登记落盘 data/video_tasks.json，
+重启后 GET /v1/videos/{id} 与 /content 仍可查。
 
 关键适配（protocol_chat 的语义决定）：
 内核每账号一条长连接+一个持久 session，只取 messages 里末条 user，
@@ -36,17 +45,20 @@ function_call（Responses），解析容忍裸 JSON/XML 标签/函数式写法�
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 import os
 import re
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 try:  # cd shell && uvicorn api.main:app（与 main.py / console.py 同约定）
     from api import accounts as _account_pool, auth, protocol_kernel, scheduler
@@ -216,8 +228,11 @@ def _no_account_err(kind: str = "chat") -> JSONResponse:
                 "server_error", "no_available_account")
 
 
-async def _call_kernel(kind: str, fn_name: str, *args):
+async def _call_kernel(kind: str, fn_name: str, *args, **kwargs):
     """轮转选号调用内核函数，失败切下一个号（最多试 3 个）。
+
+    kwargs 仅在调用方确有可选参数（refs/first_frame/size/duration）
+    时传入，无值不传，保持内核旧签名兼容。
 
     返回 (result, account, error_response)；三者中 result/error_response 恰一非空。
     函数缺失（并行任务未落地）直接 503，不重试。
@@ -235,7 +250,7 @@ async def _call_kernel(kind: str, fn_name: str, *args):
     pool = _account_pool.get_default_pool()
     for account in candidates[:5]:
         try:
-            result = fn(account, *args)
+            result = fn(account, *args, **kwargs)
             if asyncio.iscoroutine(result):
                 result = await result
             scheduler.mark_success(pool, account)
@@ -1040,28 +1055,157 @@ async def anthropic_messages(request: Request):
             "stop_sequence": None, "usage": usage}
 
 
+# ---------------------------------------------------------- multipart 解析
+# requirements.txt 无 python-multipart，Starlette 的 request.form() 用不了；
+# 这里手写最小 multipart/form-data 解析（画布 openai-image/openai-video
+# 脚本的字段+文件形态），不引入新依赖。文件内容按 boundary 切分，
+# boundary 由客户端随机生成，正文撞上完整分隔串的概率可忽略。
+
+_MAX_MULTIPART_BYTES = 64 * 1024 * 1024
+
+_EXT_MIME = {".png": "image/png", ".jpg": "image/jpeg",
+             ".jpeg": "image/jpeg", ".webp": "image/webp",
+             ".gif": "image/gif", ".bmp": "image/bmp"}
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return None
+
+
+def _parse_multipart(content_type: str, body: bytes):
+    """multipart/form-data -> (fields, files)；解析不了返回 None。
+
+    fields: {name: str}（同名后者覆盖）；files: [(name, filename,
+    content_type, bytes)]，保留顺序，image/image[] 等同名多文件都在。
+    空文件选择（filename="" 且无内容）跳过，不算带了文件。
+    """
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or "")
+    if not m:
+        return None
+    boundary = (m.group(1) or m.group(2)).strip().encode("utf-8", "ignore")
+    if not boundary:
+        return None
+    delim = b"--" + boundary
+    if body.startswith(delim):
+        body = b"\r\n" + body
+    fields: dict[str, str] = {}
+    files: list[tuple[str, str, str, bytes]] = []
+    for segment in body.split(b"\r\n" + delim):
+        if not segment or segment.startswith(b"--"):
+            continue  # 前导空白 / 结尾分隔
+        header_blob, sep, data = segment.partition(b"\r\n\r\n")
+        if not sep:
+            header_blob, sep, data = segment.partition(b"\n\n")
+            if not sep:
+                continue
+        headers = {}
+        for line in header_blob.replace(b"\r\n", b"\n").split(b"\n"):
+            key, colon, val = line.partition(b":")
+            if colon:
+                headers[key.strip().lower().decode("latin-1")] = \
+                    val.strip().decode("utf-8", "replace")
+        disp = headers.get("content-disposition", "")
+        name_m = re.search(r'name="([^"]*)"', disp) or \
+            re.search(r"name=([^;]+)", disp)
+        if not name_m:
+            continue
+        name = name_m.group(1).strip()
+        fn_m = re.search(r'filename="([^"]*)"', disp)
+        if fn_m is not None:
+            if fn_m.group(1) == "" and not data:
+                continue
+            files.append((name, fn_m.group(1),
+                          headers.get("content-type", ""), data))
+        else:
+            fields[name] = data.decode("utf-8", "replace")
+    return fields, files
+
+
+async def _form_body(request: Request):
+    """读表单请求体；返回 (fields, files, error_response)。
+
+    主形态 multipart/form-data（画布/SDK）；无文件时部分客户端会退化
+    成 application/x-www-form-urlencoded，也接受（files 为空，
+    edits 随后给无文件可读错误，videos 无参考图照常创建）。"""
+    ctype = request.headers.get("content-type", "").lower()
+    if not ctype.startswith(("multipart/form-data",
+                             "application/x-www-form-urlencoded")):
+        return None, None, _err(
+            400, "请求须为 multipart/form-data（字段 + 文件）",
+            param="content-type")
+    body = await request.body()
+    if len(body) > _MAX_MULTIPART_BYTES:
+        return None, None, _err(
+            413, f"请求体过大（上限 {_MAX_MULTIPART_BYTES // (1024 * 1024)}MB）",
+            param="image")
+    if ctype.startswith("application/x-www-form-urlencoded"):
+        fields = dict(urllib.parse.parse_qsl(
+            body.decode("utf-8", "replace"), keep_blank_values=True))
+        return fields, [], None
+    parsed = _parse_multipart(ctype, body)
+    if parsed is None:
+        return None, None, _err(400, "multipart 解析失败（缺 boundary）",
+                                param="content-type")
+    return parsed[0], parsed[1], None
+
+
+def _file_data_url(filename: str, content_type: str, data: bytes) -> str:
+    """上传文件 -> data_url（内核 refs/first_frame 约定形态）。"""
+    mime = (content_type or "").split(";")[0].strip().lower()
+    if not mime or mime == "application/octet-stream":
+        mime = _sniff_image_mime(data) or _EXT_MIME.get(
+            Path(filename or "").suffix.lower(), "image/png")
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
+
+
+def _clamp_n(value):
+    """n 钳制 1–4（与 generations 原口径一致）；返回 (n, error_response)。"""
+    try:
+        return max(1, min(4, int(value or 1))), None
+    except (TypeError, ValueError):
+        return None, _err(400, "n 必须是整数", param="n")
+
+
+def _size_kwarg(value) -> dict:
+    """size 有值才下发内核 protocol_media(size=...)，无值不传。"""
+    size = str(value or "").strip()
+    return {"size": size} if size else {}
+
+
+def _duration_kwarg(value) -> dict:
+    """seconds -> 内核 protocol_media(duration=...)；解析不了/非正不下发
+    （任务登记仍原样回显 seconds，不因格式问题整单失败）。"""
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return {}
+    return {"duration": duration} if duration > 0 else {}
+
+
 # --------------------------------------------------- /v1/images/generations
 
-@router.post("/images/generations")
-async def images_generations(request: Request):
-    if (err := _check_auth(request)) is not None:
-        return err
-    body, err = await _json_body(request)
-    if err is not None:
-        return err
-    prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
-        return _err(400, "prompt 不能为空", param="prompt")
-    try:
-        n = max(1, min(4, int(body.get("n") or 1)))
-    except (TypeError, ValueError):
-        return _err(400, "n 必须是整数", param="n")
+async def _generate_images(prompt: str, n: int, refs=None, size=None):
+    """循环调内核 protocol_image 凑 n 张；返回 (urls, error_response)。"""
     urls: list[str] = []
     while len(urls) < n:
+        kwargs = {}
+        if refs:
+            kwargs["refs"] = refs
+        kwargs.update(_size_kwarg(size))
         result, _account, err = await _call_kernel(
-            "image", "protocol_image", prompt)
+            "image", "protocol_image", prompt, **kwargs)
         if err is not None:
-            return err
+            return None, err
         if isinstance(result, dict):
             got = [m.get("url") for m in (result.get("media") or [])
                    if isinstance(m, dict) and m.get("url")]
@@ -1074,19 +1218,143 @@ async def images_generations(request: Request):
                    for u in (result or [])]
         got = [str(u) for u in got if u]
         if not got:
-            return _err(502, "协议内核生图未返回图片 URL",
-                        "server_error", "kernel_error")
+            return None, _err(502, "协议内核生图未返回图片 URL",
+                              "server_error", "kernel_error")
         urls += got
-    # response_format=b64_json 暂不支持转码，仍回 url（多数客户端可接受）
+    return urls[:n], None
+
+
+@router.post("/images/generations")
+async def images_generations(request: Request):
+    if (err := _check_auth(request)) is not None:
+        return err
+    body, err = await _json_body(request)
+    if err is not None:
+        return err
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return _err(400, "prompt 不能为空", param="prompt")
+    n, err = _clamp_n(body.get("n"))
+    if err is not None:
+        return err
+    # size 下发内核；quality/output_format/background/response_format
+    # 内核无对应参数，忽略且仍回 url（多数客户端可接受，见模块 docstring）
+    urls, err = await _generate_images(prompt, n, size=body.get("size"))
+    if err is not None:
+        return err
     return {"created": int(time.time()),
-            "data": [{"url": u} for u in urls[:n]]}
+            "data": [{"url": u} for u in urls]}
+
+
+@router.post("/images/edits")
+async def images_edits(request: Request):
+    """参考图生图：multipart 字段 model/prompt/n/output_format/
+    response_format（+可选 size），文件 image（单图）或 image[]
+    （多图）转 data_url 传 protocol_image(refs=...)，回包与
+    generations 一致 data:[{url}]。"""
+    if (err := _check_auth(request)) is not None:
+        return err
+    fields, files, err = await _form_body(request)
+    if err is not None:
+        return err
+    prompt = str(fields.get("prompt") or "").strip()
+    if not prompt:
+        return _err(400, "prompt 不能为空", param="prompt")
+    refs = [_file_data_url(filename, ctype, data)
+            for name, filename, ctype, data in files
+            if name in ("image", "image[]") and data]
+    if not refs:
+        return _err(400, "缺少参考图文件（multipart 文件字段 image 或 "
+                         "image[]）", param="image")
+    n, err = _clamp_n(fields.get("n"))
+    if err is not None:
+        return err
+    urls, err = await _generate_images(prompt, n, refs=refs,
+                                       size=fields.get("size"))
+    if err is not None:
+        return err
+    return {"created": int(time.time()),
+            "data": [{"url": u} for u in urls]}
 
 
 # ---------------------------------------------------------------- /v1/videos
 
-# 进程内任务登记：protocol_video 返回任务 id 时在此留档供 GET 查询；
+# 视频任务登记：protocol_video 返回任务 id 时在此留档供 GET 查询；
 # 返回 URL 时直接 completed。内核若提供 protocol_video_status 则优先问它。
-_VIDEO_TASKS: dict[str, dict] = {}
+# 登记与状态变更落盘 data/video_tasks.json（与 gen_jobs.json 同约定：
+# tmp+os.replace 原子写、600 权限），启动时加载，重启后 GET 不 404。
+VIDEO_TASKS_FILE = ROOT / "data" / "video_tasks.json"
+_VIDEO_TASKS_LOCK = threading.Lock()
+_VIDEO_TASKS_MAX = 200          # 落盘保留最近条数
+_PERSIST_URL_MAX = 1_000_000    # 超大 data: URL 只留内存，不写盘
+
+
+def _load_video_tasks(path=None) -> dict[str, dict]:
+    """启动/恢复时加载任务登记；文件缺失/损坏/形态不对一律回 {}，
+    不让坏文件拖垮服务。"""
+    try:
+        d = json.loads(Path(path or VIDEO_TASKS_FILE).read_text(
+            encoding="utf-8"))
+    except Exception:
+        return {}
+    items = d.get("tasks") if isinstance(d, dict) else d
+    if not isinstance(items, list):
+        return {}
+    out: dict[str, dict] = {}
+    for t in items:
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        out[str(t["id"])] = {
+            "id": str(t["id"]),
+            "model": t.get("model") or "muse-video",
+            "status": t.get("status") or "in_progress",
+            "progress": t.get("progress", 0),
+            "created_at": t.get("created_at") or 0,
+            "seconds": t.get("seconds"), "size": t.get("size"),
+            "url": t.get("url"), "error": t.get("error"),
+            "account_id": t.get("account_id")}
+    return out
+
+
+def _save_video_tasks_locked() -> None:
+    """落盘（调用方须持 _VIDEO_TASKS_LOCK，保证快照与写盘不交错）。
+    写盘失败静默（与 _save_gen_jobs 同口径），不拖垮当次请求。"""
+    try:
+        tasks = sorted(_VIDEO_TASKS.values(),
+                       key=lambda t: t.get("created_at") or 0
+                       )[-_VIDEO_TASKS_MAX:]
+        rows = []
+        for t in tasks:
+            row = dict(t)
+            url = row.get("url") or ""
+            if url.startswith("data:") and len(url) > _PERSIST_URL_MAX:
+                row["url"] = None  # 超大 data URL 只留内存，重启后
+                # GET 仍在、/content 可读 404，不假装有内容
+            rows.append(row)
+        VIDEO_TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VIDEO_TASKS_FILE.with_name(
+            VIDEO_TASKS_FILE.name
+            + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        tmp.write_text(json.dumps({"tasks": rows}, ensure_ascii=False),
+                       encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, VIDEO_TASKS_FILE)
+    except Exception:
+        pass
+
+
+def _register_video_task(task: dict) -> dict:
+    """登记/更新任务并落盘（并发安全：锁内改 dict + 写盘）。"""
+    with _VIDEO_TASKS_LOCK:
+        _VIDEO_TASKS[task["id"]] = task
+        _save_video_tasks_locked()
+    return task
+
+
+_VIDEO_TASKS: dict[str, dict] = _load_video_tasks()
 
 
 def _video_obj(task: dict) -> dict:
@@ -1103,17 +1371,48 @@ def _video_obj(task: dict) -> dict:
 
 @router.post("/videos")
 async def videos_create(request: Request):
+    """文生/图生视频。两种请求体：
+    - multipart（画布 openai-video 脚本永远此形态）：字段
+      model/prompt/seconds/size，文件 input_reference 转 data_url
+      传 protocol_video(first_frame=...)，多张时其余作 refs。
+    - JSON（原路径完全保留）：{model, prompt, seconds, size}。
+    seconds/size 有值时下发内核 duration/size，登记里原样回显。"""
     if (err := _check_auth(request)) is not None:
         return err
-    body, err = await _json_body(request)
-    if err is not None:
-        return err
-    prompt = str(body.get("prompt") or "").strip()
+    ctype = request.headers.get("content-type", "")
+    first_frame, extra_refs = None, []
+    if ctype.lower().startswith(("multipart/form-data",
+                                 "application/x-www-form-urlencoded")):
+        fields, files, err = await _form_body(request)
+        if err is not None:
+            return err
+        prompt = str(fields.get("prompt") or "").strip()
+        model = resolve_model(fields.get("model"), default="muse-video")
+        seconds, size = fields.get("seconds"), fields.get("size")
+        refs = [_file_data_url(filename, ftype, data)
+                for name, filename, ftype, data in files
+                if name in ("input_reference", "input_reference[]")
+                and data]
+        if refs:
+            first_frame, extra_refs = refs[0], refs[1:]
+    else:
+        body, err = await _json_body(request)
+        if err is not None:
+            return err
+        prompt = str(body.get("prompt") or "").strip()
+        model = resolve_model(body.get("model"), default="muse-video")
+        seconds, size = body.get("seconds"), body.get("size")
     if not prompt:
         return _err(400, "prompt 不能为空", param="prompt")
-    model = resolve_model(body.get("model"), default="muse-video")
+    kwargs = {}
+    if first_frame:
+        kwargs["first_frame"] = first_frame
+    if extra_refs:
+        kwargs["refs"] = extra_refs
+    kwargs.update(_size_kwarg(size))
+    kwargs.update(_duration_kwarg(seconds))
     result, account, err = await _call_kernel(
-        "video", "protocol_video", prompt)
+        "video", "protocol_video", prompt, **kwargs)
     if err is not None:
         return err
     if isinstance(result, dict):
@@ -1128,48 +1427,119 @@ async def videos_create(request: Request):
             "status": "completed" if is_url else "in_progress",
             "progress": 100 if is_url else 0,
             "created_at": int(time.time()),
-            "seconds": body.get("seconds"), "size": body.get("size"),
+            "seconds": seconds, "size": size,
             "url": result if is_url else None,
             "account_id": (account or {}).get("id")}
-    _VIDEO_TASKS[task["id"]] = task
+    _register_video_task(task)
     return _video_obj(task)
+
+
+async def _refresh_video_task(video_id: str, task):
+    """内核有 protocol_video_status 且任务未登记/进行中时问内核刷新，
+    状态变更落盘。返回 (task, error_response)。"""
+    status_fn = getattr(protocol_kernel, "protocol_video_status", None)
+    # 进行中要刷新；completed 但无 url（画布改走 /content 的场景、
+    # 或超大 data URL 未落盘）也问内核补 url，其余终态不打扰内核
+    if status_fn is None or (task is not None
+                             and task["status"] != "in_progress"
+                             and not (task["status"] == "completed"
+                                      and not task.get("url"))):
+        return task, None
+    account = next((a for a in load_accounts()
+                    if a.get("id") == (task or {}).get("account_id")),
+                   None) or (usable_accounts("video") or [None])[0]
+    try:
+        r = status_fn(account, video_id)
+        if asyncio.iscoroutine(r):
+            r = await r
+    except Exception as e:
+        return task, _err(502, f"协议内核查视频任务失败：{str(e)[:200]}",
+                          "server_error", "kernel_error")
+    before = task
+    if isinstance(r, str) and r.startswith(("http://", "https://")):
+        task = {**(task or {"id": video_id, "model": "muse-video",
+                            "created_at": int(time.time())}),
+                "status": "completed", "progress": 100, "url": r}
+    elif isinstance(r, dict) and r:
+        task = {**(task or {"id": video_id, "model": "muse-video",
+                            "created_at": int(time.time())}),
+                "status": r.get("status") or "in_progress",
+                "progress": r.get("progress", 0),
+                "url": r.get("url") or (task or {}).get("url"),
+                "error": r.get("error")}
+    if task is not None and task is not before:
+        _register_video_task(task)
+    return task, None
 
 
 @router.get("/videos/{video_id}")
 async def videos_get(video_id: str, request: Request):
     if (err := _check_auth(request)) is not None:
         return err
-    task = _VIDEO_TASKS.get(video_id)
-    status_fn = getattr(protocol_kernel, "protocol_video_status", None)
-    if status_fn is not None and (task is None
-                                  or task["status"] == "in_progress"):
-        account = next((a for a in load_accounts()
-                        if a.get("id") == (task or {}).get("account_id")),
-                       None) or (usable_accounts("video") or [None])[0]
-        try:
-            r = status_fn(account, video_id)
-            if asyncio.iscoroutine(r):
-                r = await r
-        except Exception as e:
-            return _err(502, f"协议内核查视频任务失败：{str(e)[:200]}",
-                        "server_error", "kernel_error")
-        if isinstance(r, str) and r.startswith(("http://", "https://")):
-            task = {**(task or {"id": video_id, "model": "muse-video",
-                                "created_at": int(time.time())}),
-                    "status": "completed", "progress": 100, "url": r}
-        elif isinstance(r, dict) and r:
-            task = {**(task or {"id": video_id, "model": "muse-video",
-                                "created_at": int(time.time())}),
-                    "status": r.get("status") or "in_progress",
-                    "progress": r.get("progress", 0),
-                    "url": r.get("url") or (task or {}).get("url"),
-                    "error": r.get("error")}
-        if task is not None:
-            _VIDEO_TASKS[video_id] = task
+    task, err = await _refresh_video_task(
+        video_id, _VIDEO_TASKS.get(video_id))
+    if err is not None:
+        return err
     if task is None:
-        return _err(404, f"视频任务 {video_id} 不存在（进程重启后登记会丢，"
-                         "或 id 不对）", code="video_not_found", param="id")
+        return _err(404, f"视频任务 {video_id} 不存在（id 不对，或登记"
+                         "已被清理）", code="video_not_found", param="id")
     return _video_obj(task)
+
+
+async def _fetch_url_bytes(url: str):
+    """转发下载登记的视频 URL；返回 (bytes, content_type|None)。
+    独立函数便于测试 mock，不真连外网。"""
+    def _get():
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "muse2api/1.0"})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            ctype = resp.headers.get("Content-Type") if resp.headers \
+                else None
+            return resp.read(), (ctype.split(";")[0].strip().lower()
+                                 if ctype else None)
+    return await asyncio.to_thread(_get)
+
+
+@router.get("/videos/{video_id}/content")
+async def videos_content(video_id: str, request: Request):
+    """按任务登记的 url 转发下载视频二进制（画布在 completed 无 url
+    时走这里）；无登记/无 url 给可读 404 _err，不回 FastAPI detail。"""
+    if (err := _check_auth(request)) is not None:
+        return err
+    task, err = await _refresh_video_task(
+        video_id, _VIDEO_TASKS.get(video_id))
+    if err is not None:
+        return err
+    if task is None:
+        return _err(404, f"视频任务 {video_id} 不存在（id 不对，或登记"
+                         "已被清理）", code="video_not_found", param="id")
+    url = task.get("url")
+    if not url:
+        return _err(404, f"视频任务 {video_id} 尚无可下载内容"
+                         f"（当前状态 {task.get('status')}）",
+                    code="video_content_not_available", param="id")
+    filename = re.sub(r"[^A-Za-z0-9._-]", "_", video_id) + ".mp4"
+    headers = {"Content-Disposition": f'inline; filename="{filename}"'}
+    if url.startswith("data:"):
+        header, comma, payload = url.partition(",")
+        if not comma:
+            return _err(502, "登记的视频 data URL 损坏，无法下载",
+                        "server_error", "video_content_fetch_failed")
+        mime = header[5:].split(";")[0].strip() or "video/mp4"
+        try:
+            data = base64.b64decode(payload)
+        except Exception:
+            return _err(502, "登记的视频 data URL 损坏，无法下载",
+                        "server_error", "video_content_fetch_failed")
+        return Response(content=data, media_type=mime, headers=headers)
+    try:
+        data, ctype = await _fetch_url_bytes(url)
+    except Exception as e:
+        return _err(502, f"下载视频内容失败：{str(e)[:200]}",
+                    "server_error", "video_content_fetch_failed")
+    if not ctype or ctype == "application/octet-stream":
+        ctype = "video/mp4"
+    return Response(content=data, media_type=ctype, headers=headers)
 
 
 # 挂载方式（main.py 由并行/后续任务改，本文件不自挂）：

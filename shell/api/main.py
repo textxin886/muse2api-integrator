@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-from api import accounts as account_pool, agnes, auth, cleanup, console, proxy_test, self_update
+from api import accounts as account_pool, agnes, auth, canvas_pro, cleanup, console, proxy_test, self_update
 from api.openai_api import router as openai_router
 from api.mcp_bridge import router as mcp_router, localize_media
 from api import perf, protocol_kernel, scheduler
@@ -83,6 +83,17 @@ async def _cleanup_daily():
 pool = account_pool.get_default_pool()
 app.include_router(openai_router)
 app.include_router(mcp_router)  # 本地 MCP：POST /mcp（Bearer 管理密钥）
+app.include_router(canvas_pro.router)  # 无限画布入口/状态（本体走独立端口鉴权反代）
+
+
+@app.on_event("startup")
+async def _canvas_pro_startup():
+    await canvas_pro.startup()  # 后台拉起 canvas 子进程，不阻塞 shell
+
+
+@app.on_event("shutdown")
+async def _canvas_pro_shutdown():
+    await canvas_pro.shutdown()
 
 
 async def _wrap(coro):
