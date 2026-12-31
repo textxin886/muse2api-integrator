@@ -2,9 +2,6 @@
 
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
-## 未发布
-- 安卓 APK 不再维护：CI 停用安卓构建，Release 不再提供 APK 资产（源码目录保留）
-
 ## v0.3.0
 - 北晨工作台：创作画布一级首页、单侧边栏可折叠、画布内小助理写提示词，品牌统一北晨
 - 后端 Fastify+TypeScript、本地存储迁 SQLite、统一模型池与参数表单、API 渠道配置卡多 Key 池轮询测活
