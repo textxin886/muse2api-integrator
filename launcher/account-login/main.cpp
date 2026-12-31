@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.1";
+static const char* kAppVersion = "0.3.2";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -2103,7 +2103,9 @@ static bool openContainerLogin(const std::string& label,
                                const std::string& proxy, std::string& err);
 // 内置浏览器创建失败（异步）时的统一处理：批量标记可回退容器；
 // 单号登录直接回退隔离容器并在右侧明确注明这是回退。
-static void onWebViewCreateFailed() {
+static std::string hrHex(HRESULT hr){char b[16];snprintf(b,sizeof(b),"0x%08lX",(unsigned long)hr);return b;}
+static void onWebViewCreateFailed(HRESULT hr = S_OK) {
+    if (FAILED(hr)) { g_wv2FailReason = "WebView2 创建失败 HRESULT " + hrHex(hr); logLine("内置浏览器创建失败：" + g_wv2FailReason); }
     closeWebView();
     if (g_batchActive) {
         g_batchNoWebView = true;
@@ -2171,7 +2173,10 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
         ShowWindow(g_browserWnd, SW_SHOWNORMAL);
         UpdateWindow(g_browserWnd);
     }
-    std::string userData = appDataDir() + "\\profiles-webview2\\" + label;
+    wchar_t la[MAX_PATH]; DWORD lan = GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH);
+    std::string userData = (lan > 0 && lan < MAX_PATH)
+        ? wu8(std::wstring(la)) + "\\MuseLogin\\wv2\\" + label
+        : appDataDir() + "\\profiles-webview2\\" + label;
     ensureDir(userData);
     auto* options = new WvEnvOptions();
     if (!proxyArg.empty())
@@ -2181,14 +2186,14 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
     auto* envHandler = new WvHandler(IID_EnvDone,
         [](HRESULT hr, void* env) -> HRESULT {
             if (FAILED(hr) || !env || !g_wvHost) {
-                onWebViewCreateFailed();
+                onWebViewCreateFailed(FAILED(hr) ? hr : E_FAIL);
                 return S_OK;
             }
             g_wvEnv = env;
             auto* ctrlHandler = new WvHandler(IID_CtrlDone,
                 [](HRESULT hr2, void* ctrl) -> HRESULT {
                     if (FAILED(hr2) || !ctrl || !g_wvHost) {
-                        onWebViewCreateFailed();
+                        onWebViewCreateFailed(FAILED(hr2) ? hr2 : E_FAIL);
                         return S_OK;
                     }
                     g_wvController = ctrl;
@@ -2210,13 +2215,21 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
             HRESULT hr3 = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*)>(
                 env, 3)(env, g_wvHost, ctrlHandler);
             ctrlHandler->Release(ctrlHandler);
-            if (FAILED(hr3)) onWebViewCreateFailed();
+            if (FAILED(hr3)) onWebViewCreateFailed(hr3);
             return S_OK;
         });
-    HRESULT hr = createEnv(nullptr, u8w(userData).c_str(), options, envHandler);
-    envHandler->Release(envHandler);
-    options->Release(options);
+    HRESULT hr = createEnv(nullptr, u8w(userData).c_str(),
+                           proxyArg.empty() ? nullptr : (void*)options, envHandler);
+    // 带代理时绝不无选项重试（会静默直连）；无代理才走重试梯队
+    if (FAILED(hr) && proxyArg.empty()) {
+        logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) + "，换默认数据目录重试");
+        hr = createEnv(nullptr, nullptr, nullptr, envHandler);
+    }
+    // handler/options 不提前 Release：异步回调前由 loader 持有引用不保证，
+    // 提前释放会在回调时悬空；小对象泄漏可接受，进程退出回收。
     if (FAILED(hr)) {
+        g_wv2FailReason = "WebView2 环境创建失败 HRESULT " + hrHex(hr);
+        logLine("内置浏览器不可用：" + g_wv2FailReason);
         if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
         g_wvHost = nullptr;
         stopLocalProxy();
