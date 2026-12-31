@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.3";
+static const char* kAppVersion = "0.3.4";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1687,6 +1687,8 @@ static const GUID IID_WV2_2 = {0x9E8F0CF8,0xE670,0x4B5E,{0xB2,0xBC,0x73,0xE0,0x6
 static const GUID IID_EnvDone = {0x4E8A3389,0xC9D8,0x4BD2,{0xB6,0xB5,0x12,0x4F,0xEE,0x6C,0xC1,0x4D}};
 static const GUID IID_CtrlDone = {0x6C4819F3,0xC9B7,0x4260,{0x81,0x27,0xC9,0xF5,0xBD,0xE7,0xF6,0x8C}};
 static const GUID IID_CookiesDone = {0x5A4F5069,0x5C15,0x47C3,{0x86,0x46,0xF4,0xDE,0x1C,0x11,0x66,0x70}};
+static const GUID IID_NavStarting = {0x9ADBE429,0xF36D,0x432B,{0x9D,0xDC,0xF8,0x88,0x1F,0xBD,0x76,0xE3}};
+static const GUID IID_NavCompleted = {0xD33A35BF,0x1C49,0x4F98,{0x93,0xAB,0x00,0x6E,0x05,0x33,0x3F,0xE1}};
 static const GUID IID_EnvOptions = {0x2FDE08A8,0x1E9A,0x4766,{0x8C,0x05,0x95,0xA9,0xCE,0xB9,0xD1,0xC5}};
 
 // 通用完成回调对象（IUnknown + Invoke）
@@ -2073,10 +2075,11 @@ static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 paintPlaceholder(hwnd);
                 return 0;
             }
-            break;
+            // WebView 子窗口自己画；父窗口只校验区域，绝不刷背景盖住它
+            ValidateRect(hwnd, nullptr);
+            return 0;
         case WM_ERASEBKGND:
-            if (hwnd == g_browserHost && !g_wvController) return 1;
-            break;
+            return 1; // 背景由占位绘制/WebView 负责，擦除会盖黑画面
         case WM_TIMER:
             if (wp == 1) {
                 if (g_batchActive) webViewAutofill();
@@ -2168,7 +2171,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
         int y = (GetSystemMetrics(SM_CYSCREEN) - bh) / 2;
         g_browserWnd = CreateWindowExW(0, L"MuseLoginBrowser",
             u8w("登录 muse.ai（内置浏览器 · " + label + "）").c_str(),
-            WS_OVERLAPPEDWINDOW, x, y, bw, bh, nullptr, nullptr, hi, nullptr);
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, bw, bh, nullptr, nullptr, hi, nullptr);
         if (!g_browserWnd) { stopLocalProxy(); return 0; }
         g_wvHost = g_browserWnd;
         ShowWindow(g_browserWnd, SW_SHOWNORMAL);
@@ -2205,12 +2208,47 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void**)>(ctrl, 25)(
                         ctrl, &view);
                     g_wvView = view;
-                    if (view)
-                        vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(view, 5)(
+                    logLine("内置浏览器已创建，区域 " +
+                            std::to_string(rc.right - rc.left) + "x" +
+                            std::to_string(rc.bottom - rc.top) +
+                            "，开始导航 muse.ai");
+                    if (view) {
+                        // 导航事件日志：Invoke(sender,args)，借 WvHandler 第二参
+                        auto* navStart = new WvHandler(IID_NavStarting,
+                            [](HRESULT, void* args) -> HRESULT {
+                                LPWSTR uri = nullptr;
+                                if (args) vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*)>(args, 3)(args, &uri);
+                                logLine(std::string("内置浏览器导航开始：") +
+                                        (uri ? wu8(uri) : std::string("?")));
+                                if (uri) CoTaskMemFree(uri);
+                                return S_OK;
+                            });
+                        long long tok = 0;
+                        HRESULT hrNs = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void*, long long*)>(view, 7)(view, navStart, &tok);
+                        if (FAILED(hrNs)) logLine("导航开始事件注册失败 HRESULT " + hrHex(hrNs));
+                        auto* navDone = new WvHandler(IID_NavCompleted,
+                            [](HRESULT, void* args) -> HRESULT {
+                                BOOL ok = FALSE; int err = -1;
+                                if (args) {
+                                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*)>(args, 3)(args, &ok);
+                                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, int*)>(args, 4)(args, &err);
+                                }
+                                logLine(ok ? "内置浏览器导航完成：页面已加载"
+                                           : "内置浏览器导航失败：WebErrorStatus=" +
+                                                 std::to_string(err) +
+                                                 "（查代理/网络后重试）");
+                                return S_OK;
+                            });
+                        HRESULT hrNc = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void*, long long*)>(view, 15)(view, navDone, &tok);
+                        if (FAILED(hrNc)) logLine("导航完成事件注册失败 HRESULT " + hrHex(hrNc));
+                        HRESULT hrNav = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(view, 5)(
                             view, L"https://muse.ai");
+                        if (FAILED(hrNav))
+                            logLine("内置浏览器导航调用失败 HRESULT " + hrHex(hrNav));
+                    } else {
+                        logLine("内置浏览器取 CoreWebView2 失败，无画面");
+                    }
                     SetTimer(g_wvHost, 1, 3000, nullptr);
-                    if (g_browserHost)
-                        InvalidateRect(g_browserHost, nullptr, TRUE);
                     return S_OK;
                 });
             HRESULT hr3 = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*)>(
@@ -4145,7 +4183,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
                  MAKELPARAM(S(8), S(8)));
     g_browserTitle = label("内置浏览器 · muse.ai", 0);
     g_browserHost = CreateWindowExW(0, L"MuseLoginBrowser", L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, 10, 10, hwnd, nullptr, hi, nullptr);
     applyFonts();
     applyProxyMode(g_proxyMode, false);
