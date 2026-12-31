@@ -13,16 +13,20 @@
  */
 import { spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
 import { install as installCanvas } from "./install-canvas.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -168,6 +172,77 @@ function buildWorkbenchDesktop(out, platform) {
   ]);
 }
 
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 内置 zip 写入（deflate）：顶层目录名保留，空目录也入包。 */
+function writeZip(outDir, arc) {
+  const top = basename(outDir);
+  const entries = [];
+  (function collect(dir) {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      const rel = `${top}/${relative(outDir, p).split(sep).join("/")}`;
+      if (e.isDirectory()) {
+        entries.push({ name: `${rel}/`, data: null });
+        collect(p);
+      } else if (e.isFile()) {
+        entries.push({ name: rel, data: readFileSync(p) });
+      }
+    }
+  })(outDir);
+  writeFileSync(arc, Buffer.alloc(0));
+  const central = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, "utf-8");
+    const raw = data ?? Buffer.alloc(0);
+    const comp = data && raw.length ? deflateRawSync(raw, { level: 6 }) : Buffer.alloc(0);
+    const method = data && raw.length ? 8 : 0;
+    const crc = crc32(raw);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 文件名
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    appendFileSync(arc, Buffer.concat([local, nameBuf, comp]));
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0);
+    cen.writeUInt16LE(20, 4);
+    cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(0x0800, 8);
+    cen.writeUInt16LE(method, 10);
+    cen.writeUInt32LE(crc, 16);
+    cen.writeUInt32LE(comp.length, 20);
+    cen.writeUInt32LE(raw.length, 24);
+    cen.writeUInt16LE(nameBuf.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    central.push(Buffer.concat([cen, nameBuf]));
+    offset += 30 + nameBuf.length + comp.length;
+  }
+  const cenBuf = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cenBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  appendFileSync(arc, Buffer.concat([cenBuf, end]));
+  console.log(`[build] zip 完成：${entries.length} 条目，${Math.floor(statSync(arc).size / 1048576)}MB`);
+}
+
 async function main(argv) {
   const args = { platform: IS_WIN ? "windows" : "linux", skipCanvas: false, out: null };
   for (let i = 0; i < argv.length; i++) {
@@ -181,23 +256,30 @@ async function main(argv) {
     throw new Error(`--platform 只能 windows|linux: ${args.platform}`);
   }
   const out = args.out ? resolve(args.out) : join(ROOT, "dist", `muse2api-green-${args.platform}`);
+  console.log("[build] 组装目录…");
   assemble(out);
+  console.log("[build] 构建后端 + 生产依赖…");
   buildBackend(out);
   if (args.skipCanvas) {
     console.log("[build] 已跳过专业画布（--skip-canvas），此包无画布 vendor");
   } else {
+    console.log("[build] 现装画布 vendor + 内嵌 Node…");
     await installCanvas(out, { platform: args.platform });
   }
+  console.log("[build] 编译原生启动器…");
   buildNative(out, args.platform);
+  console.log("[build] 编译上号器 exe（windows）…");
   buildAccountLogin(out, args.platform);
+  console.log("[build] 编译工作台桌面版 exe（windows）…");
   buildWorkbenchDesktop(out, args.platform);
   rmSync(join(out, "tmp"), { recursive: true, force: true });
   mkdirSync(join(out, "tmp"), { recursive: true });
-  // 压缩：windows zip（bsdtar -a 按扩展名选格式）/ linux tar.gz
+  // 压缩：windows zip（内置写入器，不依赖系统 tar 口味）/ linux tar.gz
   const arc = args.platform === "windows" ? `${out}.zip` : `${out}.tar.gz`;
   rmSync(arc, { force: true });
+  console.log(`[build] 压缩 ${arc}…`);
   if (args.platform === "windows") {
-    run("tar", ["-a", "-cf", arc, "-C", dirname(out), out.split(/[\\/]/).pop()]);
+    writeZip(out, arc);
   } else {
     run("tar", ["-czf", arc, "-C", dirname(out), out.split(/[\\/]/).pop()]);
   }
