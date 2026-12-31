@@ -297,3 +297,13 @@ test("key pool: rotation, qpm cap, legacy migration", async () => {
   releaseChannelKey(ch, third, 429);
   assert.equal(channelKeys({ ...ch, keys: undefined, apiKey: "old" })[0].apiKey, "old");
 });
+
+test("normalizeImageResponse: Agnes 空 url + b64 剔空字段", async () => {
+  const { normalizeImageResponse } = await import("../src/external-channels.js");
+  const out = normalizeImageResponse({ data: [{ url: "", b64_json: "QUJD", revised_prompt: "" }], created: 1 }) as any;
+  assert.equal(out.data[0].url, undefined);
+  assert.equal(out.data[0].b64_json, "QUJD");
+  assert.equal(out.data[0].revised_prompt, undefined);
+  const keep = normalizeImageResponse({ data: [{ url: "https://x/a.png" }] }) as any;
+  assert.equal(keep.data[0].url, "https://x/a.png");
+});

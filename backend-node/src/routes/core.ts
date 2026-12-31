@@ -475,7 +475,7 @@ export function registerCoreRoutes(
     }
     if (cap === "image") {
       const item = (data.data as JsonObject[])?.[0] ?? {};
-      const url = String(item.url ?? (item.b64_json ? `data:image/png;base64,${item.b64_json}` : ""));
+      const url = String(item.url || (item.b64_json ? `data:image/png;base64,${item.b64_json}` : ""));
       return { ok: true, url, model: usedModel, channel_name: channel.name, raw: data };
     }
     // 视频：任务型上游轮询到完成（最多约 10 分钟），直出 url 则直接回

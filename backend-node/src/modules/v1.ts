@@ -63,7 +63,7 @@ import {
   type ModuleContext,
 } from "./context.js";
 import { getDb } from "../db.js";
-import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, parseAutoLabel, extModelId, mergeParams, unsupportedField, isAgnesLike, adaptAgnesImagePayload, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, parseAutoLabel, extModelId, mergeParams, unsupportedField, isAgnesLike, adaptAgnesImagePayload, normalizeImageResponse, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 
 function sendErr(
@@ -410,7 +410,7 @@ export async function registerV1(
 
   // ---- API 渠道转发（ext:渠道:模型 直达；ext:auto:能力 轮询）----
   const extChannels = new ExternalChannels(mc.dataDir);
-  async function sendUpstream(reply: FastifyReply, resp: Response, rewriteVideoId?: string): Promise<FastifyReply> {
+  async function sendUpstream(reply: FastifyReply, resp: Response, rewriteVideoId?: string, cap?: Capability): Promise<FastifyReply> {
     const ctype = resp.headers.get("content-type") ?? "";
     if (ctype.includes("text/event-stream") && resp.body) {
       reply.hijack();
@@ -422,7 +422,7 @@ export async function registerV1(
     if (ctype.includes("application/json") || ctype.includes("+json")) {
       const data = (await resp.json().catch(() => ({}))) as JsonObject;
       if (rewriteVideoId && data && typeof data === "object" && "id" in data) data.id = rewriteVideoId;
-      return reply.code(resp.status).send(data);
+      return reply.code(resp.status).send(cap === "image" && resp.ok ? normalizeImageResponse(data) : data);
     }
     const buf = Buffer.from(await resp.arrayBuffer());
     return reply.code(resp.status).type(ctype || "application/octet-stream").send(buf);
@@ -473,7 +473,7 @@ export async function registerV1(
           const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
           if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; data.model = key; return reply.code(resp.status).send(data), true; }
         }
-        await sendUpstream(reply, resp); return true;
+        await sendUpstream(reply, resp, undefined, cap); return true;
       }
     } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
   }
@@ -532,7 +532,7 @@ export async function registerV1(
           const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
           if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; return reply.code(resp.status).send(data), true; }
         }
-        await sendUpstream(reply, resp); return true;
+        await sendUpstream(reply, resp, undefined, cap); return true;
       }
     } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
   }

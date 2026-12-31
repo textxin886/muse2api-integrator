@@ -62,6 +62,24 @@ export function adaptAgnesImagePayload(payload: Record<string, unknown>): Record
   if (Object.keys(extra).length) out.extra_body = extra; else delete out.extra_body;
   return out;
 }
+/**
+ * 生图响应归一化：Agnes 返回 data[].url="" + b64_json，画布优先读 url
+ * 读到空串判 MODEL_RESULT_MISSING。剔除空 url/revised_prompt，只留有效字段。
+ */
+export function normalizeImageResponse(data: unknown): unknown {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const out = { ...(data as Record<string, unknown>) };
+  if (Array.isArray(out.data)) {
+    out.data = out.data.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const o = { ...(item as Record<string, unknown>) };
+      for (const k of ["url", "b64_json", "revised_prompt"])
+        if (typeof o[k] === "string" && !(o[k] as string).trim()) delete o[k];
+      return o;
+    });
+  }
+  return out;
+}
 export function cleanParams(v: unknown): Record<string, unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) return {};
   const out: Record<string, unknown> = {};
