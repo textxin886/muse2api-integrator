@@ -12,6 +12,17 @@
 .wb-side-foot{margin-top:auto;border-top:1px solid var(--wb-border);padding-top:10px;
   color:var(--wb-muted);font-size:12px;display:flex;flex-direction:column;gap:6px}
 .wb-side-foot .row{justify-content:space-between}
+.wb-side{transition:width .18s ease,flex-basis .18s ease}
+.wb-side-toggle{margin-left:auto;background:none;border:0;color:var(--wb-muted);
+  font:inherit;font-size:15px;cursor:pointer;border-radius:7px;padding:2px 7px}
+.wb-side-toggle:hover{background:#26272e;color:var(--wb-text)}
+.wb-side-icon{flex:0 0 18px;text-align:center;font-size:14px}
+.wb-side.collapsed{width:60px;flex-basis:60px;padding:16px 8px}
+.wb-side.collapsed .wb-side-label,.wb-side.collapsed .wb-side-group,
+.wb-side.collapsed .wb-side-badge,.wb-side.collapsed .wb-side-foot{display:none}
+.wb-side.collapsed .wb-side-brand{flex-direction:column;gap:8px;padding:2px 0 12px}
+.wb-side.collapsed .wb-side-toggle{margin:0}
+.wb-side.collapsed .wb-side-item{justify-content:center;padding:9px 0}
 .wb-main{max-width:none;margin:0}
 .wb-main.full{padding:0}
 .wb-main.full .wb-header{display:none}

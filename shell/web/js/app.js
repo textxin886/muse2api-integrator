@@ -44,7 +44,9 @@ const App = {
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null,
-    canvasNav: ["创作", "画布", "资产", "素材", "创作对话", "画布历史"], canvasPage: "创作" }),
+    canvasNav: ["创作", "画布", "资产", "素材", "创作对话", "画布历史"], canvasPage: "创作",
+    sideCollapsed: localStorage.getItem("beichen-side-collapsed") === "1",
+    canvasIcons: { "创作": "✎", "画布": "⊞", "资产": "◈", "素材": "▧", "创作对话": "☰", "画布历史": "↺" } }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); });
     const setVvh = () => document.documentElement.style.setProperty(
@@ -61,6 +63,10 @@ const App = {
   },
   methods: {
     fmtDateTime,
+    toggleSide() {
+      this.sideCollapsed = !this.sideCollapsed;
+      localStorage.setItem("beichen-side-collapsed", this.sideCollapsed ? "1" : "0");
+    },
     goCanvas(n) {
       this.canvasPage = n; this.go("home");
       setTimeout(() => {
@@ -123,18 +129,20 @@ const App = {
     <el-button type="primary" style="width:100%" @click="reloadPage">重新连接</el-button></div></div>
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
-    <aside class="wb-side">
-      <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">北晨工作台</div>
-      <button v-for="n in canvasNav" :key="n" class="wb-side-item"
-              :class="{on: page==='home' && canvasPage===n}" @click="goCanvas(n)">{{ n }}</button>
+    <aside class="wb-side" :class="{collapsed: sideCollapsed}">
+      <div class="wb-side-brand"><img src="assets/icons/logo.png" alt=""><span class="wb-side-label">北晨工作台</span>
+        <button class="wb-side-toggle" :title="sideCollapsed ? '展开侧边栏' : '折叠侧边栏'"
+                @click="toggleSide">{{ sideCollapsed ? "»" : "«" }}</button></div>
+      <button v-for="n in canvasNav" :key="n" class="wb-side-item" :title="n"
+              :class="{on: page==='home' && canvasPage===n}" @click="goCanvas(n)"><span class="wb-side-icon">{{ canvasIcons[n] }}</span><span class="wb-side-label">{{ n }}</span></button>
       <div class="wb-side-group">管理</div>
-      <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
-      <button class="wb-side-item" :class="{on: page==='quota'}" @click="go('quota')">额度</button>
-      <button class="wb-side-item" :class="{on: page==='tasks'}" @click="go('tasks')">任务记录</button>
-      <button class="wb-side-item" :class="{on: page==='proxy'}" @click="go('proxy')">代理</button>
-      <button class="wb-side-item" :class="{on: page==='docs'}" @click="go('docs')">接口 / MCP</button>
-      <button class="wb-side-item" :class="{on: page==='cleanup'}" @click="go('cleanup')">清理任务</button>
-      <button class="wb-side-item" :class="{on: page==='settings'}" @click="go('settings')">设置</button>
+      <button class="wb-side-item" title="账号池" :class="{on: page==='accounts'}" @click="go('accounts')"><span class="wb-side-icon">◎</span><span class="wb-side-label">账号池</span><span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
+      <button class="wb-side-item" title="额度" :class="{on: page==='quota'}" @click="go('quota')"><span class="wb-side-icon">◐</span><span class="wb-side-label">额度</span></button>
+      <button class="wb-side-item" title="任务记录" :class="{on: page==='tasks'}" @click="go('tasks')"><span class="wb-side-icon">✓</span><span class="wb-side-label">任务记录</span></button>
+      <button class="wb-side-item" title="代理" :class="{on: page==='proxy'}" @click="go('proxy')"><span class="wb-side-icon">⇄</span><span class="wb-side-label">代理</span></button>
+      <button class="wb-side-item" title="接口 / MCP" :class="{on: page==='docs'}" @click="go('docs')"><span class="wb-side-icon">{}</span><span class="wb-side-label">接口 / MCP</span></button>
+      <button class="wb-side-item" title="清理任务" :class="{on: page==='cleanup'}" @click="go('cleanup')"><span class="wb-side-icon">⌫</span><span class="wb-side-label">清理任务</span></button>
+      <button class="wb-side-item" title="设置" :class="{on: page==='settings'}" @click="go('settings')"><span class="wb-side-icon">⚙</span><span class="wb-side-label">设置</span></button>
       <div class="wb-side-foot">
         <span class="wb-side-status" v-if="health">服务{{ health.shell==='ok' ? '运行中' : '异常' }} · 内核 {{ health.kernel }}</span>
         <el-badge v-if="update?.has_update" is-dot type="danger">

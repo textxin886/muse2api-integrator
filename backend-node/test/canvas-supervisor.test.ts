@@ -42,3 +42,14 @@ test("画布 HTML 注入 https WebSocket 升级垫片（ws:// 同源改 wss://�
   assert.ok(html.indexOf("wss://") < html.indexOf("</head>"));
   assert.equal(injectCanvasTheme(html), html);
 });
+
+test("画布内层侧边栏删 DOM 节点而非 CSS 隐藏", () => {
+  const html = injectCanvasTheme(
+    "<html><head><title>x</title></head><body></body></html>",
+  );
+  assert.doesNotMatch(html, /beichen-hide-inner-sidebar/);
+  assert.doesNotMatch(html, /aside[^}]*display:none/);
+  assert.match(html, /querySelectorAll\('aside,\[class\*="sidebar"\]/);
+  assert.match(html, /el\.remove\(\)/);
+  assert.match(html, /new MutationObserver\(kill\)/);
+});

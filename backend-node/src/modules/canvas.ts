@@ -78,8 +78,14 @@ const BRAND_SHIM =
   `n.nodeValue=n.nodeValue.split('无限画布').join('北晨创作');}}` +
   `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,characterData:true});` +
   `document.addEventListener('DOMContentLoaded',fix);fix();})();</script>`;
+// 内层侧边栏直接删 DOM 节点（主人定版：删了，不隐藏）；
+// React 重渲染会再挂回来，MutationObserver 持续删除，主区域随之占满。
 const SIDEBAR_SHIM =
-  `<style id="beichen-hide-inner-sidebar">aside,[class*="sidebar"],[class*="Sidebar"]{display:none!important}</style>` +
+  `<script>(function(){function kill(){` +
+  `document.querySelectorAll('aside,[class*="sidebar"],[class*="Sidebar"]')` +
+  `.forEach(function(el){if(el.isConnected)el.remove();});}` +
+  `new MutationObserver(kill).observe(document.documentElement,{childList:true,subtree:true});` +
+  `document.addEventListener('DOMContentLoaded',kill);kill();})();</script>` +
   `<script>window.addEventListener('message',function(e){` +
   `var d=e.data;if(!d||d.beichenNav===undefined)return;` +
   `var paths={'创作':'/create','画布':'/canvas','创作对话':'/create/history','画布历史':'/canvas'};` +
