@@ -60,10 +60,23 @@ test("画布顶栏/书本/配置设置面板注入删除", () => {
     "<html><head><title>x</title></head><body></body></html>",
   );
   assert.match(html, /beichen-no-canvas-chrome/);
-  assert.match(html, /header\.h-11\{display:none!important\}/);
+  // 宽屏 h-11 与窄屏二级菜单 h-14（画布/创作/资产/素材）都删
+  assert.match(html, /header\.h-11,header\.h-14\{display:none!important\}/);
   assert.match(html, /button\[title="配置"\]/);
   assert.match(html, /button\[title="提示词库"\]/);
   assert.match(html, /div\[class\*="_settings_"\]\{display:none!important\}/);
+  // 画布内 GitHub 标志删除，改包装页与小助理同排
+  assert.match(html, /a\[href\*="github\.com"\]\{display:none!important\}/);
+});
+
+test("画布版本号换北晨 VERSION，不显示本体 v1.0.0", () => {
+  const html = injectCanvasTheme(
+    "<html><head><title>x</title></head><body></body></html>",
+    "0.3.0",
+  );
+  assert.match(html, /button\[title="查看版本更新"\]/);
+  assert.match(html, /var V='v0\.3\.0'/);
+  assert.doesNotMatch(html, /v1\.0\.0/);
 });
 
 import { decideHasUpdate, deployStampHead, localHead, sameCommit } from "../src/updater.js";

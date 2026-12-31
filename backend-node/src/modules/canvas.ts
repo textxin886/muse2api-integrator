@@ -20,7 +20,9 @@
  * 守护确认画布就绪后调用 startCanvasChannelPreset 立即启动。
  */
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import http from "node:http";
 import path from "node:path";
 import https from "node:https";
@@ -70,6 +72,29 @@ const GITHUB_SHIM =
   `<script>(function(){var REPO='https://github.com/textxin886/muse2api-integrator';` +
   `function fix(){document.querySelectorAll('a[href*="github.com"]').forEach(function(a){a.href=REPO;a.title='北晨工作台 GitHub';});}` +
   `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true});fix();})();</script>`;
+// 画布本体版本号（v1.0.0）不是咱们的：版本按钮文案换成北晨 VERSION。
+// 只认 title=查看版本更新 的按钮，不误伤插件等其它版本号。
+export function beichenVersion(): string {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const backendNode = here.includes(`${path.sep}dist${path.sep}`)
+      ? path.resolve(here, "..", "..", "..")
+      : path.resolve(here, "..", "..");
+    const v = readFileSync(path.join(backendNode, "..", "VERSION"), "utf-8").trim();
+    return /^\d+\.\d+\.\d+$/.test(v) ? v : "";
+  } catch {
+    return "";
+  }
+}
+function versionShim(version: string): string {
+  if (!version) return "";
+  return (
+    `<script>(function(){var V='v${version}';` +
+    `function fix(){document.querySelectorAll('button[title="查看版本更新"]')` +
+    `.forEach(function(b){if(b.textContent!==V)b.textContent=V;});}` +
+    `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true});fix();})();</script>`
+  );
+}
 const BRAND_SHIM =
   `<script>(function(){function fix(){if(!document.body)return;` +
   `if(document.title.indexOf('无限画布')>=0)document.title=document.title.split('无限画布').join('北晨创作');` +
@@ -96,30 +121,42 @@ const SIDEBAR_SHIM =
 // 画布自带顶部导航条/书本(文档+提示词库)/配置设置面板全删：
 // 导航与设置只留外层北晨侧边栏与北晨设置页。CSS 移出渲染树，
 // 不删 React 节点，避免 removeChild 报错（同内层侧边栏口径）。
+// 顶栏两种形态都要删：宽屏 header.h-11、窄屏二级菜单 header.h-14
+// （北晨创作/画布/创作/资产/素材，2026-12-31 主人截图仍在）。
+// 画布内 GitHub 标志也删：改由包装页右上与「小助理」按钮同排展示。
 const CHROME_SHIM =
   `<style id="beichen-no-canvas-chrome">` +
-  `header.h-11{display:none!important}` +
+  `header.h-11,header.h-14{display:none!important}` +
+  `a[href*="github.com"]{display:none!important}` +
   `a[title="文档"],button[title="文档"],button[title="配置"],` +
   `button[title="提示词库"],button[aria-label="提示词库"],` +
   `button[title="设置"],button[aria-label="设置"]{display:none!important}` +
   `div[class*="_settings_"]{display:none!important}` +
+  // 编辑器顶栏右控件避开包装页右上 GitHub+小助理同排（约 190px）
+  `section div.pointer-events-none.absolute.h-16{padding-right:196px!important}` +
   `</style>`;
-export const CANVAS_THEME_INJECT =
-  `<!-- beichen canvas theme -->` +
-  `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
-  WS_SHIM +
-  GITHUB_SHIM +
-  BRAND_SHIM +
-  SIDEBAR_SHIM +
-  CHROME_SHIM +
-  HOME_SHIM;
+export function canvasThemeInject(version = beichenVersion()): string {
+  return (
+    `<!-- beichen canvas theme -->` +
+    `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
+    WS_SHIM +
+    GITHUB_SHIM +
+    versionShim(version) +
+    BRAND_SHIM +
+    SIDEBAR_SHIM +
+    CHROME_SHIM +
+    HOME_SHIM
+  );
+}
+export const CANVAS_THEME_INJECT = canvasThemeInject();
 
-export function injectCanvasTheme(html: string): string {
+export function injectCanvasTheme(html: string, version?: string): string {
   if (html.includes("muse2api-canvas-theme")) return html;
+  const inject = version === undefined ? CANVAS_THEME_INJECT : canvasThemeInject(version);
   if (html.includes("</head>")) {
-    return html.replace("</head>", `${CANVAS_THEME_INJECT}</head>`);
+    return html.replace("</head>", `${inject}</head>`);
   }
-  return CANVAS_THEME_INJECT + html;
+  return inject + html;
 }
 
 /**
