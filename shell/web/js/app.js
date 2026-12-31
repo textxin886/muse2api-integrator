@@ -11,8 +11,8 @@ import ProxyPage from "./components/ProxyPage.js";
 import ScheduleBoard from "./components/ScheduleBoard.js";
 
 const { createApp } = Vue;
-// 路由表：[内部key, 侧栏图标, 名称]。规范 hash 为 #/<key>（首页 #/），
-// 旧 hash #<key> 与旧别名（见 ALIAS）继续兼容，跳转时统一写规范形式。
+// 路由表：[内部key, 侧栏图标, 名称]。规范路径 /<key>（首页 /），history 路由不带井号；
+// 旧 #/<key> 链接自动改写为 /<key>，旧别名（见 ALIAS）继续兼容。
 const NAV = [
   ["home", "home", "首页"],
   ["accounts", "accounts", "账号池"],
@@ -30,25 +30,37 @@ const ALIAS = {
   // 聊天/群聊已下线（主人定版），旧链接回首页
   chat: "home", assistant: "home", groups: "home", group: "home", console: "home", im: "home", private: "home",
 };
-const hashOf = (k) => (k === "home" ? "#/" : "#/" + k);
-const pageFromHash = () => {
-  const k = location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
+const pathOf = (k) => (k === "home" ? "/" : "/" + k);
+const pageFromKey = (raw) => {
+  const k = String(raw || "").split(/[/?]/)[0];
   if (!k) return "home";
   const key = ALIAS[k] || k;
   return NAV.some(n => n[0] === key) ? key : "home";
 };
+const pageFromPath = () => pageFromKey(location.pathname.replace(/^\//, ""));
+// 旧井号链接兼容：#/accounts → /accounts（replace 不留历史）
+const migrateHash = () => {
+  if (!location.hash.startsWith("#")) return false;
+  const page = pageFromKey(location.hash.replace(/^#\/?/, ""));
+  history.replaceState(null, "", pathOf(page));
+  return true;
+};
+migrateHash();
 
 const App = {
   components: { AccountPool, QuotaBoard, CleanupPanel, QuickLinks,
     TasksPage, ApiDocs, SettingsPage, LoginPage, ProxyPage, ScheduleBoard },
-  data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
+  data: () => ({ page: pageFromPath(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null,
     canvasNav: ["创作", "画布", "资产", "素材", "创作对话", "画布历史"], canvasPage: "创作",
     sideCollapsed: localStorage.getItem("beichen-side-collapsed") === "1",
     canvasIcons: { "创作": "✎", "画布": "⊞", "资产": "◈", "素材": "▧", "创作对话": "☰", "画布历史": "↺" } }),
   async mounted() {
-    addEventListener("hashchange", () => { this.page = pageFromHash(); });
+    addEventListener("popstate", () => { this.page = pageFromPath(); });
+    addEventListener("hashchange", () => {
+      if (migrateHash()) this.page = pageFromPath();
+    });
     const setVvh = () => document.documentElement.style.setProperty(
       "--vvh", (window.visualViewport?.height || innerHeight) + "px");
     setVvh(); addEventListener("resize", setVvh);
@@ -110,8 +122,8 @@ const App = {
     go(k) {
       const key = ALIAS[k] || k;
       this.page = NAV.some(n => n[0] === key) ? key : "home";
-      const target = hashOf(this.page);
-      if (location.hash !== target) location.hash = target;
+      const target = pathOf(this.page);
+      if (location.pathname !== target) history.pushState(null, "", target);
       window.scrollTo({ top: 0 });
     },
     async refresh() {

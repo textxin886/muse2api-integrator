@@ -326,3 +326,26 @@ test("登录/登出会话失效，错密码 401", async () => {
   });
   assert.equal(after.statusCode, 401);
 });
+
+test("history 路由深链刷新回首页（/accounts 等不带井号）", async () => {
+  for (const url of ["/accounts", "/quota", "/docs", "/proxy", "/tasks", "/cleanup", "/settings"]) {
+    const r = await app.inject({ method: "GET", url });
+    assert.equal(r.statusCode, 200, url);
+    assert.match(r.body, /北晨工作台/, url);
+    assert.ok(r.headers["x-beichen-build"], url);
+  }
+});
+
+test("登录器 exe 下载：未登录 401，带密钥下本地 exe 不再 501", async () => {
+  const no = await app.inject({ method: "GET", url: "/api/downloads/account-login" });
+  assert.equal(no.statusCode, 401);
+  mkdirSync(join(dataDir, "downloads"), { recursive: true });
+  writeFileSync(join(dataDir, "downloads", "Muse账号登录器.exe"), "MZ-fake");
+  const r = await app.inject({
+    method: "GET", url: "/api/downloads/account-login",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body, "MZ-fake");
+  assert.match(String(r.headers["content-disposition"]), /attachment/);
+});

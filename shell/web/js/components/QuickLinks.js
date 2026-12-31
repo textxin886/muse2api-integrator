@@ -5,9 +5,9 @@ export default {
   <div class="wb-card">
     <h3><img class="wb-icon" src="assets/icons/rocket.png" alt=""> 快捷入口</h3>
     <div class="quick">
-      <a href="#/canvas"><div class="qi"><img class="wb-icon" src="assets/icons/canvas.png" alt=""></div><div class="qt">创作画布</div>
+      <a href="/"><div class="qi"><img class="wb-icon" src="assets/icons/canvas.png" alt=""></div><div class="qt">创作画布</div>
         <div class="qd">提示词 → 首帧生图 → 视频 → 预览</div></a>
-      <a href="#/accounts"><div class="qi"><img class="wb-icon" src="assets/icons/accounts.png" alt=""></div><div class="qt">账号池</div>
+      <a href="/accounts"><div class="qi"><img class="wb-icon" src="assets/icons/accounts.png" alt=""></div><div class="qt">账号池</div>
         <div class="qd">上号、启停、保活与单号代理</div></a>
       <a href="/api/health" target="_blank"><div class="qi"><img class="wb-icon" src="assets/icons/health.png" alt=""></div><div class="qt">健康检查</div>
         <div class="qd">/api/health · shell 与内核状态</div></a>
