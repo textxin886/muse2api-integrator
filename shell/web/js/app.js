@@ -4,7 +4,6 @@ import QuotaBoard from "./components/QuotaBoard.js";
 import CleanupPanel from "./components/CleanupPanel.js";
 import QuickLinks from "./components/QuickLinks.js";
 import TasksPage from "./components/TasksPage.js";
-import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
 import LoginPage from "./components/LoginPage.js";
@@ -21,14 +20,13 @@ const NAV = [
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
   ["tasks", "tasks", "任务记录"],
-  ["media", "media", "媒体库"],
   ["cleanup", "cleanup", "清理任务"],
   ["settings", "settings", "设置"],
 ];
 const ALIAS = {
   skills: "home", skill: "home", kernels: "home",  // 内核/技能已下线（全自研）
   overview: "home", bigscreen: "home", dashboard: "home",
-  canvas: "home", api: "docs",
+  canvas: "home", api: "docs", media: "home",
   // 聊天/群聊已下线（主人定版），旧链接回首页
   chat: "home", assistant: "home", groups: "home", group: "home", console: "home", im: "home", private: "home",
 };
@@ -42,7 +40,7 @@ const pageFromHash = () => {
 
 const App = {
   components: { AccountPool, QuotaBoard, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, ProxyPage, ScheduleBoard },
+    TasksPage, ApiDocs, SettingsPage, LoginPage, ProxyPage, ScheduleBoard },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null }),
@@ -119,9 +117,7 @@ const App = {
   <div v-else class="wb-layout">
     <aside class="wb-side">
       <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">北晨工作台</div>
-      <div class="wb-side-group">创作</div>
-      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">无限画布</button>
-      <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
+      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作</button>
       <div class="wb-side-group">管理</div>
       <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
       <button class="wb-side-item" :class="{on: page==='quota'}" @click="go('quota')">额度</button>
@@ -145,12 +141,11 @@ const App = {
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
 
-      <iframe v-if="page==='home'" class="canvas-frame" src="/canvas-pro?embed=1" title="无限画布"></iframe>
+      <iframe v-if="page==='home'" class="canvas-frame" src="/canvas-pro?embed=1" title="北晨创作"></iframe>
       <quota-board v-else-if="page==='quota'" />
       <template v-else-if="page==='accounts'"><schedule-board :accounts="accounts" /><account-pool :accounts="accounts" :loading="loading" @refresh="refresh" /></template>
       <proxy-page v-else-if="page==='proxy'" :accounts="accounts" @refresh="refresh" @go="go" />
       <tasks-page v-else-if="page==='tasks'" />
-      <media-library v-else-if="page==='media'" />
       <api-docs v-else-if="page==='docs'" />
       <cleanup-panel v-else-if="page==='cleanup'" />
       <settings-page v-else-if="page==='settings'" />

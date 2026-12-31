@@ -200,7 +200,7 @@ export function registerCoreRoutes(
           ? ""
           : !vendor.ok
             ? vendor.reason
-            : "无限画布子进程未就绪（守护重启中，崩溃日志见 logs/canvas.log）",
+            : "北晨创作子进程未就绪（守护重启中，崩溃日志见 logs/canvas.log）",
       proxy_port: config.canvasProxyPort,
       internal_port: Number(upstream.port) || 17372,
       node: process.version,
@@ -853,7 +853,7 @@ function proxyCanvas(
       if (!reply.sent) {
         resolvePromise(
           reply.code(502).send({
-            detail: `无限画布服务未就绪：${e.message}`,
+            detail: `北晨创作服务未就绪：${e.message}`,
           }),
         );
       }

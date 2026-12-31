@@ -107,7 +107,7 @@ async function callTool(
 ): Promise<unknown> {
   if (REMOVED_OLD_CANVAS_TOOLS.includes(name as never)) {
     throw new Error(
-      `工具 ${name} 已随旧画布删除（无限画布请用画布上游 MCP 通道）`,
+      `工具 ${name} 已随旧画布删除（创作请用画布上游 MCP 通道）`,
     );
   }
   if (!TOOL_NAMES.has(name)) {

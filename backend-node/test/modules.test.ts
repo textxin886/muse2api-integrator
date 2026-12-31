@@ -559,7 +559,7 @@ test("canvas 无上游 502 + 未授权 401 + 旧画布路由不存在", async ()
       headers: AUTH,
     });
     assert.equal(noUpstream.statusCode, 502);
-    assert.match(noUpstream.json().detail, /无限画布服务未就绪/);
+    assert.match(noUpstream.json().detail, /北晨创作服务未就绪/);
 
     const apiNoUpstream = await h.app.inject({
       method: "GET",

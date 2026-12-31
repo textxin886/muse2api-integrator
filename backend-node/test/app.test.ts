@@ -94,7 +94,7 @@ test("静态首页注入指纹 + no-store，SPA fallback 回首页", async () =>
   assert.match(js.body, /console\.log/);
 });
 
-test("旧画布入口下线：/canvas.html 与 embed 一律跳无限画布", async () => {
+test("旧画布入口下线：/canvas.html 与 embed 一律跳北晨创作", async () => {
   for (const url of ["/canvas.html", "/canvas.html?embed=1&v=dev"]) {
     const r = await app.inject({ method: "GET", url });
     assert.equal(r.statusCode, 302, url);

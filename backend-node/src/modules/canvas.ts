@@ -782,7 +782,7 @@ export async function registerCanvas(
                   "content-type": "application/json; charset=utf-8",
                 });
                 reply.raw.end(JSON.stringify({
-                  detail: "无限画布内容为空：vendor 界面不完整或子进程异常，见 logs/canvas.log 与 /api/canvas-pro/status",
+                  detail: "北晨创作内容为空：vendor 界面不完整或子进程异常，见 logs/canvas.log 与 /api/canvas-pro/status",
                 }));
                 resolve(reply);
                 return;
@@ -803,7 +803,7 @@ export async function registerCanvas(
                   "content-type": "application/json; charset=utf-8",
                 });
                 reply.raw.end(
-                  JSON.stringify({ detail: "无限画布反代失败：上游响应中断" }),
+                  JSON.stringify({ detail: "北晨创作反代失败：上游响应中断" }),
                 );
               } else {
                 reply.raw.destroy();
@@ -835,7 +835,7 @@ export async function registerCanvas(
         }
         resolve(
           reply.code(502).send({
-            detail: `无限画布服务未就绪（unavailable）：上游 ${upstream.origin} 连接失败：${e.message}`,
+            detail: `北晨创作服务未就绪（unavailable）：上游 ${upstream.origin} 连接失败：${e.message}`,
           }),
         );
       });
