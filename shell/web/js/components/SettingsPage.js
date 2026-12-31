@@ -1,11 +1,12 @@
 import { api } from "../api.js";
 import ParamsForm from "./ParamsForm.js";
+import ChannelForm from "./ChannelForm.js";
 import { paramsToForm, formToParams } from "../params-form.js";
 import { channelTestState } from "../channel-test.js";
 const CAPS = [["chat", "聊天"], ["image", "生图"], ["video", "生视频"]];
 export default {
   name: "SettingsPage",
-  components: { ParamsForm },
+  components: { ParamsForm, ChannelForm },
   data: () => ({ settings: [], queue: null, loading: false, saving: false,
                 revealDlg: false, revealInput: "", revealedKey: "", revealing: false,
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
@@ -309,71 +310,14 @@ export default {
       </div>
     </div>
 
-    <template v-if="form">
-      <el-divider />
-      <el-form label-width="200px">
-        <el-form-item label="渠道名称">
-          <el-input v-model="form.name" style="max-width:320px" /></el-form-item>
-        <el-form-item label="Base URL">
-          <el-input v-model="form.baseUrl" placeholder="https://…/v1" style="max-width:520px" /></el-form-item>
-        <el-form-item label="Key 池">
-          <div>
-            <div v-for="(k,i) in form.keys" :key="i"
-                 style="display:flex;gap:8px;margin-bottom:6px;flex-wrap:wrap">
-              <el-input v-model="k.name" placeholder="名称" style="width:110px" />
-              <el-input v-model="k.apiKey" type="password" show-password
-                :placeholder="k.has_key ? '已保存，留空不改' : 'API Key'" style="width:300px" />
-              <el-switch v-model="k.enabled" />
-              <el-input-number v-model="k.sort" :controls="false" style="width:70px" placeholder="顺序" />
-              <el-input-number v-model="k.qpm" :controls="false" style="width:90px" placeholder="QPM" />
-              <el-input-number v-model="k.concurrency" :controls="false" style="width:90px" placeholder="并发" />
-              <el-button plain @click="delKey(i)">删</el-button>
-            </div>
-            <el-button size="small" plain @click="addKey">添加 Key</el-button>
-          </div>
-        </el-form-item>
-        <el-form-item label="模型">
-          <div>
-            <div v-for="(m,i) in form.models" :key="i">
-            <div style="display:flex;gap:8px;margin-bottom:6px">
-              <el-select v-model="m.id" filterable allow-create clearable
-                placeholder="手填模型 id，或获取后下拉选择" style="width:300px">
-                <el-option v-for="id in fetchedModels" :key="id" :value="id" :label="id" />
-              </el-select>
-              <el-select v-model="m.capability" style="width:110px" @change="capChange(m)">
-                <el-option v-for="[v,label] in caps" :key="v" :value="v" :label="label" />
-              </el-select>
-              <el-switch v-model="m.enabled" />
-              <el-input-number v-model="m.order" :controls="false" style="width:70px" placeholder="顺序" />
-              <el-button plain @click="delModel(i)">删</el-button>
-            </div>
-            <div style="margin:0 0 10px 8px"><ParamsForm :capability="m.capability" :form="m.pf" /></div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-              <el-button size="small" plain @click="addModel">添加模型</el-button>
-              <el-button size="small" :loading="fetchingModels" @click="fetchModels">获取模型</el-button>
-              <span v-if="fetchedModels.length" class="muted">已获取 {{ fetchedModels.length }} 个，可在每行下拉选择，或多选批量填入</span>
-            </div>
-            <div v-if="fetchedModels.length" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-              <el-select v-model="pickedModels" multiple filterable collapse-tags
-                placeholder="多选模型批量填入" style="width:420px">
-                <el-option v-for="id in fetchedModels" :key="id" :value="id" :label="id" />
-              </el-select>
-              <el-button size="small" type="primary" plain :disabled="!pickedModels.length"
-                @click="applyPicked">填入所选</el-button>
-            </div>
-          </div>
-        </el-form-item>
-        <el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item>
-      </el-form>
-      <el-button type="primary" :loading="chSaving" @click="chSave">
-        {{ form.id ? "保存渠道" : "添加渠道" }}</el-button>
-      <el-button :loading="testing!=='' && (testing==='form' || testing===form.id)"
-                 :disabled="!formTestState().ready" :title="formTestState().hint"
-                 @click="chTest(form)">测试连接</el-button>
-      <span v-if="!formTestState().ready" class="muted" style="margin-left:8px">{{ formTestState().hint }}</span>
-      <el-button @click="form=null">取消</el-button>
-    </template>
+    <ChannelForm v-if="form" :form="form" :caps="caps"
+      :fetched-models="fetchedModels" :fetching-models="fetchingModels"
+      :picked-models="pickedModels" :saving="chSaving" :testing="testing"
+      :test-ready="formTestState().ready" :test-hint="formTestState().hint"
+      @add-key="addKey" @del-key="delKey" @add-model="addModel" @del-model="delModel"
+      @fetch-models="fetchModels" @apply-picked="applyPicked" @cap-change="capChange"
+      @update:picked-models="pickedModels = $event"
+      @save="chSave" @test="chTest(form)" @cancel="form = null" />
 
     <el-dialog v-model="revealDlg" title="查看管理密钥" width="min(520px, 94vw)">
       <el-input v-model="revealInput" type="password" show-password
