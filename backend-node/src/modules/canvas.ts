@@ -757,9 +757,19 @@ export async function registerCanvas(
             const chunks: Buffer[] = [];
             upstreamResp.on("data", (c: Buffer) => chunks.push(c));
             upstreamResp.on("end", () => {
-              const html = injectCanvasTheme(
-                Buffer.concat(chunks).toString("utf-8"),
-              );
+              const raw = Buffer.concat(chunks).toString("utf-8");
+              if (!raw.trim()) {
+                // 上游回空 HTML（vendor ui 不完整等）明确 502，不吐空页
+                reply.raw.writeHead(502, {
+                  "content-type": "application/json; charset=utf-8",
+                });
+                reply.raw.end(JSON.stringify({
+                  detail: "无限画布内容为空：vendor 界面不完整或子进程异常，见 logs/canvas.log 与 /api/canvas-pro/status",
+                }));
+                resolve(reply);
+                return;
+              }
+              const html = injectCanvasTheme(raw);
               const payload = Buffer.from(html);
               reply.raw.writeHead(status, {
                 ...respHeaders,

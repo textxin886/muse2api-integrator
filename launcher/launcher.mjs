@@ -13,12 +13,16 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
+  writeSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -206,10 +210,22 @@ async function ensureBackendBuilt(env) {
   return existsSync(serverEntry) ? serverEntry : null;
 }
 
-const CANVAS_ENTRY = join(
+const CANVAS_DIST = join(
   ROOT, "vendor", "infinite-canvas", "node_modules",
-  "@basketikun", "infinite-canvas", "dist", "index.js",
+  "@basketikun", "infinite-canvas", "dist",
 );
+const CANVAS_ENTRY = join(CANVAS_DIST, "index.js");
+const CANVAS_UI_INDEX = join(CANVAS_DIST, "ui", "index.html");
+
+/** vendor 完整性：入口与界面 index.html 都须存在且非空。
+ * 只查入口会漏掉 ui 缺失/为空（同步恢复不完整）时本体启动即
+ * ENOENT 崩溃循环、/create 内容为空的问题；不完整就重装 vendor。 */
+function canvasVendorOk() {
+  const nonEmpty = (f) => {
+    try { return existsSync(f) && statSync(f).size > 0; } catch { return false; }
+  };
+  return nonEmpty(CANVAS_ENTRY) && nonEmpty(CANVAS_UI_INDEX);
+}
 
 /** 无限画布子进程守护：缺 vendor 时后台现装（系统 Node），崩溃退让重启。
  * 只绑 127.0.0.1:CANVAS_PRO_INTERNAL_PORT(17372)，工作台同源代理对外；
@@ -221,17 +237,18 @@ function superviseCanvas(env, state) {
   }
   const dataDir = env.MUSE2API_HOME || join(ROOT, "data");
   let delay = 2000;
+  let quickCrashes = 0;
   const launch = async () => {
     if (state.stopping) return;
-    if (!existsSync(CANVAS_ENTRY)) {
-      console.log("[launcher] 未装专业画布 vendor，后台现装（install-canvas --system-node）…");
+    if (!canvasVendorOk()) {
+      console.log("[launcher] 专业画布 vendor 缺失或不完整（入口/ui），后台现装（install-canvas --system-node）…");
       const code = await runSync(
         process.execPath,
         [join(ROOT, "packaging", "install-canvas.mjs"), "--root", ROOT, "--system-node"],
         ROOT,
         env,
       );
-      if (code !== 0 || !existsSync(CANVAS_ENTRY)) {
+      if (code !== 0 || !canvasVendorOk()) {
         console.log("[launcher] 画布 vendor 现装失败，工作台其余功能不受影响；60 秒后重试");
         state.timer = setTimeout(launch, 60000);
         return;
@@ -242,18 +259,29 @@ function superviseCanvas(env, state) {
     const startedAt = Date.now();
     const canvasEnv = { ...env };
     delete canvasEnv.PORT; // 宝塔注入的 PORT 会污染画布配置口径
-    const canvas = spawn(
-      process.execPath,
-      [CANVAS_ENTRY, "serve", "--data-dir", join(dataDir, "canvas-pro"),
-       "--port", String(env.CANVAS_PRO_INTERNAL_PORT || 17372)],
-      { cwd: join(ROOT, "vendor", "infinite-canvas"), env: canvasEnv, stdio: "inherit" },
-    );
+    const args = [CANVAS_ENTRY, "serve", "--data-dir", join(dataDir, "canvas-pro"),
+      "--port", String(env.CANVAS_PRO_INTERNAL_PORT || 17372)];
+    // 第三方插件拖崩本体时兜底跳过插件，画布仍能打开（数据保留）
+    if (quickCrashes >= 3) args.push("--skip-plugins");
+    let logFd = null;
+    try {
+      mkdirSync(join(ROOT, "logs"), { recursive: true });
+      logFd = openSync(join(ROOT, "logs", "canvas.log"), "a");
+      writeSync(logFd, `\n[launcher] ${new Date().toISOString()} 拉起画布${quickCrashes >= 3 ? "（--skip-plugins 兜底）" : ""}\n`);
+    } catch { logFd = null; }
+    const canvas = spawn(process.execPath, args, {
+      cwd: join(ROOT, "vendor", "infinite-canvas"), env: canvasEnv,
+      stdio: logFd !== null ? ["ignore", logFd, logFd] : "inherit",
+    });
     state.canvas = canvas;
+    canvas.once("error", (e) => console.log(`[launcher] 画布子进程 spawn 失败：${e.message}`));
     canvas.once("exit", (code) => {
       state.canvas = null;
+      if (logFd !== null) { try { closeSync(logFd); } catch { /* 已关 */ } }
       if (state.stopping) return;
-      if (Date.now() - startedAt > 60000) delay = 2000;
-      console.log(`[launcher] 无限画布子进程退出（code=${code}），${delay / 1000} 秒后重启`);
+      if (Date.now() - startedAt > 60000) { delay = 2000; quickCrashes = 0; }
+      else quickCrashes += 1;
+      console.log(`[launcher] 无限画布子进程退出（code=${code}，连续快速崩溃 ${quickCrashes} 次，日志 logs/canvas.log），${delay / 1000} 秒后重启`);
       state.timer = setTimeout(launch, delay);
       delay = Math.min(delay * 2, 30000);
     });
@@ -284,6 +312,8 @@ async function main() {
     MUSE2API_PORT: String(port),
     MUSE2API_KEY: process.env.MUSE2API_KEY || vals.MUSE2API_KEY,
     MUSE2API_HOME: process.env.MUSE2API_HOME || join(ROOT, "data"),
+    // launcher 守护画布，后端 supervisor 只探活不双拉（防抢 .canvas.lock）
+    MUSE_CANVAS_MANAGED: "1",
   });
 
   const serverEntry = await ensureBackendBuilt(env);

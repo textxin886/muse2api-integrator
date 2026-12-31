@@ -32,6 +32,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
 import { ExternalChannels, forwardExternal } from "../external-channels.js";
 import { getDb } from "../db.js";
+import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
 import {
   HttpError,
@@ -178,6 +179,7 @@ export function registerCoreRoutes(
     const healthy = config.canvasEnabled
       ? await probeCanvas(config.canvasUpstream)
       : false;
+    const vendor = canvasVendorState(config.rootDir);
     const upstream = new URL(config.canvasUpstream);
     return {
       enabled: config.canvasEnabled,
@@ -191,23 +193,15 @@ export function registerCoreRoutes(
         ? "CANVAS_PRO_ENABLED=0 已关闭"
         : healthy
           ? ""
-          : "无限画布服务未就绪（骨架阶段不拉子进程，请确认画布本体已在回环端口运行）",
+          : !vendor.ok
+            ? vendor.reason
+            : "无限画布子进程未就绪（守护重启中，崩溃日志见 logs/canvas.log）",
       proxy_port: config.canvasProxyPort,
       internal_port: Number(upstream.port) || 17372,
       node: process.version,
       upstream: "@basketikun/infinite-canvas@1.0.0",
-      upstream_vendored: existsSync(
-        join(
-          config.rootDir,
-          "vendor",
-          "infinite-canvas",
-          "node_modules",
-          "@basketikun",
-          "infinite-canvas",
-          "dist",
-          "index.js",
-        ),
-      ),
+      upstream_vendored: vendor.ok,
+      vendor_reason: vendor.reason,
       external: healthy,
       restarts: 0,
       channel_preset: "",
@@ -593,6 +587,15 @@ async function fallback(
   }
   if (path === "/canvas-pro" || path === "/canvas-pro/") {
     if (!auth.authedOrKey(req.headers)) return reply.redirect("/", 302);
+    // 入口页先探状态再同源内嵌 /create：画布未就绪时显示原因并自动
+    // 重试，而不是直跳 /create 拿到空内容/502 无从判断
+    const entry = join(config.webDir, "canvas-pro.html");
+    if (existsSync(entry)) {
+      return sendBuffer(
+        req, reply, readFileSync(entry),
+        "text/html; charset=utf-8", "no-store",
+      );
+    }
     return reply.redirect("/create", 302);
   }
 
