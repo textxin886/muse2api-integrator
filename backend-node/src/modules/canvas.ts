@@ -192,7 +192,7 @@ export async function ensureCanvasChannel(
       | unknown[];
     const existing = Array.isArray(data)
       ? data
-      : Array.isArray(data.channels)
+      : data && Array.isArray(data.channels)
         ? data.channels
         : [];
     const { channels, changed } = mergeCanvasChannels(
