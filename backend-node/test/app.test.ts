@@ -129,6 +129,27 @@ test("设密发会话 Cookie，带会话账号池/额度空形状 200", async ()
   });
   assert.equal(again.statusCode, 409);
 
+  // https（宝塔 X-Scheme）登录 cookie 须 SameSite=None;Secure，
+  // 否则画布 iframe 内 fetch 同源 API 不带 cookie 被 401
+  const httpsLogin = await app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    headers: { "x-scheme": "https" },
+    payload: { password: "pw123456", remember: true },
+  });
+  assert.equal(httpsLogin.statusCode, 200);
+  assert.match(String(httpsLogin.headers["set-cookie"]), /SameSite=None/);
+  assert.match(String(httpsLogin.headers["set-cookie"]), /Secure/);
+  // 画布状态接口刷新旧 cookie 属性，免重新登录
+  const status = await app.inject({
+    method: "GET",
+    url: "/api/canvas-pro/status",
+    headers: { cookie: sessionCookie, "x-scheme": "https" },
+  });
+  assert.equal(status.statusCode, 200);
+  assert.match(String(status.headers["set-cookie"]), /SameSite=None/);
+  assert.match(String(status.headers["set-cookie"]), /Secure/);
+
   // 无会话 401 请先登录工作台
   const anon = await app.inject({ method: "GET", url: "/api/accounts" });
   assert.equal(anon.statusCode, 401);

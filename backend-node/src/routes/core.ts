@@ -173,10 +173,14 @@ export function registerCoreRoutes(
   });
 
   // ---- 无限画布状态（探活上游 /health，不拉子进程——守护归模块路） ----
-  app.get("/api/canvas-pro/status", async (req) => {
+  app.get("/api/canvas-pro/status", async (req, reply) => {
     if (!auth.authedOrKey(req.headers)) {
       throw new HttpError(401, "请先登录工作台");
     }
+    // 刷新会话 cookie 属性（Lax→None;Secure），保证随后 iframe 内
+    // 画布 fetch 同源 API 带上 cookie，旧登录免重登
+    const refreshed = auth.refreshCookieHeader(req.headers);
+    if (refreshed) reply.header("set-cookie", refreshed);
     const healthy = config.canvasEnabled
       ? await probeCanvas(config.canvasUpstream)
       : false;

@@ -213,20 +213,52 @@ export class AuthService {
     );
   }
 
+  /** https 判定：宝塔 nginx 只给 X-Scheme、不给 X-Forwarded-Proto，两者都认。 */
+  private isHttps(headers: Headers): boolean {
+    return (
+      headerValue(headers, "x-forwarded-proto").split(",")[0].trim() === "https" ||
+      headerValue(headers, "x-scheme") === "https" ||
+      headerValue(headers, "origin").startsWith("https://") ||
+      headerValue(headers, "referer").startsWith("https://")
+    );
+  }
+
   sessionCookieHeader(
     headers: Headers,
     token: string,
     ttl: number,
     remember: boolean,
   ): string {
-    const secure = headerValue(headers, "x-forwarded-proto") === "https";
-    const parts = [`${SESSION_COOKIE}=${token}`, "Path=/", "HttpOnly", "SameSite=Lax"];
+    const secure = this.isHttps(headers);
+    // https 下 SameSite=None;Secure：画布在 iframe 内 fetch 同源 API，
+    // Lax 在跨站嵌入/浏览器跟踪防护下会被拦，None 才保证 iframe 带 cookie。
+    // http 本地开发无 Secure 可用，保持 Lax。
+    const parts = [
+      `${SESSION_COOKIE}=${token}`,
+      "Path=/",
+      "HttpOnly",
+      secure ? "SameSite=None" : "SameSite=Lax",
+    ];
     if (remember) {
       parts.push(`Max-Age=${ttl}`);
       parts.push(`Expires=${new Date(Date.now() + ttl * 1000).toUTCString()}`);
     }
     if (secure) parts.push("Secure");
     return parts.join("; ");
+  }
+
+  /**
+   * 已登录会话的 cookie 刷新头（旧 Lax cookie 升级为 None;Secure，
+   * 免用户重新登录）；无有效会话回 null。ttl 按会话剩余时长。
+   */
+  refreshCookieHeader(input: HeadersLike): string | null {
+    const headers = normalizeHeaders(input);
+    const tok = parseCookies(headers)[SESSION_COOKIE] ?? "";
+    if (!tok) return null;
+    const s = this.db().getSession(tokenHash(tok));
+    if (!s || Number(s.exp) <= Date.now() / 1000) return null;
+    const ttl = Math.max(60, Number(s.exp) - Math.floor(Date.now() / 1000));
+    return this.sessionCookieHeader(headers, tok, ttl, Boolean(s.remember));
   }
 
   clearCookieHeader(): string {
