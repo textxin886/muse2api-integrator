@@ -31,3 +31,12 @@ test("二级侧栏高亮跟随滚动", () => {
   assert.ok(src.includes('@scroll.passive="onScroll"'));
   assert.ok(src.includes("onScroll()"));
 });
+
+test("二级侧栏点选只显示该端点, 不依赖滚动位置", () => {
+  // 服务器实测: 点击后滚动位置被复位到文档顶部, 条目在下方不可见;
+  // 本地同代码同布局滚动正常, 差异在真实浏览器滚动不保持。
+  // 点选后右侧只渲染选中端点, 滚动复位也直接可见。
+  assert.ok(src.includes('v-show="!cur || cur===id(g,e)"'), "只显示选中端点");
+  assert.ok(src.includes('v-if="!cur"'), "选中时隐藏文档头/错误码");
+  assert.ok(src.includes("showAll"), "全部文档入口恢复全量");
+});

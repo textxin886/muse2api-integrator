@@ -101,6 +101,8 @@ export default {
   },
   methods: {
     id(g, e) { return g.name + e.m + e.path; },
+    showAll() { this.cur = ""; this.open = {};
+      this.$nextTick(() => { const m = this.$refs.main; if (m) m.scrollTop = 0; window.scrollTo(0, 0); }); },
     toggle(g, e) { const k = this.id(g, e); const was = !!this.open[k];
       this.open = was ? {} : { [k]: true }; this.cur = k;
       if (!was) { this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : ""; } },
@@ -135,7 +137,7 @@ export default {
       }
     },
     onScroll() {  // 手动滚动时二级侧栏高亮跟随当前章节
-      if (Date.now() < (this._jumpUntil || 0) || this._spyRaf) return;
+      if (this.cur || Date.now() < (this._jumpUntil || 0) || this._spyRaf) return;  // 点选后只显示该端点, 不靠滚动高亮跟随
       this._spyRaf = requestAnimationFrame(() => {
         this._spyRaf = 0;
         const box = this.$refs.main; if (!box) return;
@@ -186,6 +188,7 @@ export default {
   template: `
   <div class="ad-wrap">
     <aside class="ad-side">
+      <a :class="{on:!cur}" @click="showAll"><span>全部文档</span></a>
       <div v-for="g in groups" :key="g.name">
         <h4>{{ g.name }}</h4>
         <a v-for="e in g.eps" :key="e.m+e.path" :class="{on:cur===id(g,e)}" @click="jump(g,e)">
@@ -193,7 +196,7 @@ export default {
       </div>
     </aside>
     <div class="ad-main" ref="main" @scroll.passive="onScroll">
-      <div class="ad-head">
+      <div class="ad-head" v-if="!cur">
         <h2>API 文档</h2>
         <p>OpenAI 兼容接口，任何支持 OpenAI 格式的客户端都能直接接入。</p>
         <table class="ad-table">
@@ -216,8 +219,8 @@ export default {
           账号额度耗尽或冷却时接口会返回 429，稍后再试。</p>
       </div>
       <template v-for="g in groups" :key="g.name">
-        <div class="ad-group">{{ g.name }}</div>
-        <div v-for="e in g.eps" :key="e.m+e.path" class="ad-ep" :class="e.m" :id="'ep-'+id(g,e)">
+        <div class="ad-group" v-if="!cur || g.eps.some(e=>cur===id(g,e))">{{ g.name }}</div>
+        <div v-for="e in g.eps" v-show="!cur || cur===id(g,e)" :key="e.m+e.path" class="ad-ep" :class="e.m" :id="'ep-'+id(g,e)">
           <div class="ad-ep-head" @click="toggle(g,e)">
             <span class="ad-m" :class="e.m">{{ e.m }}</span><code>{{ e.path }}</code>
             <span class="sum">{{ e.sum }}</span>
@@ -250,8 +253,8 @@ export default {
           </div>
         </div>
       </template>
-      <div class="ad-group">错误码</div>
-      <table class="ad-table">
+      <div class="ad-group" v-if="!cur">错误码</div>
+      <table class="ad-table" v-if="!cur">
         <tr><th>状态码</th><th>含义</th><th>处理</th></tr>
         <tr><td>401</td><td>密钥无效或缺失</td><td>检查 Authorization 头与管理密钥</td></tr>
         <tr><td>404</td><td>模型或任务不存在</td><td>核对模型名 / 任务 id</td></tr>
