@@ -11,13 +11,18 @@
  * 后续模块（src/modules）注册的具体路由优先级高于通配，可直接接管，
  * 不会与骨架重复注册冲突。骨架已实装的具体路由模块不要重复注册。
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   createReadStream,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -226,6 +231,186 @@ export function registerCoreRoutes(
     };
   });
 
+  // ---- 素材媒体库（列表/删除，口径同旧 main.py /api/media） ----
+  app.get("/api/media", async () => {
+    const dir = join(config.dataDir, "media");
+    const media: JsonObject[] = [];
+    if (existsSync(dir)) {
+      for (const name of readdirSync(dir)) {
+        const file = join(dir, name);
+        let st;
+        try { st = statSync(file); } catch { continue; }
+        if (!st.isFile()) continue;
+        media.push({
+          name,
+          size: st.size,
+          bytes: st.size,
+          mtime: Math.floor(st.mtimeMs / 1000),
+          url: `/media/${encodeURIComponent(name)}`,
+          kind: /\.(mp4|webm|mov|m4v)$/i.test(name) ? "video" : "image",
+        });
+      }
+      media.sort((a, b) => Number(b.mtime) - Number(a.mtime));
+    }
+    return { media };
+  });
+  app.post("/api/media/delete", async (req) => {
+    const dir = join(config.dataDir, "media");
+    const names = Array.isArray(bodyOf(req).names) ? (bodyOf(req).names as unknown[]) : [];
+    let deleted = 0;
+    for (const n of names) {
+      const file = join(dir, basename(String(n)));
+      try {
+        if (existsSync(file) && statSync(file).isFile()) { unlinkSync(file); deleted += 1; }
+      } catch { /* 单个失败不拖垮批量 */ }
+    }
+    return { ok: true, deleted };
+  });
+
+  // ---- 系统设置（.env 白名单，口径同旧 main.py；密钥不回显） ----
+  const SETTING_KEYS: Record<string, string> = {
+    MUSE2API_CONCURRENCY: "并发数",
+    MUSE2API_CHAT_TIMEOUT: "聊天超时(秒)",
+    MUSE2API_IMAGE_TIMEOUT: "生图超时(秒)",
+    MUSE2API_VIDEO_TIMEOUT: "生视频超时(秒)",
+    MUSE2API_MEDIA_RETENTION_DAYS: "媒体保留天数(0永久)",
+    CLEANUP_ENABLED: "旁聊清理开关(1/0)",
+    CLEANUP_INTERVAL_HOURS: "清理间隔(小时)",
+    AGNES_PUBLIC_BASE_URL: "Agnes 公网访问地址(拼参考图)",
+  };
+  const readEnv = (): Record<string, string> => {
+    const out: Record<string, string> = {};
+    try {
+      for (const line of readFileSync(config.envFile, "utf-8").split(/\r?\n/)) {
+        const t = line.trim();
+        const i = t.indexOf("=");
+        if (t && !t.startsWith("#") && i > 0) {
+          out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^["']|["']$/g, "");
+        }
+      }
+    } catch { /* .env 缺失按空 */ }
+    return out;
+  };
+  const writeEnv = (vals: Record<string, string>): void => {
+    let lines: string[] = [];
+    try { lines = readFileSync(config.envFile, "utf-8").split(/\r?\n/); } catch { /* 新建 */ }
+    const seen = new Set<string>();
+    lines = lines.map((line) => {
+      const k = line.includes("=") ? line.split("=")[0].trim() : "";
+      if (k in vals) { seen.add(k); return `${k}=${vals[k]}`; }
+      return line;
+    }).filter((l, idx, arr) => !(l === "" && idx === arr.length - 1));
+    for (const [k, v] of Object.entries(vals)) {
+      if (!seen.has(k)) lines.push(`${k}=${v}`);
+    }
+    mkdirSync(join(config.envFile, ".."), { recursive: true });
+    const tmp = `${config.envFile}.tmp-${process.pid}`;
+    writeFileSync(tmp, lines.join("\n") + "\n", { mode: 0o600 });
+    try { chmodSync(tmp, 0o600); } catch { /* 忽略 */ }
+    renameSync(tmp, config.envFile);
+  };
+  app.get("/api/settings", async () => {
+    const env = readEnv();
+    return {
+      settings: Object.entries(SETTING_KEYS).map(([key, label]) => ({
+        key, label, value: env[key] ?? process.env[key] ?? "",
+      })),
+      queue: {},
+      agnes: {
+        configured: Boolean(env.AGNES_API_KEY || process.env.AGNES_API_KEY),
+        model: "agnes-video-2.5-flash",
+      },
+    };
+  });
+  app.put("/api/settings", async (req) => {
+    const raw = (bodyOf(req).settings ?? {}) as JsonObject;
+    const vals: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (k in SETTING_KEYS || (k === "AGNES_API_KEY" && String(v).trim())) {
+        vals[k] = String(v).replace(/[\r\n]/g, "").trim();
+      }
+    }
+    if (Object.keys(vals).length) writeEnv(vals);
+    return { ok: true, saved: Object.keys(vals), note: "重启服务后生效" };
+  });
+  app.post("/api/settings/reveal-key", async (req) => {
+    const given = String(bodyOf(req).password ?? bodyOf(req).key ?? "");
+    if (!auth.verify(given)) throw new HttpError(401, "管理密码不正确");
+    return { ok: true, key: config.adminKey || readEnv().MUSE2API_KEY || "" };
+  });
+  app.post("/api/settings/reset-key", async (req) => {
+    const fwd = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+    const ip = fwd || req.ip;
+    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip)) {
+      throw new HttpError(403, "重置密钥只能在本机操作；远程部署请改服务器 .env 的 MUSE2API_KEY 后重启");
+    }
+    if (String(bodyOf(req).confirm ?? "") !== "RESET") {
+      throw new HttpError(400, "请输入 RESET 确认重置");
+    }
+    const key = "m2a_" + randomBytes(32).toString("base64url");
+    writeEnv({ MUSE2API_KEY: key });
+    return { ok: true, key, note: "新密钥已写入 .env，重启服务后生效，旧密钥随即失效" };
+  });
+  // Node 版协议直连、无无头浏览器：如实返回形态，前端不再红字
+  app.get("/api/settings/browser", async () => {
+    const dataDir = join(config.dataDir, "browser");
+    return {
+      ok: true,
+      mode: "protocol",
+      enabled: false,
+      browser: null,
+      data_dir: dataDir,
+      exists: existsSync(dataDir),
+      note: "Node 版协议直连，不使用无头浏览器，无浏览器数据目录",
+    };
+  });
+
+  // ---- 任务 / 台账 / 清理 / 更新（侧边栏入口不再 501） ----
+  const tasksFile = () => join(config.dataDir, "tasks.json");
+  const readTasks = (): JsonObject[] => {
+    const v = store.readJson<unknown>(tasksFile(), []);
+    return Array.isArray(v) ? (v as JsonObject[]) : [];
+  };
+  app.get("/api/tasks", async (req) => {
+    const limit = Math.max(1, Math.min(500, Number((req.query as JsonObject)?.limit) || 50));
+    return { tasks: readTasks().slice(0, limit) };
+  });
+  app.delete("/api/tasks/:id", async (req) => {
+    const id = String((req.params as JsonObject).id ?? "");
+    const tasks = readTasks();
+    const next = tasks.filter((t) => String(t.id ?? "") !== id);
+    if (next.length === tasks.length) throw new HttpError(404, "任务不存在");
+    store.writeJson(tasksFile(), next);
+    return { ok: true };
+  });
+  app.post("/api/tasks/clear", async (req) => {
+    const keep = Math.max(0, Number(bodyOf(req).keep) || 0);
+    const tasks = readTasks();
+    store.writeJson(tasksFile(), tasks.slice(0, keep));
+    return { ok: true, cleared: Math.max(0, tasks.length - keep) };
+  });
+  app.get("/api/ledger", async () =>
+    store.readJson<JsonObject>(join(config.dataDir, "ledger.json"), { notes: [] }),
+  );
+  app.put("/api/ledger", async (req) => {
+    const notes = Array.isArray(bodyOf(req).notes) ? bodyOf(req).notes : [];
+    store.writeJson(join(config.dataDir, "ledger.json"), { notes });
+    return { ok: true };
+  });
+  app.get("/api/cleanup/status", async () => ({
+    ok: true, enabled: false, running: false,
+    note: "Node 版未启用旁聊自动清理",
+  }));
+  app.get("/api/cleanup/list", async () => ({ ok: true, items: [], chats: [] }));
+  app.post("/api/cleanup/run", async () => ({
+    ok: true, cleaned: 0, note: "Node 版未启用旁聊自动清理，未删除任何内容",
+  }));
+  app.get("/api/update/check", async () => {
+    let version = "";
+    try { version = readFileSync(join(config.rootDir, "VERSION"), "utf-8").trim(); } catch { /* 无 */ }
+    return { ok: true, current: version, latest: version, has_update: false, note: "未检查远程更新" };
+  });
+
   // ---- 本地媒体直出（公开口径同 Python，Range 拖进度） ----
   app.get("/media/:name", async (req, reply) => {
     const name = basename(String((req.params as JsonObject).name ?? ""));
@@ -325,19 +510,6 @@ const NOT_IMPLEMENTED: Array<[string, RegExp]> = [
   ["POST", /^\/api\/console\/groups\/[^/]+\/(clear|task)$/],
   ["GET", /^\/api\/console\/tasks(\/[^/]+)?$/],
   // 任务 / 媒体 / 台账 / 清理 / 设置 / 更新 / 下载 / 协议透传
-  ["GET", /^\/api\/tasks$/],
-  ["DELETE", /^\/api\/tasks\/[^/]+$/],
-  ["POST", /^\/api\/tasks\/clear$/],
-  ["GET", /^\/api\/media$/],
-  ["POST", /^\/api\/media\/delete$/],
-  ["GET", /^\/api\/ledger$/],
-  ["PUT", /^\/api\/ledger$/],
-  ["GET", /^\/api\/cleanup\/(status|list)$/],
-  ["POST", /^\/api\/cleanup\/run$/],
-  ["GET", /^\/api\/settings$/],
-  ["PUT", /^\/api\/settings$/],
-  ["POST", /^\/api\/settings\/(reveal-key|reset-key)$/],
-  ["GET", /^\/api\/update\/check$/],
   ["POST", /^\/api\/update\/(apply|restart)$/],
   ["GET", /^\/api\/downloads\/account-login$/],
   ["GET", /^\/api\/protocol\/[^/]+\/(sessions|fs|approvals|spaces)$/],

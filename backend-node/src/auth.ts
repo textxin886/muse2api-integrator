@@ -232,7 +232,10 @@ export class AuthService {
   ): string {
     const secure = headerValue(headers, "x-forwarded-proto") === "https";
     const parts = [`${SESSION_COOKIE}=${token}`, "Path=/", "HttpOnly", "SameSite=Lax"];
-    if (remember) parts.push(`Max-Age=${ttl}`);
+    if (remember) {
+      parts.push(`Max-Age=${ttl}`);
+      parts.push(`Expires=${new Date(Date.now() + ttl * 1000).toUTCString()}`);
+    }
     if (secure) parts.push("Secure");
     return parts.join("; ");
   }
@@ -266,7 +269,8 @@ export class AuthService {
     if (!this.verify(String(body.password ?? ""))) {
       throw new HttpError(401, "管理密码不正确");
     }
-    const remember = Boolean(body.remember);
+    // 默认记住 30 天（主人要求登录一次长期免输）；前端显式取消才不记住
+    const remember = body.remember === undefined ? true : Boolean(body.remember);
     const { token, ttl } = this.createSession(remember);
     return { cookie: this.sessionCookieHeader(headers, token, ttl, remember) };
   }

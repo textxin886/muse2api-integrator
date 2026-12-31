@@ -233,7 +233,22 @@ test("未实现侧边栏接口明确 501 不假数据，未知接口 404", async
     url: "/api/settings",
     headers: { cookie: sessionCookie },
   });
-  assert.equal(settings.statusCode, 501);
+  assert.equal(settings.statusCode, 200);
+  assert.ok(Array.isArray(settings.json().settings));
+  const media = await app.inject({
+    method: "GET",
+    url: "/api/media",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(media.statusCode, 200);
+  assert.ok(Array.isArray(media.json().media));
+  const browser = await app.inject({
+    method: "GET",
+    url: "/api/settings/browser",
+    headers: { cookie: sessionCookie },
+  });
+  assert.equal(browser.statusCode, 200);
+  assert.equal(browser.json().mode, "protocol");
   const unknown = await app.inject({
     method: "GET",
     url: "/api/nope",

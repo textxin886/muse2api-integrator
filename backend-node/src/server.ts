@@ -4,12 +4,15 @@
  * SIGTERM/SIGINT 干净退出（守护重启不留孤儿连接）。
  */
 import { buildApp } from "./app.js";
+import { superviseCanvas } from "./canvas-supervisor.js";
 import { resolveConfig } from "./config.js";
 
 async function main(): Promise<void> {
   const config = resolveConfig();
   const app = await buildApp({ logger: true });
+  const stopCanvas = superviseCanvas(config, (m) => app.log.info(m));
   const shutdown = (signal: string): void => {
+    stopCanvas();
     app.log.info(`收到 ${signal}，正在关闭…`);
     void app.close().then(
       () => process.exit(0),

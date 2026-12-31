@@ -240,11 +240,13 @@ function superviseCanvas(env, state) {
     if (state.stopping) return;
     mkdirSync(join(dataDir, "canvas-pro"), { recursive: true });
     const startedAt = Date.now();
+    const canvasEnv = { ...env };
+    delete canvasEnv.PORT; // 宝塔注入的 PORT 会污染画布配置口径
     const canvas = spawn(
       process.execPath,
       [CANVAS_ENTRY, "serve", "--data-dir", join(dataDir, "canvas-pro"),
        "--port", String(env.CANVAS_PRO_INTERNAL_PORT || 17372)],
-      { cwd: join(ROOT, "vendor", "infinite-canvas"), env, stdio: "inherit" },
+      { cwd: join(ROOT, "vendor", "infinite-canvas"), env: canvasEnv, stdio: "inherit" },
     );
     state.canvas = canvas;
     canvas.once("exit", (code) => {
