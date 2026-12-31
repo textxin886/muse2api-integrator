@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.2";
+static const char* kAppVersion = "0.3.3";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -69,6 +69,7 @@ static std::string g_curLabel;
 #define WM_PROXY_DONE   (WM_APP + 9)
 #define WM_UPDATE_AVAIL (WM_APP + 10) // LPARAM: std::wstring* "版本|下载页"
 #define WM_BROWSER_TITLE (WM_APP + 11) // LPARAM: std::wstring*
+#define WM_MCP_ACTION (WM_APP + 20) // LPARAM: McpAction*（MCP 线程->主线程，SendMessage 同步）
 // 账号列表一行（主线程维护；批量队列逐项状态 / 单号登录状态）
 struct ListRow {
     std::string label, email, status = "pending", msg; // pending|running|ok|fail
@@ -3106,7 +3107,10 @@ static void applyFonts() {
         SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
     }
 }
+static std::mutex g_logMu; static std::vector<std::string> g_logBuf;
 static void logLine(const std::string& s) {
+    { std::lock_guard<std::mutex> lk(g_logMu); g_logBuf.push_back(s);
+      if (g_logBuf.size() > 300) g_logBuf.erase(g_logBuf.begin()); }
     if (g_guiMode && g_mainWnd) {
         auto* p = new std::wstring(u8w(s));
         if (!PostMessageW(g_mainWnd, WM_LOG, 0, (LPARAM)p)) delete p;
@@ -3536,6 +3540,125 @@ static COLORREF statusColorFor(const std::string& u) {
     if (u.rfind("…", 0) == 0) return RGB(0xFF, 0xB2, 0x7A);
     return RGB(0x9A, 0xA0, 0xA6);
 }
+
+// ------------------------------------------------------------ 本地 MCP 服务
+// 127.0.0.1:18765/mcp，JSON-RPC（initialize/tools/list/tools/call）。
+// 工具只操控登录器界面，不接收不回显账号密码/API Key。
+struct McpAction { std::string action, server, label, result; };
+static std::string jsonEsc(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if ((unsigned char)c < 0x20) {}
+        else o += c;
+    }
+    return o;
+}
+static std::string jsonGetStr(const std::string& j, const std::string& key) {
+    std::string pat = "\"" + key + "\"";
+    size_t i = j.find(pat); if (i == std::string::npos) return "";
+    i = j.find(':', i + pat.size()); if (i == std::string::npos) return "";
+    i = j.find('"', i); if (i == std::string::npos) return "";
+    std::string o;
+    for (size_t k = i + 1; k < j.size(); k++) {
+        if (j[k] == '\\' && k + 1 < j.size()) { o += j[++k]; continue; }
+        if (j[k] == '"') break;
+        o += j[k];
+    }
+    return o;
+}
+static std::string mcpCallTool(const std::string& name, const std::string& body) {
+    if (name == "get_log") {
+        std::lock_guard<std::mutex> lk(g_logMu);
+        std::string o;
+        for (auto& l : g_logBuf) { o += l; o += "\n"; }
+        return o.empty() ? "（暂无日志）" : o;
+    }
+    McpAction a;
+    a.server = jsonGetStr(body, "server");
+    a.label = jsonGetStr(body, "label");
+    if (name == "open_login") a.action = "open";
+    else if (name == "fill_config") a.action = "fill";
+    else if (name == "sync") a.action = "sync";
+    else if (name == "get_status") a.action = "status";
+    else if (name == "list_accounts") a.action = "accounts";
+    else return "未知工具：" + name;
+    if (!g_mainWnd) return "登录器窗口未就绪";
+    SendMessageW(g_mainWnd, WM_MCP_ACTION, 0, (LPARAM)&a);
+    return a.result;
+}
+static const char* kMcpTools = R"JSON({"tools":[
+{"name":"open_login","description":"填服务地址/标签并打开 muse.ai 登录页（可选参数 server、label）","inputSchema":{"type":"object","properties":{"server":{"type":"string"},"label":{"type":"string"}}}},
+{"name":"fill_config","description":"只填服务地址与账号标签，不打开登录页","inputSchema":{"type":"object","properties":{"server":{"type":"string"},"label":{"type":"string"}}}},
+{"name":"get_status","description":"查登录器状态（state/label/server/status）","inputSchema":{"type":"object","properties":{}}},
+{"name":"get_log","description":"查登录器日志","inputSchema":{"type":"object","properties":{}}},
+{"name":"sync","description":"点「登录完成，同步」","inputSchema":{"type":"object","properties":{}}},
+{"name":"list_accounts","description":"账号列表与各自状态","inputSchema":{"type":"object","properties":{}}}
+]})JSON";
+static void mcpServerThread() {
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) return;
+    sockaddr_in ad{}; ad.sin_family = AF_INET;
+    ad.sin_addr.s_addr = htonl(INADDR_LOOPBACK); ad.sin_port = htons(18765);
+    if (bind(ls, (sockaddr*)&ad, sizeof(ad)) || listen(ls, 4)) { closesocket(ls); return; }
+    logLine("本地 MCP 已启动：http://127.0.0.1:18765/mcp（只操控界面，不收账号密码）");
+    for (;;) {
+        SOCKET c = accept(ls, nullptr, nullptr);
+        if (c == INVALID_SOCKET) break;
+        std::thread([c]() {
+            std::string req; char buf[8192]; int n;
+            size_t bodyAt = std::string::npos; int contentLen = 0;
+            while ((n = recv(c, buf, sizeof(buf), 0)) > 0) {
+                req.append(buf, n);
+                if (bodyAt == std::string::npos) {
+                    bodyAt = req.find("\r\n\r\n");
+                    if (bodyAt != std::string::npos) {
+                        bodyAt += 4;
+                        size_t cl = req.find("Content-Length:");
+                        if (cl != std::string::npos) contentLen = atoi(req.c_str() + cl + 15);
+                    }
+                }
+                if (bodyAt != std::string::npos &&
+                    (int)(req.size() - bodyAt) >= contentLen) break;
+            }
+            std::string body = bodyAt == std::string::npos ? "" : req.substr(bodyAt);
+            std::string method = jsonGetStr(body, "method");
+            std::string id = "null";
+            { size_t i = body.find("\"id\"");
+              if (i != std::string::npos) {
+                  i = body.find(':', i);
+                  if (i != std::string::npos) {
+                      size_t j = i + 1;
+                      while (j < body.size() && (body[j] == ' ')) j++;
+                      size_t k = j;
+                      while (k < body.size() && (isdigit((unsigned char)body[k]) || body[k] == '"')) k++;
+                      if (k > j) id = body.substr(j, k - j);
+                  }
+              } }
+            std::string result;
+            if (method == "initialize")
+                result = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},"
+                         "\"serverInfo\":{\"name\":\"muse-account-login\",\"version\":\"" +
+                         std::string(kAppVersion) + "\"}}";
+            else if (method == "tools/list") result = kMcpTools;
+            else if (method == "tools/call") {
+                std::string text = mcpCallTool(jsonGetStr(body, "name"), body);
+                result = "{\"content\":[{\"type\":\"text\",\"text\":\"" + jsonEsc(text) + "\"}]}";
+            } else if (method.rfind("notifications/", 0) == 0) result = "";
+            else result = "{\"error\":{\"code\":-32601,\"message\":\"method not found\"}}";
+            std::string respBody = result.empty() ? "" :
+                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}";
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(respBody.size()) +
+                "\r\nConnection: close\r\n\r\n" + respBody;
+            send(c, resp.c_str(), (int)resp.size(), 0);
+            closesocket(c);
+        }).detach();
+    }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND: {
@@ -3680,6 +3803,37 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* p = (std::wstring*)lp;
             if (g_browserTitle) SetWindowTextW(g_browserTitle, p->c_str());
             delete p;
+            return 0;
+        }
+        case WM_MCP_ACTION: {
+            auto* a = (McpAction*)lp;
+            if (a->action == "fill" || a->action == "open") {
+                if (!a->server.empty()) SetWindowTextW(g_server, u8w(a->server).c_str());
+                if (!a->label.empty()) SetWindowTextW(g_label, u8w(a->label).c_str());
+                a->result = "已填服务地址与标签";
+            }
+            if (a->action == "open") {
+                if (g_state == 0) { onButton(hwnd); a->result = "已打开登录页，请在内置浏览器登录 muse.ai"; }
+                else a->result = "已有登录进行中";
+            } else if (a->action == "sync") {
+                if (g_state == 1) { onButton(hwnd); a->result = "已点同步"; }
+                else a->result = "当前不在等待登录状态，无法同步";
+            } else if (a->action == "status") {
+                a->result = std::string("{\"state\":") + std::to_string(g_state.load()) +
+                    ",\"label\":\"" + jsonEsc(g_curLabel) + "\",\"server\":\"" +
+                    jsonEsc(getText(g_server)) + "\",\"status\":\"" +
+                    jsonEsc(getText(g_status)) + "\"}";
+            } else if (a->action == "accounts") {
+                a->result = "[";
+                for (size_t i = 0; i < g_listRows.size(); i++) {
+                    auto& r = g_listRows[i];
+                    if (i) a->result += ",";
+                    a->result += "{\"label\":\"" + jsonEsc(r.label) + "\",\"email\":\"" +
+                        jsonEsc(r.email) + "\",\"status\":\"" + jsonEsc(r.status) +
+                        "\",\"msg\":\"" + jsonEsc(r.msg) + "\"}";
+                }
+                a->result += "]";
+            }
             return 0;
         }
         case WM_POOL_STATUS:
@@ -4000,6 +4154,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     UpdateWindow(hwnd);
     logLine(std::string("Muse 账号登录器 v") + kAppVersion +
             " 已启动：左侧配置，右侧内置浏览器登录；批量逐号自动分配代理。");
+    std::thread(mcpServerThread).detach();
     checkForUpdate(); // 后台查新版，不阻塞启动
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

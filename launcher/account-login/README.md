@@ -140,3 +140,23 @@ txt 一行一个（`#` 注释，分隔符 `|`/Tab/逗号/空格均可）：
 无 WebView2 回退隔离容器。密码绝不写日志/状态文件，日志邮箱脱敏；
 账号文本主人自备，含密码勿外传、勿进 git，用完建议删。
 构建命令见上「exe 单窗口版」（含 `zig rc` 嵌入图标与版本信息，链接加 `-lole32 -lcomdlg32`）。
+
+## 本地 MCP（Muse 操控登录器）
+
+登录器启动后自动开本地 MCP 服务：`http://127.0.0.1:18765/mcp`（只绑本机）。
+工具：`open_login`（填服务地址/标签并打开登录页）、`fill_config`、`get_status`、
+`get_log`、`sync`（点同步）、`list_accounts`。不接收、不回显账号密码与 API Key；
+登录仍由主人在内置浏览器里手动完成。
+
+Muse / MCP 客户端配置片段：
+
+```json
+{
+  "mcpServers": {
+    "muse-account-login": {
+      "type": "http",
+      "url": "http://127.0.0.1:18765/mcp"
+    }
+  }
+}
+```
