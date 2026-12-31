@@ -1,5 +1,4 @@
 import { api, fmtDateTime } from "./api.js";
-import BigScreen from "./components/BigScreen.js";
 import AccountPool from "./components/AccountPool.js";
 import AccountConsole from "./components/AccountConsole.js";
 import QuotaBoard from "./components/QuotaBoard.js";
@@ -11,7 +10,7 @@ import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
 import LoginPage from "./components/LoginPage.js";
-import HomeGrid from "./components/HomeGrid.js";
+import HomeStudio from "./components/HomeStudio.js";
 import ProxyPage from "./components/ProxyPage.js";
 
 const { createApp } = Vue;
@@ -25,7 +24,7 @@ const NAV = [
   ["accounts", "accounts", "账号池"],
   ["quota", "receipt", "额度看板"],
   ["chat", "rocket", "聊天"],
-  ["canvas", "canvas", "创作画布"],
+  ["canvas", "canvas", "旧画布（本地/兜底）"],
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
   ["tasks", "tasks", "任务记录"],
@@ -53,8 +52,8 @@ const pageFromHash = () => {
 };
 
 const App = {
-  components: { BigScreen, AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeGrid, ProxyPage },
+  components: { AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC, chatTab: chatTabFromHash() }),
@@ -118,6 +117,7 @@ const App = {
       window.scrollTo({ top: 0 });
     },
     switchChat(tab) { this.go(tab === "groups" ? "groups" : "chat"); },
+    openCanvasPro() { location.href = "/canvas-pro"; },
     async refresh() {
       this.loading = true; this.err = "";
       try {
@@ -135,8 +135,32 @@ const App = {
     <el-button type="primary" style="width:100%" @click="reloadPage">重新连接</el-button></div></div>
   <login-page v-else-if="!authed" :need-setup="needSetup" @authed="enter" />
   <div v-else class="wb-layout">
+    <aside class="wb-side">
+      <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">Muse 工作台</div>
+      <div class="wb-side-group">创作</div>
+      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作台</button>
+      <button class="wb-side-item" @click="openCanvasPro">无限画布</button>
+      <button class="wb-side-item" :class="{on: page==='canvas'}" @click="go('canvas')">旧画布（本地/兜底）</button>
+      <button class="wb-side-item" :class="{on: page==='chat'}" @click="go('chat')">聊天<span class="wb-side-badge">单聊/群聊</span></button>
+      <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
+      <div class="wb-side-group">管理</div>
+      <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
+      <button class="wb-side-item" :class="{on: page==='quota'}" @click="go('quota')">额度</button>
+      <button class="wb-side-item" :class="{on: page==='tasks'}" @click="go('tasks')">任务记录</button>
+      <button class="wb-side-item" :class="{on: page==='proxy'}" @click="go('proxy')">代理</button>
+      <button class="wb-side-item" :class="{on: page==='docs'}" @click="go('docs')">接口 / MCP</button>
+      <button class="wb-side-item" :class="{on: page==='cleanup'}" @click="go('cleanup')">清理任务</button>
+      <button class="wb-side-item" :class="{on: page==='settings'}" @click="go('settings')">设置</button>
+      <div class="wb-side-foot">
+        <span class="wb-side-status" v-if="health">服务{{ health.shell==='ok' ? '运行中' : '异常' }} · 内核 {{ health.kernel }}</span>
+        <span class="row">
+          <el-button size="small" :loading="loading" @click="refresh">刷新</el-button>
+          <el-button size="small" @click="logout">退出登录</el-button>
+        </span>
+      </div>
+    </aside>
     <main class="wb-main" :class="{ full: page==='canvas' || page==='chat' }">
-      <header class="wb-header">
+      <header v-if="page!=='home'" class="wb-header">
         <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
         <div class="spacer"></div>
@@ -155,10 +179,8 @@ const App = {
         <el-button class="back" size="small" @click="go('home')">← 返回首页</el-button>
       </nav>
 
-      <template v-if="page==='home'">
-        <home-grid :accounts="accounts" :health="health" :summary="summary" @go="go" />
-        <big-screen :summary="summary" />
-      </template>
+      <home-studio v-if="page==='home'" :accounts="accounts" :health="health"
+                   :summary="summary" @go="go" />
       <iframe v-else-if="page==='canvas'" class="canvas-frame" :src="canvasSrc" title="创作画布"></iframe>
       <template v-else-if="page==='chat'">
         <div class="chat-tabs" role="tablist" aria-label="私聊群聊切换">

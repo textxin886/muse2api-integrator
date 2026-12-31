@@ -128,6 +128,15 @@ export const api = {
     post(`/api/console/groups/${seg(id)}/task`, { message, mode, ...extra }),
   consoleGroupClear: (id) => post(`/api/console/groups/${seg(id)}/clear`),
   consoleTasks: () => req("/api/console/tasks"),
+  // 首页创作台：图/视频走画布生成链路，Agent/音频走单聊链路（均后台任务轮询）
+  createImage: (prompt, refs = []) =>
+    postTask("/api/canvas/image", { prompt, refs }),
+  createVideo: (prompt, refs = [], model = null) =>
+    postTask("/api/canvas/video", { prompt, first_frame: refs[0] || null,
+      refs: refs.slice(1), model }),
+  createChat: (message, role) =>
+    postTask("/api/chat/single", { member: { name: "创作助理", role },
+      message, history: [] }),
   consoleTask: (id) => req(`/api/console/tasks/${seg(id)}`),
 };
 
