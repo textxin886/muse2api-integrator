@@ -35,7 +35,14 @@ before(async () => {
           res.end('data: {"choices":[{"delta":{"content":"你好"}}]}\n\ndata: [DONE]\n\n');
         } else json({ choices: [{ message: { role: "assistant", content: "外部回复" } }] });
       } else if (req.url === "/v1/images/generations") {
-        assert.equal(JSON.parse(body).model, "qwen-image");
+        const ib = JSON.parse(body);
+        assert.equal(ib.model, "qwen-image");
+        for (const f of ["output_format", "quality"]) {
+          if (f in ib) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: `${f} 不是文生图队列支持的字段` } })); return;
+          }
+        }
         json({ data: [{ url: "https://img.example/x.png" }] });
       } else if (req.url === "/v1/images/edits") {
         assert.match(body, /qwen-image/); assert.doesNotMatch(body, /ext:/);
@@ -94,8 +101,9 @@ test("聊天转发 + 流式透传 + 工作台 generate", async () => {
 });
 
 test("生图转发 + edits multipart 模型替换", async () => {
-  const r = await v1("/v1/images/generations", { model: ext("qwen-image"), prompt: "猫" });
-  assert.equal(r.json().data[0].url, "https://img.example/x.png");
+  const r = await v1("/v1/images/generations",
+    { model: "qwen-image", prompt: "猫", output_format: "png", quality: "high" });
+  assert.equal(r.json().data?.[0]?.url, "https://img.example/x.png", r.body);
   const boundary = "----testboundary";
   const body = `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n${ext("qwen-image")}\r\n` +
     `--${boundary}\r\nContent-Disposition: form-data; name="prompt"\r\n\r\n改图\r\n` +

@@ -63,7 +63,7 @@ import {
   type ModuleContext,
 } from "./context.js";
 import { getDb } from "../db.js";
-import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, parseAutoLabel, extModelId, mergeParams, unsupportedField, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 
 function sendErr(
@@ -430,19 +430,34 @@ export async function registerV1(
   /** JSON 体外部模型转发；返回 true 表示已处理。 */
   async function tryExternalJson(req: FastifyRequest, reply: FastifyReply, cap: Capability, path: string): Promise<boolean> {
     const body = jsonBody(req);
-    if (!body || !parseExtModel(body.model)) return false;
-    const auto = isAutoModel(body.model, cap);
+    if (!body || !extChannels.isExternalValue(body.model, cap)) return false;
+    const auto = isAutoModel(body.model, cap) || parseAutoLabel(body.model) === cap;
     const tried = new Set<string>();
     try {
       for (;;) {
-        const hit = auto ? extChannels.pickAuto(cap, tried) : extChannels.resolve(body.model, cap);
+        const hit = auto ? extChannels.pickAuto(cap, tried)
+          : parseExtModel(body.model) ? extChannels.resolve(body.model, cap)
+          : extChannels.resolveAlias(body.model, cap);
         if (!hit) { sendErr(reply, 503, "外部渠道全部失败或冷却中，稍后再试", "api_error", "channel_cooldown"); return true; }
         const key = extModelId(hit.channel.id, hit.model.id);
         tried.add(key);
         let resp: Response;
+        const payload: Record<string, unknown> =
+          mergeParams(hit.model.params, { ...body, model: hit.model.id });
+        // Agnes 等上游文生图不认 output_format，先剔除；其余字段靠报错重试
+        if (cap === "image") delete payload.output_format;
         try {
           resp = await forwardExternal(hit.channel, path,
-            { body: JSON.stringify(mergeParams(hit.model.params, { ...body, model: hit.model.id })), contentType: "application/json" });
+            { body: JSON.stringify(payload), contentType: "application/json" });
+          // 上游报字段不支持：去掉该字段同渠道重试（最多 3 个字段）
+          for (let strip = 0; strip < 3 && !resp.ok; strip++) {
+            const errText = await resp.clone().text().catch(() => "");
+            const field = unsupportedField(errText, payload);
+            if (!field) break;
+            delete payload[field];
+            resp = await forwardExternal(hit.channel, path,
+              { body: JSON.stringify(payload), contentType: "application/json" });
+          }
         } catch (e) {
           extChannels.markFailure(key);
           if (auto && extChannels.hasAvailable(cap, tried)) continue;
@@ -464,17 +479,25 @@ export async function registerV1(
   async function tryExternalMultipart(req: FastifyRequest, reply: FastifyReply, cap: Capability, path: string): Promise<boolean> {
     const raw = await readBodyBuffer(req);
     const text = raw.toString("latin1");
-    const m = /ext:[A-Za-z0-9_-]+:[^\s"'\r\n]+/.exec(text);
-    if (!m) { (req as unknown as JsonObject).__rawBody = raw; return false; }
-    const auto = isAutoModel(m[0], cap);
+    const extHit = /ext:[A-Za-z0-9_-]+:[^\s"'\r\n]+/.exec(text)?.[0];
+    const utf8 = raw.toString("utf-8");
+    const known = extChannels.models().filter((x) => x.capability === cap)
+      .flatMap((x) => x.auto
+        ? [`自动轮询·${cap === "image" ? "生图" : cap === "video" ? "生视频" : "聊天"}`]
+        : [x.model]).sort((a, b) => b.length - a.length);
+    const modelValue = extHit ?? known.find((k) => utf8.includes(k));
+    if (!modelValue) { (req as unknown as JsonObject).__rawBody = raw; return false; }
+    const auto = isAutoModel(modelValue, cap) || parseAutoLabel(modelValue) === cap;
     const tried = new Set<string>();
     try {
       for (;;) {
-        const hit = auto ? extChannels.pickAuto(cap, tried) : extChannels.resolve(m[0], cap);
+        const hit = auto ? extChannels.pickAuto(cap, tried)
+          : parseExtModel(modelValue) ? extChannels.resolve(modelValue, cap)
+          : extChannels.resolveAlias(modelValue, cap);
         if (!hit) { sendErr(reply, 503, "外部渠道全部失败或冷却中，稍后再试", "api_error", "channel_cooldown"); return true; }
         const key = extModelId(hit.channel.id, hit.model.id);
         tried.add(key);
-        const body = Buffer.from(text.split(m[0]).join(hit.model.id), "latin1");
+        const body = Buffer.from(utf8.split(modelValue).join(hit.model.id), "utf-8");
         let resp: Response;
         try {
           resp = await forwardExternal(hit.channel, path, { body, contentType: String(req.headers["content-type"] ?? "multipart/form-data") });

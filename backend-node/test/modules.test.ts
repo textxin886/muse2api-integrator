@@ -656,6 +656,32 @@ test("canvas 有上游：代理改写 Host/Origin、剥凭据、HTML 注入主�
   }
 });
 
+test("渠道预置 merge：外部模型友好名按渠道分组，旧 ext 模型迁移清理", () => {
+  const existing = [{
+    id: "muse2api", name: "Muse 账号池", baseUrl: "http://127.0.0.1:18610/v1",
+    groups: [{ id: "muse2api-default", name: "默认组", apiKey: "", models: [
+      { name: "muse-spark", capability: "text", scriptId: "openai-chat-text" },
+      { name: "ext:auto:chat", capability: "text", scriptId: "openai-chat-text" },
+      { name: "ext:ch_1:agnes-3.0-flash", capability: "text", scriptId: "openai-chat-text" },
+    ] }],
+  }];
+  const { channels } = mergeCanvasChannels(existing, "http://127.0.0.1:18610/v1", "k", true, [
+    { id: "ext:auto:chat", capability: "chat", channel_id: "auto", channel_name: "自动轮询", model: "auto", source: "auto" },
+    { id: "ext:ch_1:agnes-3.0-flash", capability: "chat", channel_id: "ch_1", channel_name: "Agnes", model: "agnes-3.0-flash", source: "external" },
+  ]);
+  const byId = new Map((channels as { id: string; name: string; groups: { name: string; models: { name: string }[] }[] }[])
+    .map((c) => [c.id, c]));
+  assert.deepEqual(byId.get("muse2api")?.groups[0]?.models.map((m) => m.name),
+    ["muse-spark", "muse-image", "muse-video"]);
+  assert.equal(byId.get("beichen-auto")?.name, "自动轮询");
+  assert.deepEqual(byId.get("beichen-auto")?.groups[0]?.models.map((m) => m.name),
+    ["自动轮询·聊天"]);
+  assert.equal(byId.get("beichen-ext-ch_1")?.name, "Agnes");
+  assert.deepEqual(byId.get("beichen-ext-ch_1")?.groups[0]?.models.map((m) => m.name),
+    ["agnes-3.0-flash"]);
+  assert.ok(!JSON.stringify(channels).includes("ext:"));
+});
+
 test("渠道预置 merge：补缺不覆盖用户改动", () => {
   const existing = [
     {

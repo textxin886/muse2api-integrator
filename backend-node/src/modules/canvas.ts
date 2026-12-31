@@ -164,12 +164,17 @@ export function injectCanvasTheme(html: string, version?: string): string {
  * 例外托管项对齐：baseUrl 为空/回环时对齐自家 /v1；有管理密钥时
  * 写入托管组 apiKey（轮换后旧钥失效，GET 又抹掉无法比对）。
  */
+export interface CanvasExternalModel {
+  id: string; capability: string;
+  channel_id?: string; channel_name?: string;
+  model?: string; label?: string; source?: string;
+}
 export function mergeCanvasChannels(
   existing: unknown,
   baseUrl: string,
   apiKey: string,
   keyNeedsWrite = true,
-  externalModels: { id: string; capability: string }[] = [],
+  externalModels: CanvasExternalModel[] = [],
 ): { channels: JsonObject[]; changed: boolean } {
   const channels: JsonObject[] = Array.isArray(existing)
     ? (structuredClone(existing) as JsonObject[])
@@ -231,25 +236,77 @@ export function mergeCanvasChannels(
       changed = true;
     }
   }
-  // 自定义 OpenAI 兼容渠道模型同步进画布渠道（经自家 /v1 转发，钥不出服务端）
+  // 旧版外部模型曾挂 Muse 账号池组且显示 ext: 内部 id，清掉迁移。
+  for (let i = models.length - 1; i >= 0; i--) {
+    if (String(models[i]?.name ?? "").startsWith("ext:")) {
+      models.splice(i, 1);
+      changed = true;
+    }
+  }
+  // 外部模型按来源拆画布渠道/分组，显示友好名（上游原名/自动轮询·能力），
+  // 经自家 /v1 别名解析转发，钥不出服务端。托管渠道 id 前缀 beichen-。
   const scriptFor: Record<string, string> = { chat: "openai-chat-text", text: "openai-chat-text", image: "openai-image", video: "openai-video" };
   const capFor: Record<string, string> = { chat: "text", text: "text", image: "image", video: "video" };
+  const capLabel: Record<string, string> = { chat: "聊天", image: "生图", video: "生视频" };
+  interface WantChannel { id: string; name: string; models: JsonObject[] }
+  const wantChannels = new Map<string, WantChannel>();
   for (const m of externalModels) {
     const cap = capFor[m.capability] ?? "text";
-    if (!have.has(`${m.id}\u0000${cap}`)) {
-      models.push({ name: m.id, capability: cap, scriptId: scriptFor[m.capability] ?? "openai-chat-text" });
+    const scriptId = scriptFor[m.capability] ?? "openai-chat-text";
+    let cid: string, cname: string, display: string;
+    if (m.source === "auto" || m.channel_id === "auto" || m.id.startsWith("ext:auto:")) {
+      cid = "beichen-auto"; cname = "自动轮询";
+      display = `自动轮询·${capLabel[m.capability] ?? "聊天"}`;
+    } else {
+      const extCh = m.channel_id ?? m.id.split(":")[1] ?? "ext";
+      cid = `beichen-ext-${extCh}`;
+      cname = m.channel_name || "外部渠道";
+      display = m.model || m.id.split(":").slice(2).join(":") || m.id;
+    }
+    let wc = wantChannels.get(cid);
+    if (!wc) { wc = { id: cid, name: cname, models: [] }; wantChannels.set(cid, wc); }
+    if (!wc.models.some((x) => x.name === display && x.capability === cap))
+      wc.models.push({ name: display, capability: cap, scriptId });
+  }
+  // 删过期托管渠道（渠道已删/停用）
+  for (let i = channels.length - 1; i >= 0; i--) {
+    const id = String(channels[i]?.id ?? "");
+    if (id.startsWith("beichen-") && !wantChannels.has(id)) {
+      channels.splice(i, 1);
       changed = true;
     }
   }
-  if (apiKey && keyNeedsWrite) {
-    if (grp.apiKey !== apiKey) {
-      grp.apiKey = apiKey;
+  const applyKey = (g: JsonObject): void => {
+    if (apiKey && keyNeedsWrite) {
+      if (g.apiKey !== apiKey) { g.apiKey = apiKey; changed = true; }
+      delete g.hasApiKey;
+    } else if (g.hasApiKey) {
+      g.apiKey = g.apiKey || "";
+    }
+  };
+  for (const wc of wantChannels.values()) {
+    let mc2 = channels.find((c) => asObject(c)?.id === wc.id) as JsonObject | undefined;
+    if (!mc2) {
+      mc2 = { id: wc.id, name: wc.name, baseUrl, groups: [] };
+      channels.push(mc2);
       changed = true;
     }
-    delete grp.hasApiKey;
-  } else if (grp.hasApiKey) {
-    grp.apiKey = grp.apiKey || "";
+    if (mc2.name !== wc.name) { mc2.name = wc.name; changed = true; }
+    if (mc2.baseUrl !== baseUrl) { mc2.baseUrl = baseUrl; changed = true; }
+    if (!Array.isArray(mc2.groups)) mc2.groups = [];
+    const mgroups = mc2.groups as JsonObject[];
+    let mg = mgroups.find((g) => asObject(g)?.id === `${wc.id}-default`);
+    if (!mg) {
+      mg = { id: `${wc.id}-default`, name: "默认组", apiKey: "", models: [] };
+      mgroups.push(mg);
+      changed = true;
+    }
+    const before = JSON.stringify(mg.models ?? []);
+    mg.models = wc.models;
+    if (JSON.stringify(mg.models) !== before) changed = true;
+    applyKey(mg);
   }
+  applyKey(grp);
   return { channels, changed };
 }
 
@@ -301,13 +358,15 @@ export async function ensureCanvasChannel(
       : data && Array.isArray(data.channels)
         ? data.channels
         : [];
-    let externalModels: { id: string; capability: string }[] = [];
+    let externalModels: CanvasExternalModel[] = [];
     try {
       // 画布与创作台/小助理同取统一模型池（启用模型，含 Muse 与外部）
       const { ModelPool } = await import("../model-pool.js");
       externalModels = new ModelPool(mc.dataDir).list(true)
         .filter((m) => m.source !== "muse")
-        .map((m) => ({ id: m.id, capability: m.capability }));
+        .map((m) => ({ id: m.id, capability: m.capability,
+          channel_id: m.channel_id, channel_name: m.channel_name,
+          model: m.model, label: m.label, source: m.source }));
     } catch { /* 无外部渠道不阻塞预置 */ }
     const { channels, changed } = mergeCanvasChannels(
       existing,

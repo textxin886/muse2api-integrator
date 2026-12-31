@@ -99,6 +99,14 @@ export const isAutoModel = (v: unknown, cap?: Capability): boolean => {
 };
 export const autoModelId = (cap: Capability) => `ext:auto:${cap}`;
 const CAP_LABEL: Record<Capability, string> = { chat: "聊天", image: "生图", video: "生视频" };
+/** 画布友好显示名（画布模型 name 即发送 id，后端按别名解析回内部 id）。 */
+export const autoLabel = (cap: Capability) => `自动轮询·${CAP_LABEL[cap]}`;
+export function parseAutoLabel(v: unknown): Capability | null {
+  const s = String(v ?? "").trim();
+  for (const cap of ["chat", "image", "video"] as Capability[])
+    if (s === autoLabel(cap) || s === `自动轮询 · ${CAP_LABEL[cap]}`) return cap;
+  return null;
+}
 
 interface SchedState { rr: Record<string, number>; cooldown: Map<string, number> }
 const SCHED = new Map<string, SchedState>();
@@ -203,6 +211,24 @@ export class ExternalChannels {
       throw Object.assign(new Error(`模型 ${p.modelId} 能力为 ${model.capability}，不能用于 ${capability}`), { status: 400, code: "capability_mismatch" });
     return { channel, model };
   }
+  /** 友好名解析：上游原名（如 agnes-3.0-flash）直达对应渠道模型。 */
+  resolveAlias(modelValue: unknown, capability?: Capability) {
+    const s = String(modelValue ?? "").trim();
+    if (!s || parseExtModel(s) || parseAutoLabel(s)) return null;
+    for (const channel of this.list().filter((c) => c.enabled !== false)) {
+      const model = channel.models.find((m) =>
+        m.id === s && m.enabled !== false &&
+        (!capability || m.capability === capability));
+      if (model) return { channel, model };
+    }
+    return null;
+  }
+  /** 是否外部模型值：内部 ext id / 自动轮询友好名 / 上游原名。 */
+  isExternalValue(modelValue: unknown, capability?: Capability): boolean {
+    return Boolean(parseExtModel(modelValue) ||
+      (capability ? parseAutoLabel(modelValue) === capability : parseAutoLabel(modelValue)) ||
+      this.resolveAlias(modelValue, capability));
+  }
   upsert(input: Record<string, unknown>, existingId?: string) {
     const channels = this.list();
     const prev = existingId ? channels.find((c) => c.id === existingId) : undefined;
@@ -273,6 +299,17 @@ export class ExternalChannels {
     if (next.length === channels.length) return false;
     this.save(next); return true;
   }
+}
+
+/** 上游报字段不支持时，从错误文案提取字段名（须在请求体中存在）。 */
+export function unsupportedField(errorText: string, payload: Record<string, unknown>): string | null {
+  const keys = Object.keys(payload).filter((k) => k !== "model" && k !== "prompt");
+  for (const k of keys) {
+    if (errorText.includes(k) &&
+      /不支持|不是[^，。]*支持|not support|unsupported|unknown|unrecognized|invalid|unexpected|extra/i.test(errorText))
+      return k;
+  }
+  return null;
 }
 
 /** 转发到上游 OpenAI 格式接口；Key 池轮询，429/5xx/连接失败自动换钥重试。 */
