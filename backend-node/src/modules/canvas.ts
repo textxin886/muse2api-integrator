@@ -1,0 +1,932 @@
+/**
+ * 无限画布同源代理 + 渠道预置（对照 canvas_pro.py 同源代理与
+ * shell/docs/canvas-https-node.md 规格）。
+ * - 画布本体只绑 127.0.0.1:17372（config.canvasUpstream 可改），永不对外；
+ *   /canvas-pro 入口页 iframe 同源内嵌 /create，https 无混合内容。
+ * - 每个代理连接先鉴权（会话或管理密钥，ctx.auth 优先），未授权 401；
+ *   转发改写 Host/Origin/Referer，剥 Cookie/Authorization/x-api-key；
+ *   HTML 注入暗色主题 + 首页链接垫片，保留 basketikun MIT 声明。
+ * - 无上游/连接失败明确 502 {detail}（同 Python 形状）。
+ * - WS /events、/api/storage/events 走原始 TCP Upgrade 透传。
+ * - 旧画布已按主人定版删除：不注册 /api/canvas/*、/canvas.html，
+ *   /canvas 与 /canvas/:id 是无限画布页面代理（?embed=1 不再回旧画布）。
+ * 请求体：multipart/octet-stream 原始 stream 直透；JSON/未知类型经
+ * Fastify 解析后转发（bodyLimit 256MB）。响应流式透传不缓冲
+ * （HTML 主题注入除外）。
+ * 渠道预置自动调用：registerCanvas 内部挂 onReady 钩子
+ * （installCanvasChannelPresetHook），画布 /health 就绪后自动
+ * ensureCanvasChannel，退让重试、幂等、失败不阻塞主服务；
+ * 主代理亦可显式调用该钩子（同 app 去重，不双跑），或在自有
+ * 守护确认画布就绪后调用 startCanvasChannelPreset 立即启动。
+ */
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, statSync } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import https from "node:https";
+import net from "node:net";
+import type {
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+} from "fastify";
+import {
+  asObject,
+  authorize,
+  firstString,
+  type JsonObject,
+  type ModuleContext,
+} from "./context.js";
+
+export const CANVAS_CHANNEL_ID = "muse2api";
+export const CANVAS_GROUP_ID = "muse2api-default";
+export const CANVAS_CHANNEL_MODELS = [
+  { name: "muse-spark", capability: "text", scriptId: "openai-chat-text" },
+  { name: "muse-image", capability: "image", scriptId: "openai-image" },
+  { name: "muse-video", capability: "video", scriptId: "openai-video" },
+] as const;
+
+const THEME_CSS = `:root,.dark{color-scheme:dark;--background:oklch(0.205 0.008 285)!important;--foreground:oklch(0.94 0.005 285)!important;--card:oklch(0.25 0.01 285)!important;--card-foreground:oklch(0.94 0.005 285)!important;--popover:oklch(0.25 0.01 285)!important;--popover-foreground:oklch(0.94 0.005 285)!important;--primary:oklch(0.76 0.15 75)!important;--primary-foreground:oklch(0.22 0.03 75)!important;--secondary:oklch(0.29 0.01 285)!important;--secondary-foreground:oklch(0.94 0.005 285)!important;--muted:oklch(0.27 0.01 285)!important;--muted-foreground:oklch(0.68 0.015 285)!important;--accent:oklch(0.3 0.012 285)!important;--accent-foreground:oklch(0.94 0.005 285)!important;--border:oklch(0.33 0.012 285)!important;--input:oklch(0.33 0.012 285)!important;--ring:oklch(0.76 0.15 75)!important;--sidebar:oklch(0.225 0.009 285)!important;--sidebar-foreground:oklch(0.94 0.005 285)!important;--sidebar-primary:oklch(0.76 0.15 75)!important;--sidebar-primary-foreground:oklch(0.22 0.03 75)!important;--sidebar-accent:oklch(0.29 0.01 285)!important;--sidebar-accent-foreground:oklch(0.94 0.005 285)!important;--sidebar-border:oklch(0.33 0.012 285)!important;--sidebar-ring:oklch(0.76 0.15 75)!important}body{background:#16171c}`;
+const HOME_SHIM =
+  `<script>document.addEventListener('click',function(e){` +
+  `var a=e.target.closest&&e.target.closest('a[href="/"]');` +
+  `if(a){e.preventDefault();location.href='/create';}},true);</script>`;
+export const CANVAS_THEME_INJECT =
+  `<!-- muse2api canvas-pro theme (self-written, upstream: basketikun/infinite-canvas MIT) -->` +
+  `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
+  HOME_SHIM;
+
+export function injectCanvasTheme(html: string): string {
+  if (html.includes("muse2api-canvas-theme")) return html;
+  if (html.includes("</head>")) {
+    return html.replace("</head>", `${CANVAS_THEME_INJECT}</head>`);
+  }
+  return CANVAS_THEME_INJECT + html;
+}
+
+/**
+ * 渠道预置合并（对照 merge_channels）：补缺不覆盖，用户改动保留。
+ * 例外托管项对齐：baseUrl 为空/回环时对齐自家 /v1；有管理密钥时
+ * 写入托管组 apiKey（轮换后旧钥失效，GET 又抹掉无法比对）。
+ */
+export function mergeCanvasChannels(
+  existing: unknown,
+  baseUrl: string,
+  apiKey: string,
+  keyNeedsWrite = true,
+): { channels: JsonObject[]; changed: boolean } {
+  const channels: JsonObject[] = Array.isArray(existing)
+    ? (structuredClone(existing) as JsonObject[])
+    : [];
+  let changed = false;
+  let ch = channels.find(
+    (c) => asObject(c)?.id === CANVAS_CHANNEL_ID,
+  ) as JsonObject | undefined;
+  if (!ch) {
+    ch = {
+      id: CANVAS_CHANNEL_ID,
+      name: "Muse 账号池",
+      baseUrl,
+      groups: [],
+    };
+    channels.push(ch);
+    changed = true;
+  }
+  if (!ch.name) {
+    ch.name = "Muse 账号池";
+    changed = true;
+  }
+  const curBase = String(ch.baseUrl ?? "");
+  let host: string | null = null;
+  try {
+    host = curBase ? new URL(curBase).hostname : null;
+  } catch {
+    host = null;
+  }
+  if (
+    (!curBase || host === "127.0.0.1" || host === "localhost" || host === "::1") &&
+    curBase !== baseUrl
+  ) {
+    ch.baseUrl = baseUrl;
+    changed = true;
+  }
+  if (!Array.isArray(ch.groups)) ch.groups = [];
+  const groups = ch.groups as JsonObject[];
+  let grp = groups.find((g) => asObject(g)?.id === CANVAS_GROUP_ID);
+  if (!grp) {
+    grp = { id: CANVAS_GROUP_ID, name: "默认组", apiKey: "", models: [] };
+    groups.push(grp);
+    changed = true;
+  }
+  if (!grp.name) {
+    grp.name = "默认组";
+    changed = true;
+  }
+  if (!Array.isArray(grp.models)) grp.models = [];
+  const models = grp.models as JsonObject[];
+  const have = new Set(
+    models
+      .filter((m) => asObject(m))
+      .map((m) => `${String(m.name)}\u0000${String(m.capability)}`),
+  );
+  for (const want of CANVAS_CHANNEL_MODELS) {
+    if (!have.has(`${want.name}\u0000${want.capability}`)) {
+      models.push({ ...want });
+      changed = true;
+    }
+  }
+  if (apiKey && keyNeedsWrite) {
+    if (grp.apiKey !== apiKey) {
+      grp.apiKey = apiKey;
+      changed = true;
+    }
+    delete grp.hasApiKey;
+  } else if (grp.hasApiKey) {
+    grp.apiKey = grp.apiKey || "";
+  }
+  return { channels, changed };
+}
+
+/** 自家 /v1 基址（渠道 baseUrl 用）：config 覆盖优先，否则回环 shellPort。 */
+export function canvasChannelBaseUrl(mc: ModuleContext): string {
+  const override = firstString(
+    mc.config.canvasChannelBaseUrl,
+    mc.config.channelBaseUrl,
+    mc.raw.canvasChannelBaseUrl,
+  );
+  if (override) return override.replace(/\/+$/, "");
+  return `http://127.0.0.1:${mc.shellPort}/v1`;
+}
+
+/**
+ * 渠道预置执行：GET 上游 /api/channels 合并后 PUT 回（补缺不覆盖）。
+ * 返回状态串同 Python channel_preset：ok / ok-no-key:... / error:...
+ * 上游不可达返回 error 串不抛错（骨架守护循环可重试）。
+ */
+export async function ensureCanvasChannel(
+  mc: ModuleContext,
+  opts: {
+    shellPort?: number;
+    fetchImpl?: typeof fetch;
+    /**
+     * 是否需要（重）写托管组 apiKey。GET /api/channels 抹掉 apiKey
+     * 无法比对，默认 true 保证轮换后写新钥；自动预置循环在同一
+     * baseUrl+密钥已成功写过时传 false，避免每轮健康恢复都 PUT。
+     */
+    keyNeedsWrite?: boolean;
+  } = {},
+): Promise<string> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const origin = mc.canvasUpstream;
+  const baseUrl = opts.shellPort
+    ? `http://127.0.0.1:${opts.shellPort}/v1`
+    : canvasChannelBaseUrl(mc);
+  try {
+    const getResp = await doFetch(`${origin}/api/channels`, {
+      headers: { Origin: origin },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!getResp.ok) throw new Error(`GET /api/channels HTTP ${getResp.status}`);
+    const data = (await getResp.json().catch(() => ({}))) as
+      | JsonObject
+      | unknown[];
+    const existing = Array.isArray(data)
+      ? data
+      : Array.isArray(data.channels)
+        ? data.channels
+        : [];
+    const { channels, changed } = mergeCanvasChannels(
+      existing,
+      baseUrl,
+      mc.adminKey,
+      opts.keyNeedsWrite ?? true,
+    );
+    if (changed) {
+      const putResp = await doFetch(`${origin}/api/channels`, {
+        method: "PUT",
+        headers: { Origin: origin, "content-type": "application/json" },
+        // clientId 同 Python ensure_channel，上游据此区分写入来源
+        body: JSON.stringify({ channels, clientId: "muse2api-shell" }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!putResp.ok) {
+        throw new Error(`PUT /api/channels HTTP ${putResp.status}`);
+      }
+    }
+    return mc.adminKey
+      ? "ok"
+      : "ok-no-key:未配置管理密钥，渠道未写 apiKey";
+  } catch (e) {
+    return `error:${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`;
+  }
+}
+
+export const presetCanvasChannels = ensureCanvasChannel;
+
+// ---- 渠道预置自动调用（守护路径） ----
+//
+// registerCanvas 已自动挂 onReady 钩子，主代理无需再接线；显式
+// 调用 installCanvasChannelPresetHook / startCanvasChannelPreset
+// 与自动钩子同 app 去重（WeakMap），不会双跑。语义对齐 Python
+// canvas_pro._supervise：探活 /health，健康跃迁时预置一次；
+// 画布未就绪/预置失败退让重试（1/2/5/10/30s），全程 detached，
+// 绝不阻塞 listen/ready，失败只进日志与 handle.status()。
+// 画布子进程拉起本身不在本模块（守护归主代理/部署侧 PM2），
+// 本循环只认回环上游 /health，谁拉起画布都适用。
+
+export interface CanvasChannelPresetOptions {
+  /** false 关闭自动预置；默认读 config.canvasEnabled / CANVAS_PRO_ENABLED */
+  enabled?: boolean;
+  /** 渠道 baseUrl 的 shell 实际端口（listen 后与 config 不一致时传） */
+  shellPort?: number;
+  fetchImpl?: typeof fetch;
+  /** 健康后复探间隔（感知画布重启后重新预置），默认 3000 */
+  healthPollMs?: number;
+  /** 未就绪/失败退让表，默认 [1000,2000,5000,10000,30000] 后恒定末项 */
+  retryDelaysMs?: readonly number[];
+  /** 探活/预置轮次上限，默认 Infinity（守护常驻）；测试可传小值 */
+  maxAttempts?: number;
+  logger?: Pick<FastifyInstance["log"], "info" | "warn">;
+}
+
+export interface CanvasChannelPresetHandle {
+  /** 首次预置成功（ok / ok-no-key:*）、跳过或停止时 resolve 状态串 */
+  readonly done: Promise<string>;
+  /** 当前状态：pending / waiting:… / ok / ok-no-key:… / error:… / skipped:… / stopped */
+  status(): string;
+  /** 停止探活循环（onClose 已自动调用，手动调用幂等） */
+  stop(): void;
+}
+
+interface PresetController extends CanvasChannelPresetHandle {
+  start(): void;
+}
+
+const presetControllers = new WeakMap<FastifyInstance, PresetController>();
+
+function canvasPresetEnabled(
+  mc: ModuleContext,
+  opts: CanvasChannelPresetOptions,
+): boolean {
+  if (opts.enabled !== undefined) return opts.enabled;
+  if (mc.config.canvasChannelPreset === false) return false;
+  if (typeof mc.config.canvasEnabled === "boolean") {
+    return mc.config.canvasEnabled;
+  }
+  return (process.env.CANVAS_PRO_ENABLED ?? "1") !== "0";
+}
+
+function createPresetController(
+  app: FastifyInstance,
+  mc: ModuleContext,
+  opts: CanvasChannelPresetOptions,
+): PresetController {
+  const log = opts.logger ?? app.log;
+  const doFetch = opts.fetchImpl ?? fetch;
+  const healthPollMs = opts.healthPollMs ?? 3_000;
+  const retryDelays =
+    opts.retryDelaysMs && opts.retryDelaysMs.length > 0
+      ? opts.retryDelaysMs
+      : [1_000, 2_000, 5_000, 10_000, 30_000];
+  const maxAttempts = opts.maxAttempts ?? Number.POSITIVE_INFINITY;
+  const upstream = mc.canvasUpstream;
+
+  let status = "pending:等待画布就绪后自动预置渠道";
+  let started = false;
+  let stopped = false;
+  let timer: NodeJS.Timeout | null = null;
+  let wake: (() => void) | null = null;
+  let resolveDone: (s: string) => void = () => {};
+  const done = new Promise<string>((resolve) => {
+    resolveDone = resolve;
+  });
+  let doneSettled = false;
+  const settleDone = (s: string): void => {
+    if (!doneSettled) {
+      doneSettled = true;
+      resolveDone(s);
+    }
+  };
+
+  if (!canvasPresetEnabled(mc, opts)) {
+    status = "skipped:画布集成已关闭（CANVAS_PRO_ENABLED=0 或 enabled=false）";
+    settleDone(status);
+  }
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (stopped || ms <= 0) return resolve();
+      wake = resolve;
+      timer = setTimeout(() => {
+        timer = null;
+        wake = null;
+        resolve();
+      }, ms);
+      timer.unref?.();
+    });
+
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    wake?.();
+    wake = null;
+    if (!doneSettled) {
+      status = "stopped";
+      settleDone(status);
+    }
+  };
+
+  async function probeHealthy(): Promise<boolean> {
+    try {
+      const resp = await doFetch(`${upstream}/health`, {
+        headers: { Origin: upstream },
+        signal: AbortSignal.timeout(2_000),
+      });
+      // 消费响应体释放连接（探活不关心内容）
+      await resp.arrayBuffer().catch(() => undefined);
+      return resp.status === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  async function run(): Promise<void> {
+    let round = 0;
+    let presetDoneThisStint = false;
+    let lastSuccessFingerprint = "";
+    let lastLogged = "";
+    const logOnce = (
+      level: "info" | "warn",
+      key: string,
+      msg: string,
+    ): void => {
+      if (lastLogged === key) return;
+      lastLogged = key;
+      log[level](
+        { canvasUpstream: upstream, channelPreset: status },
+        msg,
+      );
+    };
+    while (!stopped) {
+      round += 1;
+      const healthy = await probeHealthy();
+      if (stopped) return;
+      if (healthy && !presetDoneThisStint) {
+        const baseUrl = opts.shellPort
+          ? `http://127.0.0.1:${opts.shellPort}/v1`
+          : canvasChannelBaseUrl(mc);
+        const fingerprint = createHash("sha256")
+          .update(`${baseUrl}\u0000${mc.adminKey}`)
+          .digest("hex");
+        const result = await ensureCanvasChannel(mc, {
+          shellPort: opts.shellPort,
+          fetchImpl: doFetch,
+          keyNeedsWrite: fingerprint !== lastSuccessFingerprint,
+        });
+        if (stopped) return;
+        status = result;
+        if (result === "ok" || result.startsWith("ok-no-key")) {
+          presetDoneThisStint = true;
+          lastSuccessFingerprint = fingerprint;
+          logOnce(
+            "info",
+            `ok:${result}`,
+            `modules/canvas: 渠道预置完成（muse2api 三模型指 ${baseUrl}，补缺不覆盖）`,
+          );
+          settleDone(status);
+          await sleep(healthPollMs);
+          continue;
+        }
+        logOnce(
+          "warn",
+          `error:${result}`,
+          "modules/canvas: 渠道预置失败，将退让重试（不阻塞主服务）",
+        );
+      } else if (healthy) {
+        await sleep(healthPollMs);
+        continue;
+      } else {
+        presetDoneThisStint = false;
+        status = `waiting:画布未就绪（${upstream}/health 未通），就绪后自动预置渠道`;
+        logOnce(
+          "warn",
+          "waiting",
+          "modules/canvas: 画布未就绪，渠道预置等待重试（不阻塞主服务）",
+        );
+      }
+      if (round >= maxAttempts) {
+        log.warn(
+          { canvasUpstream: upstream, channelPreset: status },
+          "modules/canvas: 渠道预置达到重试上限，停止自动预置（主服务不受影响）",
+        );
+        settleDone(status);
+        return;
+      }
+      await sleep(
+        retryDelays[Math.min(round - 1, retryDelays.length - 1)] ?? 30_000,
+      );
+    }
+  }
+
+  const controller: PresetController = {
+    done,
+    status: () => status,
+    stop,
+    start(): void {
+      if (started || stopped) return;
+      started = true;
+      if (status.startsWith("skipped:")) return;
+      // detached：预置循环永不阻塞 ready/listen，异常只落日志
+      void run().catch((e: unknown) => {
+        status = `error:${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`;
+        log.warn(
+          { err: e, canvasUpstream: upstream },
+          "modules/canvas: 渠道预置循环异常退出（不阻塞主服务）",
+        );
+        settleDone(status);
+      });
+    },
+  };
+  app.addHook("onClose", async () => {
+    stop();
+  });
+  return controller;
+}
+
+function presetControllerFor(
+  app: FastifyInstance,
+  mc: ModuleContext,
+  opts: CanvasChannelPresetOptions,
+): PresetController {
+  const existing = presetControllers.get(app);
+  if (existing) return existing;
+  const controller = createPresetController(app, mc, opts);
+  presetControllers.set(app, controller);
+  return controller;
+}
+
+/**
+ * 启动钩子（主代理集成签名）：挂 onReady，服务就绪后自动探活
+ * 画布并预置渠道。registerCanvas 内部已调用，主代理显式再调
+ * 只会拿到同一 handle（首个 opts 生效），不会双跑。
+ * 若调用时服务已在监听，立即启动（onReady 不会再触发）。
+ */
+export function installCanvasChannelPresetHook(
+  app: FastifyInstance,
+  mc: ModuleContext,
+  opts: CanvasChannelPresetOptions = {},
+): CanvasChannelPresetHandle {
+  const controller = presetControllerFor(app, mc, opts);
+  if (app.server.listening) {
+    controller.start();
+  } else {
+    app.addHook("onReady", async () => {
+      controller.start();
+    });
+  }
+  return controller;
+}
+
+/**
+ * 守护路径直启（主代理集成签名）：自有守护确认画布子进程已
+ * 拉起（或 listen 完成后）调用，立即探活预置，不等 onReady。
+ * 与 installCanvasChannelPresetHook 同 app 去重。
+ */
+export function startCanvasChannelPreset(
+  app: FastifyInstance,
+  mc: ModuleContext,
+  opts: CanvasChannelPresetOptions = {},
+): CanvasChannelPresetHandle {
+  const controller = presetControllerFor(app, mc, opts);
+  controller.start();
+  return controller;
+}
+
+const SAME_ORIGIN_PAGES = [
+  "/create",
+  "/canvas",
+  "/assets",
+  "/prompts",
+  "/skills",
+  "/extensions",
+] as const;
+const SAME_ORIGIN_API = [
+  "/api/storage",
+  "/api/storage-inspection",
+  "/api/channels",
+  "/api/models",
+  "/api/plugins",
+  "/api/assets",
+  "/api/workspace-config",
+  "/api/network",
+  "/api/archive",
+  "/api/tools",
+] as const;
+const SAME_ORIGIN_STATIC = [
+  "/assets/",
+  "/icons/",
+  "/plugins/",
+  "/agents/",
+  "/sponsors/",
+  "/__plugin_modules__/",
+] as const;
+const SAME_ORIGIN_FILES = [
+  "/logo.svg",
+  "/config.js",
+  "/plugin-files-sw.js",
+] as const;
+export const CANVAS_WS_PATHS = ["/events", "/api/storage/events"] as const;
+
+export interface CanvasProxyRoute {
+  method: string[];
+  url: string;
+}
+
+/**
+ * 同源代理路由表（已按 url 合并方法、去重）。
+ * 页面表 /assets 与静态表 /assets/ 都覆盖 GET/HEAD /assets/*，
+ * 旧实现逐表注册会撞 FST_ERR_DUPLICATED_ROUTE 并打警告；
+ * 先合并再注册是根因修复，导出供测试断言无重复 (method,url)。
+ */
+export function canvasProxyRoutes(): CanvasProxyRoute[] {
+  const byUrl = new Map<string, Set<string>>();
+  const add = (methods: readonly string[], url: string): void => {
+    let set = byUrl.get(url);
+    if (!set) {
+      set = new Set();
+      byUrl.set(url, set);
+    }
+    for (const m of methods) set.add(m);
+  };
+  for (const base of SAME_ORIGIN_PAGES) {
+    add(["GET", "HEAD"], base);
+    add(["GET", "HEAD", "POST"], `${base}/*`);
+  }
+  for (const base of SAME_ORIGIN_API) {
+    const methods = [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "OPTIONS",
+      "HEAD",
+    ] as const;
+    add(methods, base);
+    add(methods, `${base}/*`);
+  }
+  for (const base of SAME_ORIGIN_STATIC) {
+    add(["GET", "HEAD"], `${base}*`);
+  }
+  for (const file of SAME_ORIGIN_FILES) {
+    add(["GET", "HEAD"], file);
+  }
+  return [...byUrl.entries()].map(([url, methods]) => ({
+    url,
+    method: [...methods],
+  }));
+}
+
+function upstreamHeaders(
+  req: FastifyRequest,
+  upstream: URL,
+): Record<string, string> {
+  const origin = upstream.origin;
+  const drop = new Set([
+    "host",
+    "origin",
+    "cookie",
+    "authorization",
+    "x-api-key",
+    "connection",
+    "keep-alive",
+    "content-length",
+    "accept-encoding",
+    "if-none-match",
+    "if-modified-since",
+  ]);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    const lk = k.toLowerCase();
+    if (drop.has(lk)) continue;
+    let value = Array.isArray(v) ? v.join(", ") : v;
+    if (lk === "referer") {
+      try {
+        const u = new URL(value);
+        value = origin + (u.pathname || "/") + (u.search || "");
+      } catch {
+        value = origin + "/";
+      }
+    }
+    out[k] = value;
+  }
+  out.Host = upstream.host;
+  if (req.headers.origin) out.Origin = origin;
+  out["Accept-Encoding"] = "identity";
+  return out;
+}
+
+function requestBodyBytes(req: FastifyRequest): Buffer | null {
+  const body = req.body as unknown;
+  if (body === undefined || body === null) return null;
+  if (Buffer.isBuffer(body)) return body.length ? body : null;
+  if (typeof body === "string") return body ? Buffer.from(body) : null;
+  if (typeof (body as { pipe?: unknown }).pipe === "function") return null;
+  return Buffer.from(JSON.stringify(body));
+}
+
+const LOCAL_MIME: Record<string, string> = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".json": "application/json",
+};
+
+/** 工作台自有静态优先（如 /assets/icons/*），同 Python/skeleton 口径。 */
+function serveLocalStatic(
+  mc: ModuleContext,
+  req: FastifyRequest,
+  reply: FastifyReply,
+): boolean {
+  if (!mc.webDir || (req.method !== "GET" && req.method !== "HEAD")) {
+    return false;
+  }
+  const pathname = decodeURIComponent((req.raw.url ?? req.url).split("?")[0] ?? "");
+  const local = path.resolve(mc.webDir, `.${pathname}`);
+  if (!local.startsWith(path.resolve(mc.webDir) + path.sep)) return false;
+  try {
+    if (!existsSync(local) || !statSync(local).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const type =
+    LOCAL_MIME[path.extname(local).toLowerCase()] ?? "application/octet-stream";
+  reply.type(type);
+  if (req.method === "HEAD") {
+    void reply.send();
+  } else {
+    void reply.send(createReadStream(local));
+  }
+  return true;
+}
+
+export async function registerCanvas(
+  app: FastifyInstance,
+  mc: ModuleContext,
+): Promise<void> {
+  const upstream = new URL(mc.canvasUpstream);
+
+  async function proxy(
+    req: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<FastifyReply> {
+    if (serveLocalStatic(mc, req, reply)) return reply;
+    const verdict = await authorize(mc, "canvas", req, reply);
+    if (!verdict.ok) {
+      if (verdict.handled || reply.sent) return reply;
+      return reply
+        .code(verdict.status)
+        .send({ detail: verdict.message || "请先用管理密码登录工作台，或携带管理密钥" });
+    }
+    const targetPath = req.raw.url ?? req.url;
+    const body = requestBodyBytes(req);
+    const bodyStream =
+      req.body && typeof (req.body as { pipe?: unknown }).pipe === "function"
+        ? (req.body as NodeJS.ReadableStream)
+        : null;
+    const headers = upstreamHeaders(req, upstream);
+    if (body) headers["content-length"] = String(body.length);
+    const transport = upstream.protocol === "https:" ? https : http;
+
+    return new Promise<FastifyReply>((resolve) => {
+      const upstreamReq = transport.request(
+        {
+          protocol: upstream.protocol,
+          hostname: upstream.hostname,
+          port: upstream.port || (upstream.protocol === "https:" ? 443 : 80),
+          method: req.method,
+          path: targetPath,
+          headers,
+        },
+        (upstreamResp) => {
+          const status = upstreamResp.statusCode ?? 502;
+          const respHeaders: Record<string, string | string[]> = {};
+          const skip = new Set([
+            "content-length",
+            "content-encoding",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+          ]);
+          for (const [k, v] of Object.entries(upstreamResp.headers)) {
+            if (v === undefined || skip.has(k.toLowerCase())) continue;
+            respHeaders[k] = v;
+          }
+          const contentType = String(
+            upstreamResp.headers["content-type"] ?? "",
+          );
+          reply.hijack();
+          if (contentType.includes("text/html") && status === 200 && req.method !== "HEAD") {
+            const chunks: Buffer[] = [];
+            upstreamResp.on("data", (c: Buffer) => chunks.push(c));
+            upstreamResp.on("end", () => {
+              const html = injectCanvasTheme(
+                Buffer.concat(chunks).toString("utf-8"),
+              );
+              const payload = Buffer.from(html);
+              reply.raw.writeHead(status, {
+                ...respHeaders,
+                "content-type": "text/html; charset=utf-8",
+                "content-length": String(payload.length),
+              });
+              reply.raw.end(payload);
+              resolve(reply);
+            });
+            upstreamResp.on("error", () => {
+              if (!reply.raw.headersSent) {
+                reply.raw.writeHead(502, {
+                  "content-type": "application/json; charset=utf-8",
+                });
+                reply.raw.end(
+                  JSON.stringify({ detail: "无限画布反代失败：上游响应中断" }),
+                );
+              } else {
+                reply.raw.destroy();
+              }
+              resolve(reply);
+            });
+            return;
+          }
+          reply.raw.writeHead(status, respHeaders);
+          if (req.method === "HEAD") {
+            upstreamResp.resume();
+            reply.raw.end();
+            resolve(reply);
+            return;
+          }
+          upstreamResp.pipe(reply.raw);
+          upstreamResp.on("end", () => resolve(reply));
+          upstreamResp.on("error", () => {
+            reply.raw.destroy();
+            resolve(reply);
+          });
+        },
+      );
+      upstreamReq.on("error", (e) => {
+        if (reply.sent || reply.raw.headersSent) {
+          reply.raw.destroy();
+          resolve(reply);
+          return;
+        }
+        resolve(
+          reply.code(502).send({
+            detail: `无限画布服务未就绪（unavailable）：上游 ${upstream.origin} 连接失败：${e.message}`,
+          }),
+        );
+      });
+      // 长请求（生成类 API/SSE）不设短超时；连接建立失败由 error 事件报 502
+      upstreamReq.setTimeout(0);
+      if (bodyStream) {
+        // multipart/octet-stream 原始 stream 直透上游，不缓冲
+        bodyStream.pipe(upstreamReq);
+      } else {
+        if (body) upstreamReq.write(body);
+        upstreamReq.end();
+      }
+    });
+  }
+
+  const routeOpts = { bodyLimit: 256 * 1024 * 1024 };
+  // 路由表先合并去重（canvasProxyRoutes），再逐条注册；
+  // 骨架已注册的同名路由用 hasRoute 预检跳过，不靠抛错+警告兜底
+  for (const { method, url } of canvasProxyRoutes()) {
+    const fresh = method.filter(
+      (m) => !app.hasRoute({ method: m as never, url }),
+    );
+    if (fresh.length === 0) {
+      app.log.info(
+        { url, method },
+        "modules/canvas: 路由已由骨架注册，跳过同源代理注册",
+      );
+      continue;
+    }
+    if (fresh.length !== method.length) {
+      app.log.info(
+        { url, skipped: method.filter((m) => !fresh.includes(m)) },
+        "modules/canvas: 部分方法已由骨架注册，仅注册其余方法",
+      );
+    }
+    app.route({
+      method: fresh as never,
+      url,
+      ...routeOpts,
+      handler: proxy,
+    });
+  }
+
+  // 渠道预置自动调用：onReady 后探活画布并预置（失败不阻塞主服务）
+  installCanvasChannelPresetHook(app, mc);
+
+  // ---- WS Upgrade 原始透传（/events、/api/storage/events）----
+  const onUpgrade = (
+    req: http.IncomingMessage,
+    socket: net.Socket,
+    head: Buffer,
+  ): void => {
+    const url = req.url ?? "";
+    const pathname = url.split("?")[0];
+    if (!CANVAS_WS_PATHS.includes(pathname as (typeof CANVAS_WS_PATHS)[number])) {
+      return; // 非画布 WS 交给骨架其它监听者，不拦截
+    }
+    void (async () => {
+      // 构造最小 FastifyRequest 形态供 authorize/ctx.auth 读取 headers
+      const fakeReq = {
+        headers: req.headers,
+        method: req.method ?? "GET",
+        url,
+        raw: req,
+      } as unknown as FastifyRequest;
+      const fakeReplyState = { sent: false, statusCode: 200 };
+      const fakeReply = {
+        get sent() {
+          return fakeReplyState.sent;
+        },
+        get statusCode() {
+          return fakeReplyState.statusCode;
+        },
+        header() {
+          return fakeReply;
+        },
+        code(c: number) {
+          fakeReplyState.statusCode = c;
+          return fakeReply;
+        },
+        send() {
+          fakeReplyState.sent = true;
+          return fakeReply;
+        },
+      } as unknown as FastifyReply;
+      const verdict = await authorize(mc, "canvas", fakeReq, fakeReply);
+      if (!verdict.ok) {
+        socket.write(
+          "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+        socket.destroy();
+        return;
+      }
+      const port =
+        Number(upstream.port) || (upstream.protocol === "https:" ? 443 : 80);
+      const upstreamSocket = net.connect(port, upstream.hostname, () => {
+        const drop = new Set([
+          "host",
+          "origin",
+          "cookie",
+          "authorization",
+          "x-api-key",
+        ]);
+        const lines = [`${req.method ?? "GET"} ${url} HTTP/1.1`];
+        lines.push(`Host: ${upstream.host}`);
+        lines.push(`Origin: ${upstream.origin}`);
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined || drop.has(k.toLowerCase())) continue;
+          lines.push(`${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
+        }
+        lines.push("", "");
+        upstreamSocket.write(lines.join("\r\n"));
+        if (head.length > 0) upstreamSocket.write(head);
+        upstreamSocket.pipe(socket);
+        socket.pipe(upstreamSocket);
+      });
+      upstreamSocket.on("error", () => {
+        if (!socket.destroyed) {
+          try {
+            socket.write(
+              "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+          } catch {
+            /* 已断开 */
+          }
+          socket.destroy();
+        }
+      });
+      socket.on("error", () => upstreamSocket.destroy());
+    })();
+  };
+  // 骨架 app.ts 已注册画布 WS 代理时不重复注册（双监听会双连上游）；
+  // 独立使用 registerModules 时由本模块兜底注册
+  if (app.server.listenerCount("upgrade") === 0) {
+    app.server.on("upgrade", onUpgrade);
+    app.addHook("onClose", async () => {
+      app.server.off("upgrade", onUpgrade);
+    });
+  }
+}

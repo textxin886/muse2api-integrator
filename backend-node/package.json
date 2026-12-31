@@ -1,0 +1,33 @@
+{
+  "dependencies": {
+    "fastify": "^5.12.10",
+    "https-proxy-agent": "^9.1.2",
+    "socks-proxy-agent": "^10.1.1",
+    "ws": "^8.23.4"
+  },
+  "description": "muse2api Fastify 后端（替代 Python shell，全量对齐后删 Python）",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "muse2api-backend-node",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/server.ts",
+    "start": "node dist/src/server.js",
+    "test": "tsx --test test/app.test.ts test/protocol.test.ts test/noise.test.ts test/modules.test.ts test/executor.test.ts",
+    "test:app": "tsx --test test/app.test.ts",
+    "test:protocol": "tsx --test test/protocol.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:noise": "tsx --test test/noise.test.ts",
+    "test:modules": "tsx --test test/modules.test.ts",
+    "test:executor": "tsx --test test/executor.test.ts"
+  },
+  "type": "module"
+}

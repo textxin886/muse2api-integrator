@@ -29,4 +29,11 @@ launcher/workbench-android/build/
 # 专业画布 vendor 与内嵌 Node：构建/部署时由 packaging/install_canvas.py
 # 现装（锁定版本），不进仓库；data/canvas-pro 已被 data/* 覆盖
 vendor/
+# 前端本地 vendor（Vue/Element 等锁定版本）进仓库
+!shell/web/vendor/
+!shell/web/vendor/**
 .canvas-test/
+
+# Node 依赖与构建/验收产物不入库
+node_modules/
+backend-node/accept/

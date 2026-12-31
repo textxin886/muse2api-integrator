@@ -14,9 +14,6 @@ import HomeStudio from "./components/HomeStudio.js";
 import ProxyPage from "./components/ProxyPage.js";
 
 const { createApp } = Vue;
-// 画布 iframe 带版本参数：每次发版 URL 变化，浏览器不会拿旧画布缓存
-const ASSET_V = new URL(import.meta.url).searchParams.get("v") || "dev";
-const CANVAS_SRC = `canvas.html?embed=1&v=${ASSET_V}`;
 // 路由表：[内部key, 侧栏图标, 名称]。规范 hash 为 #/<key>（首页 #/），
 // 旧 hash #<key> 与旧别名（见 ALIAS）继续兼容，跳转时统一写规范形式。
 const NAV = [
@@ -24,7 +21,6 @@ const NAV = [
   ["accounts", "accounts", "账号池"],
   ["quota", "receipt", "额度看板"],
   ["chat", "rocket", "聊天"],
-  ["canvas", "canvas", "旧画布（本地/兜底）"],
   ["docs", "docs", "接口文档"],
   ["proxy", "health", "代理"],
   ["tasks", "tasks", "任务记录"],
@@ -36,7 +32,7 @@ const ALIAS = {
   console: "chat",        // 旧「多账号控制台」= 私聊
   skills: "home", skill: "home", kernels: "home",  // 内核/技能已下线（全自研）
   overview: "home", bigscreen: "home", dashboard: "home",
-  groups: "chat", group: "chat", api: "docs", im: "chat", private: "chat",
+  canvas: "home", groups: "chat", group: "chat", api: "docs", im: "chat", private: "chat",
 };
 const hashOf = (k) => (k === "home" ? "#/" : "#/" + k);
 // 聊天页内切换：#/chat 私聊，旧 #/groups（及 #/group）直达群聊页签
@@ -56,7 +52,7 @@ const App = {
     TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
-    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, canvasSrc: CANVAS_SRC, chatTab: chatTabFromHash() }),
+    authChecked: false, needSetup: false, authed: false, updating: false, summary: null, chatTab: chatTabFromHash() }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); this.chatTab = chatTabFromHash(); });
     const setVvh = () => document.documentElement.style.setProperty(
@@ -140,7 +136,6 @@ const App = {
       <div class="wb-side-group">创作</div>
       <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作台</button>
       <button class="wb-side-item" @click="openCanvasPro">无限画布</button>
-      <button class="wb-side-item" :class="{on: page==='canvas'}" @click="go('canvas')">旧画布（本地/兜底）</button>
       <button class="wb-side-item" :class="{on: page==='chat'}" @click="go('chat')">聊天<span class="wb-side-badge">单聊/群聊</span></button>
       <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
       <div class="wb-side-group">管理</div>
@@ -159,7 +154,7 @@ const App = {
         </span>
       </div>
     </aside>
-    <main class="wb-main" :class="{ full: page==='canvas' || page==='chat' }">
+    <main class="wb-main" :class="{ full: page==='chat' }">
       <header v-if="page!=='home'" class="wb-header">
         <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
         <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
@@ -172,7 +167,7 @@ const App = {
       </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
-      <nav v-if="page!=='home' && page!=='canvas' && page!=='chat'" class="wb-crumb" aria-label="面包屑">
+      <nav v-if="page!=='home' && page!=='chat'" class="wb-crumb" aria-label="面包屑">
         <a href="#/" @click.prevent="go('home')">首页</a>
         <span class="sep">/</span>
         <span class="cur">{{ nav.find(n=>n[0]===page)?.[2] }}</span>
@@ -181,7 +176,6 @@ const App = {
 
       <home-studio v-if="page==='home'" :accounts="accounts" :health="health"
                    :summary="summary" @go="go" />
-      <iframe v-else-if="page==='canvas'" class="canvas-frame" :src="canvasSrc" title="创作画布"></iframe>
       <template v-else-if="page==='chat'">
         <div class="chat-tabs" role="tablist" aria-label="私聊群聊切换">
           <button type="button" role="tab" :aria-selected="chatTab==='chat'"

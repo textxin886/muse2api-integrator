@@ -28,9 +28,9 @@ function loadScript(src) {
 }
 async function loadChartsLib() {
   if (!window.echarts)
-    await loadScript("https://unpkg.com/echarts@5/dist/echarts.min.js");
+    await loadScript("vendor/echarts-5.6.0/echarts.min.js");
   if (!window.THREE)
-    await loadScript("https://unpkg.com/three@0.160.0/build/three.min.js");
+    await loadScript("vendor/three-0.160.0/three.min.js");
 }
 
 const isVideo = (m) => m.kind === "video" ||

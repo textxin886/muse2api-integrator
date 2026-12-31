@@ -6,9 +6,8 @@
 <meta name="theme-color" content="#16171c">
 <title>Muse 工作台</title>
 <link rel="icon" href="assets/icons/logo.png">
-<link rel="preconnect" href="https://unpkg.com" crossorigin>
-<link rel="stylesheet" href="https://unpkg.com/element-plus@2/dist/index.css">
-<link rel="stylesheet" href="https://unpkg.com/element-plus@2/theme-chalk/dark/css-vars.css">
+<link rel="stylesheet" href="vendor/element-plus-2.14.10/index.css">
+<link rel="stylesheet" href="vendor/element-plus-2.14.10/dark/css-vars.css">
 <meta name="color-scheme" content="dark">
 <link rel="stylesheet" href="css/workbench.css">
 <link rel="stylesheet" href="css/studio.css">
@@ -18,9 +17,9 @@
 <link rel="modulepreload" href="js/api.js">
 <link rel="modulepreload" href="js/components/HomeStudio.js">
 <link rel="modulepreload" href="js/components/LoginPage.js">
-<!-- 只同步必需的 Vue/Element（defer 不阻塞解析）；ECharts/Three 大屏用时懒加载 -->
-<script defer src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
-<script defer src="https://unpkg.com/element-plus@2/dist/index.full.min.js"></script>
+<!-- Vue/Element 本地 vendor（版本与出处见 vendor/README.md，defer 不阻塞解析）；ECharts/Three 大屏用时懒加载本地 vendor -->
+<script defer src="vendor/vue-3.5.48/vue.global.prod.js"></script>
+<script defer src="vendor/element-plus-2.14.10/index.full.min.js"></script>
 </head>
 <body>
 <div id="app"></div>
