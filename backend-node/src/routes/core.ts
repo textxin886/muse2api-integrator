@@ -30,7 +30,7 @@ import { basename, extname, join, resolve, sep } from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
-import { ExternalChannels, forwardExternal, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
+import { ExternalChannels, channelKeys, forwardExternal, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
 import { checkUpdate, applyUpdate } from "../updater.js";
@@ -363,6 +363,34 @@ export function registerCoreRoutes(
           String((data.error as JsonObject)?.message ?? data.message ?? `上游 HTTP ${resp.status}`) };
     } catch (e) {
       return { ok: false, status: 0, latency_ms: Date.now() - t0, models: null,
+        message: e instanceof Error ? e.message : String(e) };
+    }
+  });
+  // 获取上游模型列表供渠道表单下拉选择；失败如实返回，不影响手填
+  app.post("/api/external-channels/models", async (req) => {
+    const b = bodyOf(req);
+    const saved = b.id ? extChannels.list().find((c) => c.id === String(b.id)) : undefined;
+    const baseUrl = String(b.baseUrl ?? b.base_url ?? saved?.baseUrl ?? "").trim().replace(/\/+$/, "");
+    const apiKey = String(b.apiKey ?? b.api_key ?? "").trim()
+      || (saved ? channelKeys(saved).find((k) => k.enabled !== false && k.apiKey)?.apiKey : "")
+      || saved?.apiKey || "";
+    if (!baseUrl) throw new HttpError(400, "Base URL 不能为空");
+    try {
+      const resp = await forwardExternal(
+        { id: saved?.id ?? "fetch-models", name: String(b.name ?? saved?.name ?? "渠道"),
+          baseUrl, apiKey, models: [], enabled: true },
+        "/models", { method: "GET", timeoutMs: 15_000 });
+      const data = (await resp.json().catch(() => ({}))) as JsonObject;
+      if (!resp.ok) return { ok: false, status: resp.status, models: [],
+        message: String((data.error as JsonObject)?.message ?? data.message ?? `上游 HTTP ${resp.status}`) };
+      const raw = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
+      const models = [...new Set(raw.map((m) =>
+        typeof m === "string" ? m : String((m as JsonObject)?.id ?? (m as JsonObject)?.name ?? ""))
+        .map((s) => s.trim()).filter(Boolean))];
+      return { ok: true, status: resp.status, models,
+        message: models.length ? `获取到 ${models.length} 个模型` : "上游未返回模型，可手填" };
+    } catch (e) {
+      return { ok: false, status: 0, models: [],
         message: e instanceof Error ? e.message : String(e) };
     }
   });

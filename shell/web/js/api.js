@@ -123,6 +123,7 @@ export const api = {
     { method: "PUT", body: JSON.stringify(body) }),
   externalChannelDelete: (id) => req(`/api/external-channels/${seg(id)}`, { method: "DELETE" }),
   externalChannelTest: (body) => post("/api/external-channels/test", body),
+  externalChannelModels: (body) => post("/api/external-channels/models", body),
   externalModels: () => req("/api/external-models"),
   modelPool: (enabled) => req("/api/model-pool" + (enabled ? "?enabled=1" : "")),
   modelPoolUpdate: (body) => post("/api/model-pool/update", body),

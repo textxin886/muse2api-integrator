@@ -119,6 +119,23 @@ test("视频创建包 id + 轮询 + content 透传", async () => {
 });
 
 
+test("获取上游模型列表供下拉选择 + 失败如实返回", async () => {
+  const port = (upstream.address() as { port: number }).port;
+  const r = await app.inject({ method: "POST", url: "/api/external-channels/models",
+    headers: { cookie }, payload: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "sk-mock-123" } });
+  assert.equal(r.json().ok, true, r.body);
+  assert.deepEqual(r.json().models, ["qwen-plus", "qwen-image", "wan-t2v"]);
+  const saved = await app.inject({ method: "POST", url: "/api/external-channels/models",
+    headers: { cookie }, payload: { id: channelId } });
+  assert.equal(saved.json().ok, true, saved.body);
+  assert.equal(saved.json().models.length, 3);
+  const bad = await app.inject({ method: "POST", url: "/api/external-channels/models",
+    headers: { cookie }, payload: { baseUrl: "http://127.0.0.1:1/v1", apiKey: "sk-mock-123" } });
+  assert.equal(bad.json().ok, false);
+  assert.deepEqual(bad.json().models, []);
+  assert.ok(bad.json().message);
+});
+
 test("测试连接 + 多渠道自动轮询失败换下一个 + 冷却恢复", async () => {
   const t = await app.inject({ method: "POST", url: "/api/external-channels/test",
     headers: { cookie }, payload: { id: channelId } });

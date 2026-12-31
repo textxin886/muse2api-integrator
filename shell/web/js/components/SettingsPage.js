@@ -11,7 +11,8 @@ export default {
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
                 chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false,
                 caps: CAPS, channels: [], pool: [], poolSaving: "", form: null, chSaving: false,
-                testing: "", testResult: {}, upd: null, updChecking: false, updApplying: false, capTab: "all" }),
+                testing: "", testResult: {}, upd: null, updChecking: false, updApplying: false, capTab: "all",
+                fetchedModels: [], fetchingModels: false, pickedModels: [] }),
   mounted() { this.load(); },
   methods: {
     async checkUpd() { this.updChecking = true;
@@ -48,6 +49,7 @@ export default {
       finally { this.saving = false; }
     },
     chNew() {
+      this.fetchedModels = []; this.pickedModels = [];
       this.form = { id: "", name: "", baseUrl: "", enabled: true,
         keys: [{ id: "", name: "Key 1", apiKey: "", enabled: true, sort: 0, qpm: 0, concurrency: 0 }],
         models: [{ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }] };
@@ -60,6 +62,7 @@ export default {
       return this.channels.filter(c => (c.models || []).some(m => m.capability === this.capTab));
     },
     chEdit(c) {
+      this.fetchedModels = []; this.pickedModels = [];
       this.form = { id: c.id, name: c.name, baseUrl: c.baseUrl,
         enabled: c.enabled !== false,
         keys: (c.keys?.length ? c.keys : [{ name: "Key 1", has_key: c.has_key }])
@@ -72,6 +75,41 @@ export default {
       if (!this.form.models.length) this.form.models = [{ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }];
     },
     addModel() { this.form.models.push({ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }); },
+    async fetchModels() {
+      const st = channelTestState(this.form);
+      if (!st.ready) { ElementPlus.ElMessage.warning(st.hint.replace("测试连接", "获取模型")); return; }
+      this.fetchingModels = true;
+      try {
+        const r = await api.externalChannelModels({ id: this.form.id || undefined,
+          name: this.form.name, baseUrl: this.form.baseUrl,
+          apiKey: this.form.keys?.find(k => k.apiKey)?.apiKey || "" });
+        if (r.ok) {
+          this.fetchedModels = r.models || [];
+          ElementPlus.ElMessage.success(r.message || `获取到 ${this.fetchedModels.length} 个模型`);
+        } else ElementPlus.ElMessage.error((r.message || "获取模型失败") + "，可手填模型 id");
+      } catch (e) { ElementPlus.ElMessage.error(e.message + "，可手填模型 id"); }
+      finally { this.fetchingModels = false; }
+    },
+    guessCap(id) {
+      const s = String(id).toLowerCase();
+      if (/video|t2v|i2v|sora|veo|kling/.test(s)) return "video";
+      if (/image|img|flux|dall|imagen|stable-diffusion/.test(s)) return "image";
+      return "chat";
+    },
+    applyPicked() {
+      const have = new Set(this.form.models.map(m => m.id.trim()).filter(Boolean));
+      let added = 0;
+      for (const id of this.pickedModels) {
+        if (have.has(id)) continue;
+        const cap = this.guessCap(id);
+        const empty = this.form.models.find(m => !m.id.trim());
+        if (empty) { empty.id = id; empty.capability = cap; empty._cap = cap; empty.pf = paramsToForm(cap, {}); }
+        else this.form.models.push({ id, capability: cap, enabled: true, order: 0, pf: paramsToForm(cap, {}), _cap: cap });
+        have.add(id); added++;
+      }
+      this.pickedModels = [];
+      ElementPlus.ElMessage.success(added ? `已填入 ${added} 个模型，能力可逐行改` : "所选模型已在列表中");
+    },
     capChange(m) { try { m.pf = paramsToForm(m.capability, formToParams(m._cap || m.capability, m.pf)); } catch { m.pf = paramsToForm(m.capability, {}); } m._cap = m.capability; },
     delModel(i) { this.form.models.splice(i, 1); },
     async chSave() {
@@ -298,7 +336,10 @@ export default {
           <div>
             <div v-for="(m,i) in form.models" :key="i">
             <div style="display:flex;gap:8px;margin-bottom:6px">
-              <el-input v-model="m.id" placeholder="模型 id" style="width:300px" />
+              <el-select v-model="m.id" filterable allow-create clearable
+                placeholder="手填模型 id，或获取后下拉选择" style="width:300px">
+                <el-option v-for="id in fetchedModels" :key="id" :value="id" :label="id" />
+              </el-select>
               <el-select v-model="m.capability" style="width:110px" @change="capChange(m)">
                 <el-option v-for="[v,label] in caps" :key="v" :value="v" :label="label" />
               </el-select>
@@ -308,7 +349,19 @@ export default {
             </div>
             <div style="margin:0 0 10px 8px"><ParamsForm :capability="m.capability" :form="m.pf" /></div>
             </div>
-            <el-button size="small" plain @click="addModel">添加模型</el-button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <el-button size="small" plain @click="addModel">添加模型</el-button>
+              <el-button size="small" :loading="fetchingModels" @click="fetchModels">获取模型</el-button>
+              <span v-if="fetchedModels.length" class="muted">已获取 {{ fetchedModels.length }} 个，可在每行下拉选择，或多选批量填入</span>
+            </div>
+            <div v-if="fetchedModels.length" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+              <el-select v-model="pickedModels" multiple filterable collapse-tags
+                placeholder="多选模型批量填入" style="width:420px">
+                <el-option v-for="id in fetchedModels" :key="id" :value="id" :label="id" />
+              </el-select>
+              <el-button size="small" type="primary" plain :disabled="!pickedModels.length"
+                @click="applyPicked">填入所选</el-button>
+            </div>
           </div>
         </el-form-item>
         <el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item>
