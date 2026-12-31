@@ -8,7 +8,6 @@ import MediaLibrary from "./components/MediaLibrary.js";
 import ApiDocs from "./components/ApiDocs.js";
 import SettingsPage from "./components/SettingsPage.js";
 import LoginPage from "./components/LoginPage.js";
-import HomeStudio from "./components/HomeStudio.js";
 import ProxyPage from "./components/ProxyPage.js";
 import ScheduleBoard from "./components/ScheduleBoard.js";
 
@@ -43,7 +42,7 @@ const pageFromHash = () => {
 
 const App = {
   components: { AccountPool, QuotaBoard, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage, ScheduleBoard },
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, ProxyPage, ScheduleBoard },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null }),
@@ -101,7 +100,6 @@ const App = {
       if (location.hash !== target) location.hash = target;
       window.scrollTo({ top: 0 });
     },
-    openCanvasPro() { location.href = "/canvas-pro"; },
     async refresh() {
       this.loading = true; this.err = "";
       try {
@@ -122,8 +120,7 @@ const App = {
     <aside class="wb-side">
       <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">北晨工作台</div>
       <div class="wb-side-group">创作</div>
-      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作台</button>
-      <button class="wb-side-item" @click="openCanvasPro">无限画布</button>
+      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">无限画布</button>
       <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
       <div class="wb-side-group">管理</div>
       <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
@@ -144,12 +141,11 @@ const App = {
         </span>
       </div>
     </aside>
-    <main class="wb-main">
+    <main class="wb-main" :class="{full: page==='home'}">
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
 
-      <home-studio v-if="page==='home'" :accounts="accounts" :health="health"
-                   :summary="summary" @go="go" />
+      <iframe v-if="page==='home'" class="canvas-frame" src="/canvas-pro?embed=1" title="无限画布"></iframe>
       <quota-board v-else-if="page==='quota'" />
       <template v-else-if="page==='accounts'"><schedule-board :accounts="accounts" /><account-pool :accounts="accounts" :loading="loading" @refresh="refresh" /></template>
       <proxy-page v-else-if="page==='proxy'" :accounts="accounts" @refresh="refresh" @go="go" />

@@ -71,7 +71,7 @@
   <span class="sub" id="state">正在连接画布服务…</span>
   <span class="spacer"></span>
   <button type="button" id="assistant-toggle">小助理 · 写提示词</button>
-  <a href="/" >返回工作台</a>
+  <a href="/" id="back-home">返回工作台</a>
 </header>
 <main>
   <iframe id="frame" title="无限画布"></iframe>
@@ -111,6 +111,9 @@
 <script>
 (function () {
   var frame = document.getElementById("frame");
+  if (new URLSearchParams(location.search).get("embed") === "1") {
+    document.getElementById("back-home").style.display = "none";
+  }
   var notice = document.getElementById("notice");
   var title = document.getElementById("notice-title");
   var body = document.getElementById("notice-body");
@@ -269,6 +272,9 @@
         var items = Array.isArray(list) ? list :
           (list.items || list.projects || []);
         var frame = document.getElementById("frame");
+  if (new URLSearchParams(location.search).get("embed") === "1") {
+    document.getElementById("back-home").style.display = "none";
+  }
         var curId = "";
         try {
           var m = frame.contentWindow.location.pathname
