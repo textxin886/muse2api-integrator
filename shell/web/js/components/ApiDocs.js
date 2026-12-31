@@ -105,8 +105,35 @@ export default {
     jump(g, e) { const k = this.id(g, e);
       this.open = { [k]: true }; this.cur = k;
       this.tryPath[k] ??= e.path; this.tryBody[k] ??= e.body ? JSON.stringify(e.body, null, 2) : "";
-      this.$nextTick(() => { const box = this.$refs.main, el = document.getElementById("ep-" + CSS.escape(k));
-        if (box && el) box.scrollTo({ top: el.offsetTop - box.offsetTop - 12, behavior: "smooth" }); }); },
+      this._jumpUntil = Date.now() + 800;  // 平滑滚动期间别让滚动监听改高亮
+      this.$nextTick(() => {
+        // getElementById 用原始 id，不能 CSS.escape（转义后查不到元素，二级侧栏点了不滚）
+        const box = this.$refs.main, el = document.getElementById("ep-" + k);
+        if (!el) return;
+        const scrollable = box && box.scrollHeight > box.clientHeight + 4
+          && getComputedStyle(box).overflowY !== "visible";
+        if (scrollable) {
+          const top = box.scrollTop + el.getBoundingClientRect().top
+            - box.getBoundingClientRect().top - 12;
+          box.scrollTo({ top, behavior: "smooth" });
+        } else {  // 窄屏 ad-main 不内滚，整页滚动定位
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }); },
+    onScroll() {  // 手动滚动时二级侧栏高亮跟随当前章节
+      if (Date.now() < (this._jumpUntil || 0) || this._spyRaf) return;
+      this._spyRaf = requestAnimationFrame(() => {
+        this._spyRaf = 0;
+        const box = this.$refs.main; if (!box) return;
+        const line = box.getBoundingClientRect().top + 80;
+        let best = "";
+        for (const g of this.groups) for (const e of g.eps) {
+          const el = document.getElementById("ep-" + this.id(g, e));
+          if (el && el.getBoundingClientRect().top <= line) best = this.id(g, e);
+        }
+        this.cur = best;  // 滚回文档头时清高亮
+      });
+    },
     curl(e) { let s = `curl ${this.base}${e.path}`;
       if (e.auth) s += ` \\\n  -H "Authorization: Bearer <API_KEY>"`;
       if (e.body) s += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(e.body)}'`;
@@ -151,7 +178,7 @@ export default {
           <span class="ad-m" :class="e.m">{{ e.m }}</span><span>{{ e.sum }}</span></a>
       </div>
     </aside>
-    <div class="ad-main" ref="main">
+    <div class="ad-main" ref="main" @scroll.passive="onScroll">
       <div class="ad-head">
         <h2>API 文档</h2>
         <p>OpenAI 兼容接口，任何支持 OpenAI 格式的客户端都能直接接入。</p>
