@@ -33,6 +33,7 @@ export default {
         try { this.channels = (await api.externalChannels()).channels || []; }
         catch { this.channels = []; }
         try { this.pool = ((await api.modelPool()).models || [])
+          .filter(m => m.source !== "auto")
           .map(m => ({ ...m, pf: paramsToForm(m.capability, m.params) })); }
         catch { this.pool = []; }
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
@@ -260,14 +261,14 @@ export default {
     <h3>模型池</h3>
     <div v-for="m in pool" :key="m.id"
          style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-      <el-switch v-model="m.enabled" :disabled="m.source==='auto'" />
-      <b>{{ m.id }}</b>
+      <el-switch v-model="m.enabled" />
+      <b>{{ m.model || m.id }}</b>
       <el-tag size="small">{{ sourceLabel(m) }}</el-tag>
       <el-tag size="small" type="info">{{ capLabel(m.capability) }}</el-tag>
       <span class="muted">顺序</span>
       <el-input-number v-model="m.order" size="small" :controls="false" style="width:70px" />
-      <ParamsForm :capability="m.capability" :form="m.pf" :disabled="m.source==='auto'" />
-      <el-button v-if="m.source!=='auto'" size="small" :loading="poolSaving===m.id"
+      <ParamsForm :capability="m.capability" :form="m.pf" />
+      <el-button size="small" :loading="poolSaving===m.id"
                  @click="poolSave(m)">保存</el-button>
     </div>
 

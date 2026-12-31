@@ -52,3 +52,9 @@ test("渠道表单: 新建与编辑共用 ChannelForm, 模型手填+获取下拉
   assert.ok(formSrc.includes("fetchedModels"), "获取后下拉选择");
   assert.ok(formSrc.includes("多选模型批量填入"));
 });
+
+test("模型池: 自动轮询不显示, 外部模型显示原名不带 ext 前缀", () => {
+  assert.ok(src.includes(`.filter(m => m.source !== "auto")`), "ext:auto 三行不进模型池列表");
+  assert.ok(src.includes(`<b>{{ m.model || m.id }}</b>`), "显示 agnes-3.0-flash 原名");
+  assert.ok(!src.includes(`<b>{{ m.id }}</b>`), "不再显示 ext:ch_xxx: 前缀 id");
+});
