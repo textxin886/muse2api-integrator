@@ -86,11 +86,24 @@ const SIDEBAR_SHIM =
   `{display:none!important;width:0!important;min-width:0!important;flex:0 0 0!important}</style>` +
   `<script>window.addEventListener('message',function(e){` +
   `var d=e.data;if(!d||d.beichenNav===undefined)return;` +
-  `var paths={'创作':'/create','画布':'/canvas','创作对话':'/create/history','画布历史':'/canvas'};` +
-  `if(paths[d.beichenNav]){location.href=paths[d.beichenNav];return;}` +
+  `var paths={'创作':'/create','画布':'/canvas','资产':'/assets','素材':'/prompts',` +
+  `'创作对话':'/create/history','画布历史':'/canvas'};` +
+  `if(paths[d.beichenNav]){if(location.pathname!==paths[d.beichenNav])` +
+  `location.href=paths[d.beichenNav];return;}` +
   `var els=document.querySelectorAll('a,button,[role="button"]');` +
   `for(var i=0;i<els.length;i++){if((els[i].textContent||'').trim()===d.beichenNav){els[i].click();return;}}` +
-  `if(d.beichenNav==='资产'||d.beichenNav==='素材')location.href='/';});</script>`;
+  `});</script>`;
+// 画布自带顶部导航条/书本(文档+提示词库)/配置设置面板全删：
+// 导航与设置只留外层北晨侧边栏与北晨设置页。CSS 移出渲染树，
+// 不删 React 节点，避免 removeChild 报错（同内层侧边栏口径）。
+const CHROME_SHIM =
+  `<style id="beichen-no-canvas-chrome">` +
+  `header.h-11{display:none!important}` +
+  `a[title="文档"],button[title="文档"],button[title="配置"],` +
+  `button[title="提示词库"],button[aria-label="提示词库"],` +
+  `button[title="设置"],button[aria-label="设置"]{display:none!important}` +
+  `div[class*="_settings_"]{display:none!important}` +
+  `</style>`;
 export const CANVAS_THEME_INJECT =
   `<!-- beichen canvas theme -->` +
   `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
@@ -98,6 +111,7 @@ export const CANVAS_THEME_INJECT =
   GITHUB_SHIM +
   BRAND_SHIM +
   SIDEBAR_SHIM +
+  CHROME_SHIM +
   HOME_SHIM;
 
 export function injectCanvasTheme(html: string): string {

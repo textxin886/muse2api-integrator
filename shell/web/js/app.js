@@ -69,10 +69,12 @@ const App = {
     },
     goCanvas(n) {
       this.canvasPage = n; this.go("home");
-      setTimeout(() => {
+      // 画布 iframe 可能刚挂载未加载完，重发几次防丢消息（导航幂等）
+      [350, 1200, 2500].forEach(t => setTimeout(() => {
+        if (this.page !== "home" || this.canvasPage !== n) return;
         document.querySelector(".canvas-frame")?.contentWindow
           ?.postMessage({ beichenNav: n }, "*");
-      }, 350);
+      }, t));
     },
     reloadPage() { location.reload(); },
     openUpdate() { if (this.update?.url) window.open(this.update.url, "_blank"); },

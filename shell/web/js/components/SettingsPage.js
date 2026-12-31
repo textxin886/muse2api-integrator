@@ -1,7 +1,10 @@
 import { api } from "../api.js";
+import ParamsForm from "./ParamsForm.js";
+import { paramsToForm, formToParams } from "../params-form.js";
 const CAPS = [["chat", "聊天"], ["image", "生图"], ["video", "生视频"]];
 export default {
   name: "SettingsPage",
+  components: { ParamsForm },
   data: () => ({ settings: [], queue: null, loading: false, saving: false,
                 revealDlg: false, revealInput: "", revealedKey: "", revealing: false,
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
@@ -27,7 +30,7 @@ export default {
         try { this.channels = (await api.externalChannels()).channels || []; }
         catch { this.channels = []; }
         try { this.pool = ((await api.modelPool()).models || [])
-          .map(m => ({ ...m, paramsText: JSON.stringify(m.params || {}) })); }
+          .map(m => ({ ...m, pf: paramsToForm(m.capability, m.params) })); }
         catch { this.pool = []; }
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.loading = false; }
@@ -46,7 +49,7 @@ export default {
     chNew() {
       this.form = { id: "", name: "", baseUrl: "", enabled: true,
         keys: [{ id: "", name: "Key 1", apiKey: "", enabled: true, sort: 0, qpm: 0, concurrency: 0 }],
-        models: [{ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }] };
+        models: [{ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }] };
     },
     addKey() { this.form.keys.push({ id: "", name: "Key " + (this.form.keys.length + 1),
       apiKey: "", enabled: true, sort: this.form.keys.length, qpm: 0, concurrency: 0 }); },
@@ -64,10 +67,11 @@ export default {
             qpm: k.qpm || 0, concurrency: k.concurrency || 0 })),
         models: (c.models || []).map(m => ({ id: m.id, capability: m.capability,
           enabled: m.enabled !== false, order: m.order || 0,
-          paramsText: JSON.stringify(m.params || {}) })) };
-      if (!this.form.models.length) this.form.models = [{ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }];
+          pf: paramsToForm(m.capability, m.params), _cap: m.capability })) };
+      if (!this.form.models.length) this.form.models = [{ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }];
     },
-    addModel() { this.form.models.push({ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }); },
+    addModel() { this.form.models.push({ id: "", capability: "chat", enabled: true, order: 0, pf: paramsToForm("chat", {}), _cap: "chat" }); },
+    capChange(m) { try { m.pf = paramsToForm(m.capability, formToParams(m._cap || m.capability, m.pf)); } catch { m.pf = paramsToForm(m.capability, {}); } m._cap = m.capability; },
     delModel(i) { this.form.models.splice(i, 1); },
     async chSave() {
       let models;
@@ -75,15 +79,19 @@ export default {
         models = this.form.models.filter(m => m.id.trim()).map(m => ({
           id: m.id.trim(), capability: m.capability,
           enabled: m.enabled !== false, order: Number(m.order) || 0,
-          params: m.paramsText?.trim() ? JSON.parse(m.paramsText) : {} }));
-      } catch { ElementPlus.ElMessage.warning("扩展参数须为 JSON 对象"); return; }
+          params: formToParams(m.capability, m.pf) }));
+      } catch (e) { ElementPlus.ElMessage.warning(e.message || "扩展参数有误"); return; }
       if (!this.form.name.trim() || !this.form.baseUrl.trim() || !models.length) {
         ElementPlus.ElMessage.warning("名称、Base URL、模型必填"); return;
       }
       this.chSaving = true;
       try {
         const body = { name: this.form.name.trim(), baseUrl: this.form.baseUrl.trim(),
-          apiKey: this.form.apiKey.trim(), models, enabled: this.form.enabled };
+          keys: this.form.keys.map(k => ({ id: k.id || undefined, name: k.name,
+            apiKey: k.apiKey || "", enabled: k.enabled !== false,
+            sort: Number(k.sort) || 0, qpm: Number(k.qpm) || 0,
+            concurrency: Number(k.concurrency) || 0 })),
+          models, enabled: this.form.enabled };
         if (this.form.id) await api.externalChannelUpdate(this.form.id, body);
         else await api.externalChannelCreate(body);
         ElementPlus.ElMessage.success("已保存");
@@ -123,8 +131,8 @@ export default {
     },
     async poolSave(m) {
       let params;
-      try { params = m.paramsText?.trim() ? JSON.parse(m.paramsText) : {}; }
-      catch { ElementPlus.ElMessage.warning("扩展参数须为 JSON 对象"); return; }
+      try { params = formToParams(m.capability, m.pf); }
+      catch (e) { ElementPlus.ElMessage.warning(e.message || "扩展参数有误"); return; }
       this.poolSaving = m.id;
       try {
         await api.modelPoolUpdate({ id: m.id, enabled: m.enabled,
@@ -213,8 +221,7 @@ export default {
       <el-tag size="small" type="info">{{ capLabel(m.capability) }}</el-tag>
       <span class="muted">顺序</span>
       <el-input-number v-model="m.order" size="small" :controls="false" style="width:70px" />
-      <el-input v-model="m.paramsText" size="small" placeholder='扩展参数 JSON，如 {"temperature":0.7}'
-                style="width:340px" :disabled="m.source==='auto'" />
+      <ParamsForm :capability="m.capability" :form="m.pf" :disabled="m.source==='auto'" />
       <el-button v-if="m.source!=='auto'" size="small" :loading="poolSaving===m.id"
                  @click="poolSave(m)">保存</el-button>
     </div>
@@ -286,14 +293,14 @@ export default {
             <div v-for="(m,i) in form.models" :key="i"
                  style="display:flex;gap:8px;margin-bottom:6px">
               <el-input v-model="m.id" placeholder="模型 id" style="width:300px" />
-              <el-select v-model="m.capability" style="width:110px">
+              <el-select v-model="m.capability" style="width:110px" @change="capChange(m)">
                 <el-option v-for="[v,label] in caps" :key="v" :value="v" :label="label" />
               </el-select>
               <el-switch v-model="m.enabled" />
               <el-input-number v-model="m.order" :controls="false" style="width:70px" placeholder="顺序" />
-              <el-input v-model="m.paramsText" placeholder='扩展参数 JSON' style="width:300px" />
               <el-button plain @click="delModel(i)">删</el-button>
             </div>
+            <div style="margin:0 0 10px 8px"><ParamsForm :capability="m.capability" :form="m.pf" /></div>
             <el-button size="small" plain @click="addModel">添加模型</el-button>
           </div>
         </el-form-item>

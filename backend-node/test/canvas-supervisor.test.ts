@@ -55,6 +55,17 @@ test("画布内层侧边栏移出渲染树且不删 React 节点", () => {
   assert.doesNotMatch(html, /MutationObserver\(kill\)/);
 });
 
+test("画布顶栏/书本/配置设置面板注入删除", () => {
+  const html = injectCanvasTheme(
+    "<html><head><title>x</title></head><body></body></html>",
+  );
+  assert.match(html, /beichen-no-canvas-chrome/);
+  assert.match(html, /header\.h-11\{display:none!important\}/);
+  assert.match(html, /button\[title="配置"\]/);
+  assert.match(html, /button\[title="提示词库"\]/);
+  assert.match(html, /div\[class\*="_settings_"\]\{display:none!important\}/);
+});
+
 import { decideHasUpdate, deployStampHead, localHead, sameCommit } from "../src/updater.js";
 
 test("版本判断：commit 对齐不误报，落后才报", () => {
