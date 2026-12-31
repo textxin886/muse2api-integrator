@@ -205,7 +205,6 @@ export function registerCoreRoutes(
       proxy_port: config.canvasProxyPort,
       internal_port: Number(upstream.port) || 17372,
       node: process.version,
-      upstream: "@basketikun/infinite-canvas@1.0.0",
       upstream_vendored: vendor.ok,
       vendor_reason: vendor.reason,
       external: healthy,
@@ -215,7 +214,6 @@ export function registerCoreRoutes(
       // 旧画布已下线（主人定版），不再给 legacy 入口
       legacy_canvas: null,
       same_origin_entry: "/create",
-      license: "MIT · Copyright (c) 2026 basketikun",
     };
   });
 

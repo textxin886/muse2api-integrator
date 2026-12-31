@@ -71,21 +71,19 @@ const GITHUB_SHIM =
   `function fix(){document.querySelectorAll('a[href*="github.com"]').forEach(function(a){a.href=REPO;a.title='北晨工作台 GitHub';});}` +
   `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true});fix();})();</script>`;
 const BRAND_SHIM =
-  `<script>(function(){function fix(){` +
+  `<script>(function(){function fix(){if(!document.body)return;` +
   `if(document.title.indexOf('无限画布')>=0)document.title=document.title.split('无限画布').join('北晨创作');` +
   `var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var n;` +
   `while(n=w.nextNode()){if(n.nodeValue&&n.nodeValue.indexOf('无限画布')>=0)` +
   `n.nodeValue=n.nodeValue.split('无限画布').join('北晨创作');}}` +
   `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,characterData:true});` +
   `document.addEventListener('DOMContentLoaded',fix);fix();})();</script>`;
-// 内层侧边栏直接删 DOM 节点（主人定版：删了，不隐藏）；
-// React 重渲染会再挂回来，MutationObserver 持续删除，主区域随之占满。
+// 内层侧边栏删除效果：移出渲染树（display:none 不占宽、不可见）。
+// 不能 el.remove() 删 React 节点：折叠/展开触发 React 重渲染时
+// removeChild 找不到节点抛 Unexpected Application Error 且不恢复。
 const SIDEBAR_SHIM =
-  `<script>(function(){function kill(){` +
-  `document.querySelectorAll('aside,[class*="sidebar"],[class*="Sidebar"]')` +
-  `.forEach(function(el){if(el.isConnected)el.remove();});}` +
-  `new MutationObserver(kill).observe(document.documentElement,{childList:true,subtree:true});` +
-  `document.addEventListener('DOMContentLoaded',kill);kill();})();</script>` +
+  `<style id="beichen-no-inner-sidebar">aside,[class*="sidebar"],[class*="Sidebar"]` +
+  `{display:none!important;width:0!important;min-width:0!important;flex:0 0 0!important}</style>` +
   `<script>window.addEventListener('message',function(e){` +
   `var d=e.data;if(!d||d.beichenNav===undefined)return;` +
   `var paths={'创作':'/create','画布':'/canvas','创作对话':'/create/history','画布历史':'/canvas'};` +

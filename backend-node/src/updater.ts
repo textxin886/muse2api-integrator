@@ -40,9 +40,28 @@ export async function localHead(root: string): Promise<string> {
   try { return (await run("git", ["rev-parse", "HEAD"], root, 15000)).trim(); } catch { return ""; }
 }
 
+/** 版本判断口径：本地 commit 与 GitHub main 对齐（相同或本地领先）即最新，
+ * 不因 Release tag 高于本地 VERSION 误报；无 commit 信息才比版本号。 */
+export function decideHasUpdate(o: {
+  current: string; latest: string; head: string; remoteHead: string;
+  behindBy?: number | null;
+}): boolean {
+  if (o.head && o.remoteHead) {
+    if (o.head === o.remoteHead) return false;
+    if (o.behindBy !== null && o.behindBy !== undefined) return o.behindBy > 0;
+    return true;
+  }
+  const vt = (v: string) => v.split(".").slice(0, 3).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+  const [a, b] = [vt(o.latest), vt(o.current)];
+  return !!o.latest && a.some((x, i) => x > b[i] && a.slice(0, i).every((y, k) => y === b[k]));
+}
+
 export async function checkUpdate(root: string) {
   let current = "";
   try { current = readFileSync(join(root, "VERSION"), "utf-8").trim(); } catch { /* 无 */ }
+  if (!current) {
+    try { current = String(JSON.parse(readFileSync(join(root, "package.json"), "utf-8"))?.version ?? ""); } catch { /* 无 */ }
+  }
   const head = await localHead(root);
   const [commitR, releaseR] = await Promise.allSettled([
     fetchRetry(`https://api.github.com/repos/${REPO}/commits/main`).then((r) => r.json()),
@@ -53,13 +72,21 @@ export async function checkUpdate(root: string) {
   const remoteHead = commitR.status === "fulfilled" ? String((commitR.value as any)?.sha ?? "") : "";
   const rel: any = releaseR.status === "fulfilled" ? releaseR.value : {};
   const latest = String(rel?.tag_name ?? "").replace(/^v/, "");
-  const vt = (v: string) => v.split(".").slice(0, 3).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
-  const [a, b] = [vt(latest), vt(current)];
-  const newerVer = !!latest && a.some((x, i) => x > b[i] && a.slice(0, i).every((y, k) => y === b[k]));
-  const newerCommit = !!head && !!remoteHead && head !== remoteHead;
+  let behindBy: number | null = null;
+  if (head && remoteHead && head !== remoteHead) {
+    try {
+      const cmp: any = await (await fetchRetry(
+        `https://api.github.com/repos/${REPO}/compare/${remoteHead}...${head}`,
+      )).json();
+      // compare 远程...本地：behind_by>0 表示本地落后远程
+      if (typeof cmp?.behind_by === "number") behindBy = cmp.behind_by;
+    } catch { /* 查不到按有更新处理 */ }
+  }
+  const hasUpdate = decideHasUpdate({ current, latest, head, remoteHead, behindBy });
+  const newerCommit = hasUpdate && !!head && !!remoteHead && head !== remoteHead;
   return {
-    ok: true, current, latest: latest || current,
-    has_update: newerVer || newerCommit,
+    ok: true, current, latest: hasUpdate ? (latest || current) : current,
+    has_update: hasUpdate,
     head: head.slice(0, 7), remote_head: remoteHead.slice(0, 7),
     url: rel?.html_url || REPO_URL,
     notes: String(rel?.body ?? (newerCommit ? "GitHub main 有新提交，可一键热更新" : "")),

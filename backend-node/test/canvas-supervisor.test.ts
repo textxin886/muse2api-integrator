@@ -43,13 +43,25 @@ test("画布 HTML 注入 https WebSocket 升级垫片（ws:// 同源改 wss://�
   assert.equal(injectCanvasTheme(html), html);
 });
 
-test("画布内层侧边栏删 DOM 节点而非 CSS 隐藏", () => {
+test("画布内层侧边栏移出渲染树且不删 React 节点", () => {
   const html = injectCanvasTheme(
     "<html><head><title>x</title></head><body></body></html>",
   );
-  assert.doesNotMatch(html, /beichen-hide-inner-sidebar/);
-  assert.doesNotMatch(html, /aside[^}]*display:none/);
-  assert.match(html, /querySelectorAll\('aside,\[class\*="sidebar"\]/);
-  assert.match(html, /el\.remove\(\)/);
-  assert.match(html, /new MutationObserver\(kill\)/);
+  // display:none 删除效果：不可见不占宽；严禁 el.remove() 删 React 节点
+  // （折叠/展开重渲染 removeChild 报错且不恢复）
+  assert.match(html, /beichen-no-inner-sidebar/);
+  assert.match(html, /aside,\[class\*="sidebar"\][^}]*display:none!important/);
+  assert.doesNotMatch(html, /el\.remove\(\)/);
+  assert.doesNotMatch(html, /MutationObserver\(kill\)/);
+});
+
+import { decideHasUpdate } from "../src/updater.js";
+
+test("版本判断：commit 对齐不误报，落后才报", () => {
+  const base = { current: "0.1.0", latest: "0.2.0", head: "abc", remoteHead: "abc" };
+  assert.equal(decideHasUpdate(base), false);
+  assert.equal(decideHasUpdate({ ...base, remoteHead: "def", behindBy: 0 }), false);
+  assert.equal(decideHasUpdate({ ...base, remoteHead: "def", behindBy: 3 }), true);
+  assert.equal(decideHasUpdate({ ...base, head: "", remoteHead: "" }), true);
+  assert.equal(decideHasUpdate({ current: "0.2.0", latest: "0.2.0", head: "", remoteHead: "" }), false);
 });
