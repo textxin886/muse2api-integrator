@@ -11,7 +11,28 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 export type Capability = "chat" | "image" | "video";
-export interface ExternalModel { id: string; capability: Capability }
+export interface ExternalModel {
+  id: string; capability: Capability;
+  enabled?: boolean; order?: number;
+  /** 扩展参数（JSON 对象）：请求时合并透传，请求指定参数优先。 */
+  params?: Record<string, unknown>;
+}
+/** 扩展参数合并：模型默认 params 打底，请求显式参数覆盖；model 字段不可被覆盖。 */
+export function mergeParams(
+  params: Record<string, unknown> | undefined,
+  explicit: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(params ?? {}), ...explicit };
+  if ("model" in explicit) out.model = explicit.model;
+  return out;
+}
+export function cleanParams(v: unknown): Record<string, unknown> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>))
+    if (k && k !== "model") out[k] = val;
+  return out;
+}
 export interface ExternalChannel {
   id: string; name: string; baseUrl: string; apiKey: string;
   models: ExternalModel[]; enabled: boolean;
@@ -70,21 +91,24 @@ export class ExternalChannels {
   /** 同能力全部可用候选（启用渠道），顺序即配置顺序。 */
   candidates(cap: Capability) {
     return this.list().filter((c) => c.enabled !== false).flatMap((c) =>
-      c.models.filter((m) => m.capability === cap)
-        .map((m) => ({ channel: c, model: m, key: extModelId(c.id, m.id) })));
+      c.models.filter((m) => m.capability === cap && m.enabled !== false)
+        .map((m) => ({ channel: c, model: m, key: extModelId(c.id, m.id) })))
+      .sort((a, b) => (a.model.order ?? 0) - (b.model.order ?? 0));
   }
   models() {
     const real = this.list().filter((c) => c.enabled !== false).flatMap((c) =>
-      c.models.map((m) => ({
+      c.models.filter((m) => m.enabled !== false).map((m) => ({
         id: extModelId(c.id, m.id), channel_id: c.id, channel_name: c.name,
-        model: m.id, capability: m.capability, auto: false,
+        model: m.id, capability: m.capability, auto: false, source: "external",
+        enabled: true, order: m.order ?? 0, params: m.params ?? {},
         label: `${c.name} · ${m.id}`,
       })));
     const autos = (["chat", "image", "video"] as Capability[])
       .filter((cap) => this.candidates(cap).length)
       .map((cap) => ({
         id: autoModelId(cap), channel_id: "auto", channel_name: "自动轮询",
-        model: "auto", capability: cap, auto: true,
+        model: "auto", capability: cap, auto: true, source: "auto",
+        enabled: true, order: -1, params: {},
         label: `自动轮询 · ${CAP_LABEL[cap]}`,
       }));
     return [...autos, ...real];
@@ -123,7 +147,7 @@ export class ExternalChannels {
     if (!p) return null;
     const channel = this.list().find((c) => c.id === p.channelId && c.enabled !== false);
     if (!channel) throw Object.assign(new Error("外部渠道不存在或已停用"), { status: 404, code: "channel_not_found" });
-    const model = channel.models.find((m) => m.id === p.modelId);
+    const model = channel.models.find((m) => m.id === p.modelId && m.enabled !== false);
     if (!model) throw Object.assign(new Error(`外部模型 ${p.modelId} 未在渠道中配置`), { status: 404, code: "model_not_found" });
     if (capability && model.capability !== capability)
       throw Object.assign(new Error(`模型 ${p.modelId} 能力为 ${model.capability}，不能用于 ${capability}`), { status: 400, code: "capability_mismatch" });
@@ -148,7 +172,10 @@ export class ExternalChannels {
       if (!["chat", "image", "video"].includes(cap))
         throw Object.assign(new Error(`模型 ${id} 能力须为 chat/image/video`), { status: 400 });
       if (!models.some((x) => x.id === id && x.capability === cap))
-        models.push({ id, capability: cap as Capability });
+        models.push({ id, capability: cap as Capability,
+          enabled: m.enabled === undefined ? true : Boolean(m.enabled),
+          order: Number.isFinite(Number(m.order)) ? Number(m.order) : 0,
+          params: cleanParams(m.params) });
     }
     if (!models.length) throw Object.assign(new Error("至少配置一个模型（id + 能力 chat/image/video）"), { status: 400 });
     const keyIn = String(input.apiKey ?? input.api_key ?? "").trim();
@@ -161,6 +188,18 @@ export class ExternalChannels {
     const next = prev ? channels.map((c) => (c.id === prev.id ? channel : c)) : [...channels, channel];
     this.save(next);
     return this.publicList().find((c) => c.id === channel.id)!;
+  }
+  /** 模型池统一更新入口：外部模型启停/轮询顺序/扩展参数。 */
+  updateModel(channelId: string, modelId: string, patch: Record<string, unknown>) {
+    const channels = this.list();
+    const ch = channels.find((c) => c.id === channelId);
+    const model = ch?.models.find((m) => m.id === modelId);
+    if (!ch || !model) throw Object.assign(new Error("模型不存在"), { status: 404 });
+    if (patch.enabled !== undefined) model.enabled = Boolean(patch.enabled);
+    if (patch.order !== undefined) model.order = Number(patch.order) || 0;
+    if (patch.params !== undefined) model.params = cleanParams(patch.params);
+    this.save(channels);
+    return model;
   }
   remove(id: string): boolean {
     const channels = this.list();

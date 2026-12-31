@@ -1,14 +1,6 @@
-/* 首页九宫格 + 面包屑：暗色，与画布深灰+橙色统一。
-   只用 hg-/wb-crumb- 前缀，不覆盖 console.css / workbench.css 既有类。 */
+/* 首页九宫格：暗色，与画布深灰+橙色统一。
+   只用 hg- 前缀，不覆盖 console.css / workbench.css 既有类。 */
 
-/* 面包屑 / 返回首页（app.js 各功能页顶部） */
-.wb-crumb{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:-4px 0 14px;
-  font-size:13px;color:var(--wb-muted)}
-.wb-crumb a{color:var(--wb-accent);cursor:pointer}
-.wb-crumb a:hover{text-decoration:underline}
-.wb-crumb .sep{color:#6b6f7a}
-.wb-crumb .cur{color:var(--wb-text);font-weight:600}
-.wb-crumb .back{margin-left:auto}
 
 /* 首页九宫格 */
 .hg{margin-bottom:20px}

@@ -737,18 +737,12 @@ public final class LocalServer {
                             saved.put(k);
                         }
                     }
-                    String agnesKey = in.optString("AGNES_API_KEY", "")
-                            .replace("\r", "").replace("\n", "").trim();
-                    if (!agnesKey.isEmpty()) {
-                        put(vals, "AGNES_API_KEY", agnesKey);
-                        saved.put("AGNES_API_KEY");
-                    }
                 }
                 store.saveSettings(vals);
                 JSONObject o = new JSONObject();
                 put(o, "ok", true);
                 put(o, "saved", saved);
-                put(o, "note", "本地模式已保存，立即生效（Agnes 通道本地暂不支持）");
+                put(o, "note", "本地模式已保存，立即生效");
                 return json(o);
             }
         }
@@ -1116,10 +1110,6 @@ public final class LocalServer {
         if (prompt.trim().isEmpty()) return err(400, "提示词为空");
         String model = body.isNull("model") ? null
                 : body.optString("model", null);
-        if ("agnes-video-2.5-flash".equals(model)) {
-            return err(400, "本地模式暂不支持 Agnes 通道，请把视频卡模型切回 "
-                    + "muse-video，或连接服务器使用");
-        }
         List<String> refs = new ArrayList<>();
         if ("video".equals(kind)) {
             String first = body.isNull("first_frame") ? ""
@@ -1201,7 +1191,6 @@ public final class LocalServer {
         SETTING_KEYS.put("MUSE2API_MEDIA_RETENTION_DAYS", "媒体保留天数(0永久)");
         SETTING_KEYS.put("CLEANUP_ENABLED", "旁聊清理开关(1/0)");
         SETTING_KEYS.put("CLEANUP_INTERVAL_HOURS", "清理间隔(小时)");
-        SETTING_KEYS.put("AGNES_PUBLIC_BASE_URL", "Agnes 公网访问地址(拼参考图)");
         SETTING_DEFAULTS.put("MUSE2API_CONCURRENCY", "4");
         SETTING_DEFAULTS.put("MUSE2API_CHAT_TIMEOUT", "300");
         SETTING_DEFAULTS.put("MUSE2API_IMAGE_TIMEOUT", "300");
@@ -1209,7 +1198,6 @@ public final class LocalServer {
         SETTING_DEFAULTS.put("MUSE2API_MEDIA_RETENTION_DAYS", "0");
         SETTING_DEFAULTS.put("CLEANUP_ENABLED", "0");
         SETTING_DEFAULTS.put("CLEANUP_INTERVAL_HOURS", "24");
-        SETTING_DEFAULTS.put("AGNES_PUBLIC_BASE_URL", "");
     }
 
     private JSONObject settingsObj() {
@@ -1224,14 +1212,6 @@ public final class LocalServer {
                     ? SETTING_DEFAULTS.get(e.getKey()) : v);
             arr.put(o);
         }
-        JSONObject agnes = new JSONObject();
-        put(agnes, "configured",
-                !saved.optString("AGNES_API_KEY", "").isEmpty());
-        put(agnes, "model", "agnes-video-2.5-flash");
-        JSONObject o = new JSONObject();
-        put(o, "settings", arr);
-        put(o, "queue", new JSONObject());
-        put(o, "agnes", agnes);
         return o;
     }
 

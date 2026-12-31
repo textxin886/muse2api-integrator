@@ -138,6 +138,9 @@ const App = {
       <button class="wb-side-item" :class="{on: page==='settings'}" @click="go('settings')">设置</button>
       <div class="wb-side-foot">
         <span class="wb-side-status" v-if="health">服务{{ health.shell==='ok' ? '运行中' : '异常' }} · 内核 {{ health.kernel }}</span>
+        <el-badge v-if="update?.has_update" is-dot type="danger">
+          <el-button size="small" type="warning" @click="updateDlg=true">有新版 v{{ update.latest }}</el-button>
+        </el-badge>
         <span class="row">
           <el-button size="small" :loading="loading" @click="refresh">刷新</el-button>
           <el-button size="small" @click="logout">退出登录</el-button>
@@ -145,24 +148,8 @@ const App = {
       </div>
     </aside>
     <main class="wb-main">
-      <header v-if="page!=='home'" class="wb-header">
-        <button v-if="page!=='home'" class="wb-home-btn" @click="go('home')" aria-label="返回首页">⌂ 首页</button>
-        <div class="wb-page-title">{{ nav.find(n=>n[0]===page)?.[2] }}</div>
-        <div class="spacer"></div>
-        <el-badge v-if="update?.has_update" is-dot type="danger">
-          <el-button size="small" type="warning" @click="updateDlg=true">有新版 v{{ update.latest }}</el-button>
-        </el-badge>
-        <el-button size="small" :loading="loading" @click="refresh">全部刷新</el-button>
-        <el-button size="small" @click="logout">退出登录</el-button>
-      </header>
       <el-alert v-if="err" :title="err" type="error" show-icon style="margin-bottom:16px" @close="err=''" />
 
-      <nav v-if="page!=='home'" class="wb-crumb" aria-label="面包屑">
-        <a href="#/" @click.prevent="go('home')">首页</a>
-        <span class="sep">/</span>
-        <span class="cur">{{ nav.find(n=>n[0]===page)?.[2] }}</span>
-        <el-button class="back" size="small" @click="go('home')">← 返回首页</el-button>
-      </nav>
 
       <home-studio v-if="page==='home'" :accounts="accounts" :health="health"
                    :summary="summary" @go="go" />

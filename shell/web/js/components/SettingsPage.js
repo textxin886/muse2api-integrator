@@ -6,7 +6,7 @@ export default {
                 revealDlg: false, revealInput: "", revealedKey: "", revealing: false,
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
                 chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false,
-                caps: CAPS, channels: [], form: null, chSaving: false,
+                caps: CAPS, channels: [], pool: [], poolSaving: "", form: null, chSaving: false,
                 testing: "", testResult: {} }),
   mounted() { this.load(); },
   methods: {
@@ -17,6 +17,9 @@ export default {
         this.settings = r.settings || []; this.queue = r.queue;
         try { this.channels = (await api.externalChannels()).channels || []; }
         catch { this.channels = []; }
+        try { this.pool = ((await api.modelPool()).models || [])
+          .map(m => ({ ...m, paramsText: JSON.stringify(m.params || {}) })); }
+        catch { this.pool = []; }
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.loading = false; }
     },
@@ -33,19 +36,26 @@ export default {
     },
     chNew() {
       this.form = { id: "", name: "", baseUrl: "", apiKey: "", enabled: true,
-        models: [{ id: "", capability: "chat" }] };
+        models: [{ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }] };
     },
     chEdit(c) {
       this.form = { id: c.id, name: c.name, baseUrl: c.baseUrl, apiKey: "",
         enabled: c.enabled !== false,
-        models: (c.models || []).map(m => ({ id: m.id, capability: m.capability })) };
-      if (!this.form.models.length) this.form.models = [{ id: "", capability: "chat" }];
+        models: (c.models || []).map(m => ({ id: m.id, capability: m.capability,
+          enabled: m.enabled !== false, order: m.order || 0,
+          paramsText: JSON.stringify(m.params || {}) })) };
+      if (!this.form.models.length) this.form.models = [{ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }];
     },
-    addModel() { this.form.models.push({ id: "", capability: "chat" }); },
+    addModel() { this.form.models.push({ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }); },
     delModel(i) { this.form.models.splice(i, 1); },
     async chSave() {
-      const models = this.form.models
-        .map(m => ({ id: m.id.trim(), capability: m.capability })).filter(m => m.id);
+      let models;
+      try {
+        models = this.form.models.filter(m => m.id.trim()).map(m => ({
+          id: m.id.trim(), capability: m.capability,
+          enabled: m.enabled !== false, order: Number(m.order) || 0,
+          params: m.paramsText?.trim() ? JSON.parse(m.paramsText) : {} }));
+      } catch { ElementPlus.ElMessage.warning("扩展参数须为 JSON 对象"); return; }
       if (!this.form.name.trim() || !this.form.baseUrl.trim() || !models.length) {
         ElementPlus.ElMessage.warning("名称、Base URL、模型必填"); return;
       }
@@ -89,6 +99,21 @@ export default {
         else ElementPlus.ElMessage.error(r.message || "连接失败");
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
       finally { this.testing = ""; }
+    },
+    async poolSave(m) {
+      let params;
+      try { params = m.paramsText?.trim() ? JSON.parse(m.paramsText) : {}; }
+      catch { ElementPlus.ElMessage.warning("扩展参数须为 JSON 对象"); return; }
+      this.poolSaving = m.id;
+      try {
+        await api.modelPoolUpdate({ id: m.id, enabled: m.enabled,
+          order: Number(m.order) || 0, params });
+        ElementPlus.ElMessage.success("已保存"); await this.load();
+      } catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.poolSaving = ""; }
+    },
+    sourceLabel(m) {
+      return m.source === "muse" ? "Muse" : m.source === "auto" ? "自动轮询" : (m.channel_name || "外部");
     },
     capLabel(cap) { return CAPS.find(c => c[0] === cap)?.[1] || cap; },
     openReveal() { this.revealInput = ""; this.revealedKey = ""; this.revealDlg = true; },
@@ -147,6 +172,22 @@ export default {
     <el-button plain @click="openChange">修改管理密码</el-button>
 
     <el-divider />
+    <h3>模型池</h3>
+    <div v-for="m in pool" :key="m.id"
+         style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <el-switch v-model="m.enabled" :disabled="m.source==='auto'" />
+      <b>{{ m.id }}</b>
+      <el-tag size="small">{{ sourceLabel(m) }}</el-tag>
+      <el-tag size="small" type="info">{{ capLabel(m.capability) }}</el-tag>
+      <span class="muted">顺序</span>
+      <el-input-number v-model="m.order" size="small" :controls="false" style="width:70px" />
+      <el-input v-model="m.paramsText" size="small" placeholder='扩展参数 JSON，如 {"temperature":0.7}'
+                style="width:340px" :disabled="m.source==='auto'" />
+      <el-button v-if="m.source!=='auto'" size="small" :loading="poolSaving===m.id"
+                 @click="poolSave(m)">保存</el-button>
+    </div>
+
+    <el-divider />
     <h3>API 渠道
       <el-button type="primary" size="small" style="margin-left:12px" @click="chNew">添加渠道</el-button>
     </h3>
@@ -183,6 +224,9 @@ export default {
               <el-select v-model="m.capability" style="width:110px">
                 <el-option v-for="[v,label] in caps" :key="v" :value="v" :label="label" />
               </el-select>
+              <el-switch v-model="m.enabled" />
+              <el-input-number v-model="m.order" :controls="false" style="width:70px" placeholder="顺序" />
+              <el-input v-model="m.paramsText" placeholder='扩展参数 JSON' style="width:300px" />
               <el-button plain @click="delModel(i)">删</el-button>
             </div>
             <el-button size="small" plain @click="addModel">添加模型</el-button>

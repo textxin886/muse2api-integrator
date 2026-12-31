@@ -15,3 +15,8 @@
 
 限制：只认 OpenAI 格式接口，非 OpenAI 视频格式的渠道视频不通；
 不走 /v1/responses 与 /v1/messages；计费在上游账号侧。
+
+
+## 统一模型池
+
+Muse 内置模型与外部 API 模型在设置页「模型池」同一列表管理：来源、能力（chat/image/video）、启停、轮询顺序、扩展参数（JSON）。扩展参数请求时合并透传，请求显式参数优先。创作台、小助理、画布、对外 `/v1/models` 同取模型池启用模型。接口：`GET /api/model-pool`、`POST /api/model-pool/update`。

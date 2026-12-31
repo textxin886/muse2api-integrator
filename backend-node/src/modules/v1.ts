@@ -63,7 +63,8 @@ import {
   type ModuleContext,
 } from "./context.js";
 import { getDb } from "../db.js";
-import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, extModelId, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, parseExtModel, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
+import { ModelPool } from "../model-pool.js";
 
 function sendErr(
   reply: FastifyReply,
@@ -441,7 +442,7 @@ export async function registerV1(
         let resp: Response;
         try {
           resp = await forwardExternal(hit.channel, path,
-            { body: JSON.stringify({ ...body, model: hit.model.id }), contentType: "application/json" });
+            { body: JSON.stringify(mergeParams(hit.model.params, { ...body, model: hit.model.id })), contentType: "application/json" });
         } catch (e) {
           extChannels.markFailure(key);
           if (auto && extChannels.hasAvailable(cap, tried)) continue;
@@ -497,10 +498,11 @@ export async function registerV1(
 
   app.get("/v1/models", { errorHandler: v1ErrorHandler() }, async (req, reply) => {
     if (!(await guardV1(mc, req, reply))) return reply;
-    const base = modelsListBody();
-    (base.data as JsonObject[]).push(...extChannels.models().map((m) => ({
-      id: m.id, object: "model", created: 0, owned_by: m.channel_name, capability: m.capability })));
-    return base;
+    const pool = new ModelPool(mc.dataDir).list(true);
+    return { object: "list", data: pool.map((m) => ({
+      id: m.id, object: "model", created: 0,
+      owned_by: m.channel_name ?? m.source, capability: m.capability,
+      source: m.source })) };
   });
 
   app.get(

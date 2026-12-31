@@ -124,6 +124,8 @@ export const api = {
   externalChannelDelete: (id) => req(`/api/external-channels/${seg(id)}`, { method: "DELETE" }),
   externalChannelTest: (body) => post("/api/external-channels/test", body),
   externalModels: () => req("/api/external-models"),
+  modelPool: (enabled) => req("/api/model-pool" + (enabled ? "?enabled=1" : "")),
+  modelPoolUpdate: (body) => post("/api/model-pool/update", body),
   externalGenerate: (body) => post("/api/external/generate", body),
   createChat: (message, role) =>
     postTask("/api/chat/single", { member: { name: "创作助理", role },

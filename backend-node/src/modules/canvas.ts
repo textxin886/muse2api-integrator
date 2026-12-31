@@ -208,8 +208,10 @@ export async function ensureCanvasChannel(
         : [];
     let externalModels: { id: string; capability: string }[] = [];
     try {
-      const { ExternalChannels } = await import("../external-channels.js");
-      externalModels = new ExternalChannels(mc.dataDir).models()
+      // 画布与创作台/小助理同取统一模型池（启用模型，含 Muse 与外部）
+      const { ModelPool } = await import("../model-pool.js");
+      externalModels = new ModelPool(mc.dataDir).list(true)
+        .filter((m) => m.source !== "muse")
         .map((m) => ({ id: m.id, capability: m.capability }));
     } catch { /* 无外部渠道不阻塞预置 */ }
     const { channels, changed } = mergeCanvasChannels(

@@ -7,11 +7,14 @@ export default {
     msgs: [], input: "", sending: false,
     memory: localStorage.getItem("wb_assistant_memory") || "",
     skills: JSON.parse(localStorage.getItem("wb_assistant_skills") || "[]"),
-    newSkill: "", model: "muse-spark", extModels: [],
+    newSkill: "", model: "muse-spark", pool: [],
   }),
   async mounted() {
-    try { this.extModels = ((await api.externalModels()).models || [])
-      .filter(m => m.capability === "chat"); } catch { /* 无 */ }
+    try { this.pool = ((await api.modelPool(true)).models || [])
+      .filter(m => m.capability === "chat");
+      if (this.pool.length && !this.pool.some(m => m.id === this.model))
+        this.model = this.pool[0].id;
+    } catch { /* 无 */ }
   },
   methods: {
     async send() {
@@ -53,8 +56,8 @@ export default {
     <div class="wb-card">
       <h3>北晨工作台小助理 <span class="muted">Agent Hub · 工具经 MCP 暴露</span>
         <el-select v-model="model" size="small" style="width:260px;margin-left:10px">
-          <el-option label="muse-spark · 自家账号池" value="muse-spark" />
-          <el-option v-for="m in extModels" :key="m.id" :label="m.label + (m.auto ? '' : ' · 外部')" :value="m.id" />
+          <el-option v-for="m in pool" :key="m.id" :label="m.label" :value="m.id" />
+          <el-option v-if="!pool.length" label="muse-spark" value="muse-spark" />
         </el-select></h3>
       <div style="max-height:420px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px 0">
         <div v-if="!msgs.length" class="muted">问我创作、画布、账号池的事，或让我帮你写提示词。</div>

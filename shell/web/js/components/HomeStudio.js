@@ -57,7 +57,7 @@ export default {
   emits: ["go"],
   data: () => ({ tab: "create", mode: "agent", model: "muse-spark",
     text: "", refs: [], busy: false, result: null, error: "",
-    media: [], modes: MODES, prompts: PROMPTS, extModels: [] }),
+    media: [], modes: MODES, prompts: PROMPTS, pool: [] }),
   computed: {
     greeting() {
       const h = new Date().getHours();
@@ -69,9 +69,9 @@ export default {
     },
     models() {
       const cap = { agent: "chat", image: "image", video: "video", audio: "chat" }[this.mode];
-      const ext = this.extModels.filter(m => m.capability === cap)
-        .map(m => [m.id, m.label + (m.auto ? "" : " · 外部")]);
-      return [...(MODELS[this.mode] || MODELS.agent), ...ext];
+      const pool = this.pool.filter(m => m.capability === cap)
+        .map(m => [m.id, m.label]);
+      return pool.length ? pool : (MODELS[this.mode] || MODELS.agent);
     },
     placeholder() {
       return { agent: "描述你想完成的任务，助理会先拆解再动手…",
@@ -87,7 +87,7 @@ export default {
     summary(s) { if (s) this.media = (s.media || []).slice(0, 8); },
   },
   async mounted() {
-    try { this.extModels = (await api.externalModels()).models || []; } catch { /* 无外部渠道 */ }
+    try { this.pool = (await api.modelPool(true)).models || []; } catch { /* 模型池拉不到用内置 */ }
     if (this.summary) { this.media = (this.summary.media || []).slice(0, 8); return; }
     try { this.media = ((await api.media()).media || []).slice(0, 8); }
     catch { /* 素材区拉不到不报错 */ }
@@ -95,7 +95,7 @@ export default {
   methods: {
     setMode(m) {
       this.mode = m;
-      this.model = (MODELS[m] || MODELS.agent)[0][0];
+      this.model = this.models[0]?.[0] || (MODELS[m] || MODELS.agent)[0][0];
     },
     openCanvas() { location.href = "/canvas-pro"; },
     usePrompt(p) {

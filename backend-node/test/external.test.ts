@@ -169,6 +169,49 @@ test("测试连接 + 多渠道自动轮询失败换下一个 + 冷却恢复", as
   assert.equal(del2.statusCode, 200);
 });
 
+test("统一模型池：Muse+外部同表，扩展参数合并、启停与顺序", async () => {
+  const pool = await app.inject({ url: "/api/model-pool", headers: { cookie } });
+  const models = pool.json().models;
+  assert.ok(models.some((m: { id: string; source: string }) =>
+    m.id === "muse-spark" && m.source === "muse"));
+  assert.ok(models.some((m: { id: string; source: string }) =>
+    m.id === ext("qwen-plus") && m.source === "external"));
+  // 扩展参数 + 顺序
+  const up = await app.inject({ method: "POST", url: "/api/model-pool/update",
+    headers: { cookie }, payload: { id: ext("qwen-plus"), order: 5,
+      params: { temperature: 0.7, seed: 42 } } });
+  assert.equal(up.statusCode, 200, up.body);
+  assert.equal(up.json().model.order, 5);
+  // generate 合并 params，请求显式参数优先
+  seen.length = 0;
+  const g = await app.inject({ method: "POST", url: "/api/external/generate",
+    headers: { cookie }, payload: { kind: "chat", model: ext("qwen-plus"),
+      prompt: "hi", params: { temperature: 0.1 } } });
+  assert.equal(g.statusCode, 200, g.body);
+  const sent = seen.find((x) => x.includes("/v1/chat/completions")) ?? "";
+  assert.match(sent, /"temperature":0\.1/);
+  assert.match(sent, /"seed":42/);
+  // /v1 合并 params
+  seen.length = 0;
+  await v1("/v1/chat/completions", { model: ext("qwen-plus"),
+    messages: [{ role: "user", content: "hi" }] });
+  assert.match(seen.join("\n"), /"temperature":0\.7/);
+  // Muse 模型也可配扩展参数并停用
+  await app.inject({ method: "POST", url: "/api/model-pool/update",
+    headers: { cookie }, payload: { id: "muse-image", enabled: false,
+      params: { size: "1024x1024" } } });
+  const enabled = await app.inject({ url: "/api/model-pool?enabled=1",
+    headers: { cookie } });
+  assert.ok(!enabled.json().models.some((m: { id: string }) => m.id === "muse-image"));
+  const all = await app.inject({ url: "/api/model-pool", headers: { cookie } });
+  const img = all.json().models.find((m: { id: string }) => m.id === "muse-image");
+  assert.equal(img.enabled, false);
+  assert.equal(img.params.size, "1024x1024");
+  // 恢复，避免影响后续
+  await app.inject({ method: "POST", url: "/api/model-pool/update",
+    headers: { cookie }, payload: { id: "muse-image", enabled: true } });
+});
+
 test("能力不匹配与删渠道", async () => {
   const bad = await v1("/v1/chat/completions", { model: ext("qwen-image"), messages: [{ role: "user", content: "hi" }] });
   assert.equal(bad.statusCode, 400);

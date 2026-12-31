@@ -30,7 +30,8 @@ import { basename, extname, join, resolve, sep } from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
-import { ExternalChannels, forwardExternal, isAutoModel, extModelId, type Capability } from "../external-channels.js";
+import { ExternalChannels, forwardExternal, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
+import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
 import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
@@ -362,6 +363,21 @@ export function registerCoreRoutes(
     }
   });
   app.get("/api/external-models", async () => ({ models: extChannels.models() }));
+  // ---- 统一模型池：Muse + 外部 API 同一列表（来源/能力/启停/轮询顺序/扩展参数） ----
+  const modelPool = new ModelPool(config.dataDir);
+  app.get("/api/model-pool", async (req) => ({
+    models: modelPool.list(String((req.query as JsonObject)?.enabled ?? "") === "1"),
+  }));
+  app.post("/api/model-pool/update", async (req) => {
+    const b = bodyOf(req);
+    let params: unknown = b.params;
+    if (typeof params === "string") {
+      try { params = params.trim() ? JSON.parse(params) : {}; }
+      catch { throw new HttpError(400, "扩展参数须为 JSON 对象"); }
+    }
+    return { ok: true, model: modelPool.update(String(b.id ?? ""),
+      { enabled: b.enabled, order: b.order, params }) };
+  });
   // 工作台聊天/生图/生视频选外部模型时走这里，后端带钥转发并归一结果
   app.post("/api/external/generate", async (req) => {
     const b = bodyOf(req);
@@ -371,15 +387,19 @@ export function registerCoreRoutes(
     const prompt = String(b.prompt ?? b.message ?? "").trim();
     if (!prompt) throw new HttpError(400, "prompt 不能为空");
     const refs = Array.isArray(b.refs) ? (b.refs as string[]).filter(Boolean) : [];
-    const payloadOf = (modelId: string): JsonObject => {
-      if (cap === "chat") return { model: modelId, messages: [
+    const payloadOf = (modelId: string, params: Record<string, unknown> = {}): JsonObject => {
+      const explicit = (b.params && typeof b.params === "object" && !Array.isArray(b.params))
+        ? b.params as JsonObject : {};
+      if (cap === "chat") return mergeParams(params, { ...explicit, model: modelId, messages: [
         ...(b.role ? [{ role: "system", content: String(b.role) }] : []),
-        { role: "user", content: prompt }], stream: false };
+        { role: "user", content: prompt }], stream: false }) as JsonObject;
       if (cap === "image") {
-        return { model: modelId, prompt, n: 1, ...(b.size ? { size: b.size } : {}),
-          ...(refs.length ? { image: refs.length === 1 ? refs[0] : refs } : {}) }; }
-      return { model: modelId, prompt, ...(b.seconds ? { seconds: b.seconds } : {}),
-        ...(refs[0] ? { first_frame: refs[0], input_reference: refs[0] } : {}) };
+        return mergeParams(params, { ...explicit, model: modelId, prompt, n: 1,
+          ...(b.size ? { size: b.size } : {}),
+          ...(refs.length ? { image: refs.length === 1 ? refs[0] : refs } : {}) }) as JsonObject; }
+      return mergeParams(params, { ...explicit, model: modelId, prompt,
+        ...(b.seconds ? { seconds: b.seconds } : {}),
+        ...(refs[0] ? { first_frame: refs[0], input_reference: refs[0] } : {}) }) as JsonObject;
     };
     // 自动：同能力轮询，失败换下一个；指定模型直达
     const tried = new Set<string>();
@@ -399,7 +419,7 @@ export function registerCoreRoutes(
       try {
         resp = await forwardExternal(channel,
           cap === "chat" ? "/chat/completions" : cap === "image" ? "/images/generations" : "/videos",
-          { body: JSON.stringify(payloadOf(model.id)), contentType: "application/json" });
+          { body: JSON.stringify(payloadOf(model.id, (model as { params?: Record<string, unknown> }).params)), contentType: "application/json" });
       } catch (e) {
         extChannels.markFailure(key);
         if (auto && extChannels.hasAvailable(cap as Capability, tried)) continue;
