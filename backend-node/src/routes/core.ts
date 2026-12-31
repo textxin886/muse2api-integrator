@@ -34,6 +34,7 @@ import { ExternalChannels, forwardExternal, isAutoModel, extModelId, mergeParams
 import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
 import { checkUpdate, applyUpdate } from "../updater.js";
+import { buildVersion, rewriteModuleImports, stampIndexHtml } from "../asset-version.js";
 import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
 import {
@@ -894,31 +895,16 @@ const NO_STORE_EXT = new Set([
   ".woff", ".woff2", ".html",
 ]);
 
-function assetVersion(webDir: string): string {
-  const h = createHash("sha256");
-  const walk = (dir: string): void => {
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(dir).sort();
-    } catch {
-      return;
-    }
-    for (const name of entries) {
-      const p = join(dir, name);
-      let st;
-      try {
-        st = statSync(p);
-      } catch {
-        continue;
-      }
-      if (st.isDirectory()) walk(p);
-      else if ([".js", ".css", ".html"].includes(extname(name))) {
-        h.update(`${p.slice(webDir.length)}:${st.size}:${Math.floor(st.mtimeMs / 1000)}`);
-      }
-    }
-  };
-  walk(webDir);
-  return h.digest("hex").slice(0, 12);
+// 构建号进程内缓存：部署/热更新都会重启进程，重启即换新戳。
+const buildVerCache = new Map<string, string>();
+function assetVersion(ctx: CoreContext): string {
+  const key = ctx.config.rootDir + "|" + ctx.config.webDir;
+  let ver = buildVerCache.get(key);
+  if (!ver) {
+    ver = buildVersion(ctx.config.rootDir, ctx.config.webDir);
+    buildVerCache.set(key, ver);
+  }
+  return ver;
 }
 
 // 压缩缓存：vendor 大文件同步 brotli 默认最高质量单请求可达十余秒且阻塞
@@ -983,11 +969,9 @@ function sendIndex(
   if (!existsSync(indexFile)) {
     return reply.code(500).send({ detail: "工作台入口页缺失" });
   }
-  const ver = assetVersion(ctx.config.webDir);
-  const html = readFileSync(indexFile, "utf-8").replace(
-    /((?:href|src)="(?:css|js)\/[^"?]+\.(?:css|js))"/g,
-    `$1?v=${ver}"`,
-  );
+  const ver = assetVersion(ctx);
+  reply.header("x-beichen-build", ver);
+  const html = stampIndexHtml(readFileSync(indexFile, "utf-8"), ver);
   return sendBuffer(
     req,
     reply,
@@ -1018,7 +1002,13 @@ function serveStaticFile(
   if (file !== webDir && !file.startsWith(webDir + sep)) return false;
   if (!existsSync(file) || !statSync(file).isFile()) return false;
   const ext = extname(file).toLowerCase();
-  const body = readFileSync(file);
+  let body = readFileSync(file);
+  // 子模块 import 加部署戳 query，浏览器不再缓存旧 ApiDocs.js 等模块
+  if (ext === ".js" && !decoded.startsWith("/vendor/")) {
+    const ver = assetVersion(ctx);
+    reply.header("x-beichen-build", ver);
+    body = Buffer.from(rewriteModuleImports(body.toString("utf-8"), ver));
+  }
   sendBuffer(
     req,
     reply,

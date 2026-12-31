@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import ParamsForm from "./ParamsForm.js";
 import { paramsToForm, formToParams } from "../params-form.js";
+import { channelTestState } from "../channel-test.js";
 const CAPS = [["chat", "聊天"], ["image", "生图"], ["video", "生视频"]];
 export default {
   name: "SettingsPage",
@@ -114,7 +115,12 @@ export default {
         ElementPlus.ElMessage.success("已删除"); await this.load();
       } catch (e) { ElementPlus.ElMessage.error(e.message); }
     },
+    formTestState() { return channelTestState(this.form); },
     async chTest(target) {
+      if (target === this.form) {
+        const st = channelTestState(target);
+        if (!st.ready) { ElementPlus.ElMessage.warning(st.hint); return; }
+      }
       const key = target.id || "form";
       this.testing = key;
       try {
@@ -290,8 +296,8 @@ export default {
         </el-form-item>
         <el-form-item label="模型">
           <div>
-            <div v-for="(m,i) in form.models" :key="i"
-                 style="display:flex;gap:8px;margin-bottom:6px">
+            <div v-for="(m,i) in form.models" :key="i">
+            <div style="display:flex;gap:8px;margin-bottom:6px">
               <el-input v-model="m.id" placeholder="模型 id" style="width:300px" />
               <el-select v-model="m.capability" style="width:110px" @change="capChange(m)">
                 <el-option v-for="[v,label] in caps" :key="v" :value="v" :label="label" />
@@ -301,6 +307,7 @@ export default {
               <el-button plain @click="delModel(i)">删</el-button>
             </div>
             <div style="margin:0 0 10px 8px"><ParamsForm :capability="m.capability" :form="m.pf" /></div>
+            </div>
             <el-button size="small" plain @click="addModel">添加模型</el-button>
           </div>
         </el-form-item>
@@ -308,7 +315,10 @@ export default {
       </el-form>
       <el-button type="primary" :loading="chSaving" @click="chSave">
         {{ form.id ? "保存渠道" : "添加渠道" }}</el-button>
-      <el-button :loading="testing==='form' || testing===form.id" @click="chTest(form)">测试连接</el-button>
+      <el-button :loading="testing!=='' && (testing==='form' || testing===form.id)"
+                 :disabled="!formTestState().ready" :title="formTestState().hint"
+                 @click="chTest(form)">测试连接</el-button>
+      <span v-if="!formTestState().ready" class="muted" style="margin-left:8px">{{ formTestState().hint }}</span>
       <el-button @click="form=null">取消</el-button>
     </template>
 
