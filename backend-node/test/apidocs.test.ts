@@ -40,3 +40,14 @@ test("二级侧栏点选只显示该端点, 不依赖滚动位置", () => {
   assert.ok(src.includes('v-if="!cur"'), "选中时隐藏文档头/错误码");
   assert.ok(src.includes("showAll"), "全部文档入口恢复全量");
 });
+
+test("设置页同步API与密钥说明/小眼睛/重置后果", () => {
+  const s = readFileSync(new URL("../../shell/web/js/components/SettingsPage.js", import.meta.url), "utf8");
+  for (const t of ["同步 API 与密钥", "同步服务地址", "同步 API Key", "HTTPS 加密传输",
+    "只存加盐哈希", "旧密钥立即失效", "远程部署不能在线重置", "右侧小眼睛"])
+    assert.ok(s.includes(t), `缺文案: ${t}`);
+  // 查看/重置出的密钥默认隐藏+小眼睛显隐, 密码框同理
+  assert.ok(s.includes('v-model="revealedKey" type="password" show-password'));
+  assert.ok(s.includes('v-model="newKey" type="password" show-password'));
+  assert.ok((s.match(/show-password/g) || []).length >= 6);
+});

@@ -13,7 +13,7 @@ export default {
                 chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false,
                 caps: CAPS, channels: [], pool: [], poolSaving: "", form: null, chSaving: false,
                 testing: "", testResult: {}, upd: null, updChecking: false, updApplying: false, capTab: "all",
-                fetchedModels: [], fetchingModels: false, pickedModels: [] }),
+                fetchedModels: [], fetchingModels: false, pickedModels: [], origin: location.origin }),
   mounted() { this.load(); },
   methods: {
     async checkUpd() { this.updChecking = true;
@@ -191,6 +191,10 @@ export default {
       return m.source === "muse" ? "Muse" : m.source === "auto" ? "自动轮询" : (m.channel_name || "外部");
     },
     capLabel(cap) { return CAPS.find(c => c[0] === cap)?.[1] || cap; },
+    async copyOrigin() {
+      try { await navigator.clipboard.writeText(this.origin); ElementPlus.ElMessage.success("服务地址已复制"); }
+      catch { ElementPlus.ElMessage.warning("复制失败，请手动选中复制"); }
+    },
     openReveal() { this.revealInput = ""; this.revealedKey = ""; this.revealDlg = true; },
     async reveal() {
       this.revealing = true;
@@ -253,9 +257,30 @@ export default {
     </el-form>
     <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
     <el-button :loading="loading" @click="load">重新读取</el-button>
+
+    <el-divider />
+    <h3>同步 API 与密钥</h3>
+    <p class="muted" style="line-height:1.8;max-width:760px">
+      登录器 exe 同步账号、以及外部程序调用 /v1 接口，用的都是同一套：
+      <b>服务地址</b>填下面这个，<b>API Key</b> 填管理密钥（不是登录工作台的管理密码，两者别混）。
+      同步时密钥随请求经 HTTPS 加密传输；服务端不回显密钥，查看前必须先输管理密码验证，
+      管理密码在服务端只存加盐哈希、不存明文。渠道 API Key 同样只存服务端、页面只写不回显。
+      密钥等同管理员权限，不要发给别人。</p>
+    <el-form label-width="200px">
+      <el-form-item label="同步服务地址">
+        <el-input v-model="origin" readonly style="max-width:420px" />
+        <el-button style="margin-left:8px" @click="copyOrigin">复制</el-button>
+      </el-form-item>
+      <el-form-item label="同步 API Key">
+        <span class="muted">即管理密钥，默认隐藏。点「查看」输管理密码后显示，输入框右侧小眼睛可切换显隐。</span>
+      </el-form-item>
+    </el-form>
     <el-button type="warning" plain @click="openReveal">查看管理密钥</el-button>
     <el-button type="danger" plain @click="openReset">重置管理密钥</el-button>
     <el-button plain @click="openChange">修改管理密码</el-button>
+    <p class="muted" style="line-height:1.8;max-width:760px">
+      重置管理密钥：生成新密钥，重启服务后旧密钥立即失效，登录器和所有调用 /v1 的程序都要换新密钥；
+      远程部署不能在线重置，需改服务器 .env 后重启。修改管理密码只影响登录工作台和查看密钥，不影响同步与 API 调用。</p>
 
     <el-divider />
     <h3>模型池</h3>
@@ -320,10 +345,11 @@ export default {
       @update:picked-models="pickedModels = $event"
       @save="chSave" @test="chTest(form)" @cancel="form = null" />
 
-    <el-dialog v-model="revealDlg" title="查看管理密钥" width="min(520px, 94vw)">
-      <el-input v-model="revealInput" type="password" show-password
-        placeholder="管理密码" @keyup.enter="reveal" />
-      <el-input v-if="revealedKey" v-model="revealedKey" readonly style="margin-top:12px" />
+    <el-dialog v-model="revealDlg" title="查看管理密钥（同步 API Key）" width="min(520px, 94vw)">
+      <p class="muted" style="line-height:1.7">这是登录器同步和 /v1 调用用的 API Key。先输管理密码验证（右侧小眼睛切换显隐），验证通过才显示；显示后同样可用小眼睛隐藏。</p>
+      <el-input v-model="revealInput" type="password" show-password autocomplete="current-password"
+        placeholder="请输入管理密码" @keyup.enter="reveal" />
+      <el-input v-if="revealedKey" v-model="revealedKey" type="password" show-password readonly style="margin-top:12px" />
       <template #footer>
         <el-button @click="revealDlg = false">关闭</el-button>
         <el-button v-if="revealedKey" @click="copyKey">复制密钥</el-button>
@@ -331,9 +357,10 @@ export default {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="resetDlg" title="重置管理密钥" width="min(520px, 94vw)">
+    <el-dialog v-model="resetDlg" title="重置管理密钥（同步 API Key）" width="min(520px, 94vw)">
+      <p class="muted" style="line-height:1.7">重置后生成新密钥，重启服务后旧密钥立即失效：登录器同步、/v1 调用都要换成新密钥，没换的会报密钥不正确。远程部署不能在线重置，需改服务器 .env 的 MUSE2API_KEY 后重启。确认无误再输入 RESET。</p>
       <el-input v-if="!newKey" v-model="resetInput" placeholder="输入 RESET 确认重置" @keyup.enter="resetKey" />
-      <el-input v-if="newKey" v-model="newKey" readonly />
+      <el-input v-if="newKey" v-model="newKey" type="password" show-password readonly />
       <template #footer>
         <el-button @click="resetDlg = false">关闭</el-button>
         <el-button v-if="newKey" @click="copyNewKey">复制新密钥</el-button>
@@ -342,13 +369,14 @@ export default {
     </el-dialog>
 
     <el-dialog v-model="chgDlg" title="修改管理密码" width="min(520px, 94vw)">
+      <p class="muted" style="line-height:1.7">管理密码只用于登录工作台和查看管理密钥，服务端只存加盐哈希。改密码不影响同步 API Key，登录器和 /v1 调用不用改。每个输入框右侧小眼睛可切换显隐。</p>
       <el-form label-width="90px">
         <el-form-item label="原密码">
-          <el-input v-model="chgOld" type="password" show-password /></el-form-item>
+          <el-input v-model="chgOld" type="password" show-password autocomplete="current-password" placeholder="请输入原密码" /></el-form-item>
         <el-form-item label="新密码">
-          <el-input v-model="chgNew" type="password" show-password /></el-form-item>
+          <el-input v-model="chgNew" type="password" show-password autocomplete="new-password" placeholder="请输入新密码" /></el-form-item>
         <el-form-item label="确认新密码">
-          <el-input v-model="chgNew2" type="password" show-password @keyup.enter="changePw" /></el-form-item>
+          <el-input v-model="chgNew2" type="password" show-password autocomplete="new-password" placeholder="再输一次新密码" @keyup.enter="changePw" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="chgDlg = false">取消</el-button>
