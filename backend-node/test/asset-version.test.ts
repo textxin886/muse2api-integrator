@@ -46,29 +46,8 @@ test("index 注入构建号: 入口 query + meta + window 标记可确认新版"
   assert.ok(out.includes(`window.__BEICHEN_BUILD__="abc1234"`));
 });
 
-test("zip 抽登录器条目: stored/deflate 都能抽", async () => {
-  const { extractZipEntry } = await import("../src/login-download.js");
-  const { deflateRawSync } = await import("node:zlib");
-  const mk = (method: number, data: Buffer) => {
-    const name = Buffer.from("Muse账号登录器.exe");
-    const comp = method === 8 ? deflateRawSync(data) : data;
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(name.length, 26);
-    const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(method, 10);
-    central.writeUInt32LE(comp.length, 20); central.writeUInt32LE(data.length, 24);
-    central.writeUInt16LE(name.length, 28);
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8);
-    eocd.writeUInt16LE(1, 10);
-    eocd.writeUInt32LE(46 + name.length, 12);
-    eocd.writeUInt32LE(30 + name.length + comp.length, 16);
-    return Buffer.concat([local, name, comp, central, name, eocd]);
-  };
-  const exe = Buffer.from("MZ-fake-exe-bytes");
-  assert.deepEqual(extractZipEntry(mk(0, exe), "Muse账号登录器.exe"), exe);
-  assert.deepEqual(extractZipEntry(mk(8, exe), "Muse账号登录器.exe"), exe);
-  assert.equal(extractZipEntry(mk(0, exe), "不存在.exe"), null);
+test("登录器下载直链 GitHub Release 最新资产", async () => {
+  const { LOGIN_DOWNLOAD_URL } = await import("../src/login-download.js");
+  assert.equal(LOGIN_DOWNLOAD_URL,
+    "https://github.com/textxin886/muse2api-integrator/releases/latest/download/muse-account-login.exe");
 });

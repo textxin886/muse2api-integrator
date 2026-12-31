@@ -134,21 +134,12 @@ export const api = {
   consoleTask: (id) => req(`/api/console/tasks/${seg(id)}`),
 };
 
-export async function downloadLogin() {
-  // 已登录工作台即可下载，不再单独输密钥
-  let r;
-  try {
-    r = await fetch("/api/downloads/account-login",
-      { credentials: "same-origin" });
-  } catch { throw new Error("网络连接失败，下载未开始"); }
-  if (!r.ok)
-    throw new Error(`下载失败（HTTP ${r.status}），请确认已登录且文件存在`);
+export function downloadLogin() {
+  // 直链 GitHub Release 最新资产，更新只发 Release 不改代码
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(await r.blob());
-  a.download = "Muse账号登录器.exe";
+  a.href = "https://github.com/textxin886/muse2api-integrator/releases/latest/download/muse-account-login.exe";
+  a.rel = "noopener";
   document.body.appendChild(a); a.click(); a.remove();
-  // 立刻 revoke 会让部分浏览器取消下载，延后释放
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 
 export const fmtTime = fmtDateTime; // 全站统一东八区，见 utils/time.js

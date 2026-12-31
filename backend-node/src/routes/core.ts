@@ -34,7 +34,7 @@ import { ExternalChannels, channelKeys, forwardExternal, isAutoModel, extModelId
 import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
 import { checkUpdate, applyUpdate, deployStampHead } from "../updater.js";
-import { LOGIN_EXE_NAME, loginExeBytes } from "../login-download.js";
+import { LOGIN_DOWNLOAD_URL } from "../login-download.js";
 import { buildVersion, rewriteModuleImports, stampIndexHtml } from "../asset-version.js";
 import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
@@ -529,16 +529,11 @@ export function registerCoreRoutes(
   app.post("/api/cleanup/run", async () => ({
     ok: true, cleaned: 0, note: "Node 版未启用旁聊自动清理，未删除任何内容",
   }));
+  // 登录器下载直链 GitHub Release 最新资产，服务器不缓存转发
   app.get("/api/downloads/account-login", async (req, reply) => {
     if (!auth.authedOrKey(req.headers))
       throw new HttpError(401, "请先登录工作台再下载登录器");
-    const exe = await loginExeBytes(config.rootDir, config.dataDir);
-    return reply
-      .type("application/octet-stream")
-      .header("content-length", String(exe.length))
-      .header("content-disposition",
-        `attachment; filename="muse-account-login.exe"; filename*=UTF-8''${encodeURIComponent(LOGIN_EXE_NAME)}`)
-      .send(exe);
+    return reply.redirect(LOGIN_DOWNLOAD_URL, 302);
   });
   app.get("/api/update/check", async () => checkUpdate(config.rootDir));
   app.post("/api/update/apply", async () => applyUpdate(config.rootDir));

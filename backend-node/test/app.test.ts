@@ -336,19 +336,12 @@ test("history 路由深链刷新回首页（/accounts 等不带井号）", async
   }
 });
 
-test("登录器 exe 下载：未登录 401，带密钥下本地 exe 不再 501", async () => {
+test("登录器下载直链 GitHub Release 最新资产（302，不经服务器缓存）", async () => {
   const no = await app.inject({ method: "GET", url: "/api/downloads/account-login" });
   assert.equal(no.statusCode, 401);
-  mkdirSync(join(dataDir, "downloads"), { recursive: true });
-  writeFileSync(join(dataDir, "downloads", "Muse账号登录器.exe"), "MZ-fake");
-  // 缓存版本标记与当前 VERSION 对齐才算有效缓存（过期会去 Release 重取）
-  const ver = readFileSync(join(process.cwd(), "..", "VERSION"), "utf-8").trim();
-  writeFileSync(join(dataDir, "downloads", ".login-exe-tag"), "v" + ver);
-  const r = await app.inject({
-    method: "GET", url: "/api/downloads/account-login",
-    headers: { cookie: sessionCookie },
-  });
-  assert.equal(r.statusCode, 200);
-  assert.equal(r.body, "MZ-fake");
-  assert.match(String(r.headers["content-disposition"]), /attachment/);
+  const r = await app.inject({ method: "GET", url: "/api/downloads/account-login",
+    headers: { cookie: sessionCookie } });
+  assert.equal(r.statusCode, 302);
+  assert.equal(r.headers.location,
+    "https://github.com/textxin886/muse2api-integrator/releases/latest/download/muse-account-login.exe");
 });
