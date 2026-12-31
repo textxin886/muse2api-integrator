@@ -1,0 +1,126 @@
+/** GitHub 热更新：查 main/Release、服务器 git 拉取构建重启、exe 下载替换。
+ * 保留 .env/data/vendor（git 不跟踪）；失败回滚到更新前 commit 并如实报错。 */
+import { execFile, spawn } from "node:child_process";
+import { createWriteStream, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+
+export const REPO = "textxin886/muse2api-integrator";
+export const REPO_URL = `https://github.com/${REPO}`;
+
+async function fetchRetry(url: string, tries = 3): Promise<Response> {
+  let err: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, {
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "beichen-workbench" },
+        signal: AbortSignal.timeout(15000),
+        redirect: "follow",
+      });
+      if (r.ok) return r;
+      err = new Error(`GitHub 返回 ${r.status}`);
+    } catch (e) { err = e; }
+    await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
+  }
+  throw new Error(`连不上 GitHub（重试 ${tries} 次）：${(err as Error)?.message ?? err}`);
+}
+
+function run(cmd: string, args: string[], cwd: string, timeout = 300000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024 }, (e, out, errOut) => {
+      if (e) reject(new Error(`${cmd} ${args.join(" ")} 失败：${String(errOut || e.message).slice(-600)}`));
+      else resolve(String(out));
+    });
+  });
+}
+
+export async function localHead(root: string): Promise<string> {
+  if (!existsSync(join(root, ".git"))) return "";
+  try { return (await run("git", ["rev-parse", "HEAD"], root, 15000)).trim(); } catch { return ""; }
+}
+
+export async function checkUpdate(root: string) {
+  let current = "";
+  try { current = readFileSync(join(root, "VERSION"), "utf-8").trim(); } catch { /* 无 */ }
+  const head = await localHead(root);
+  const [commitR, releaseR] = await Promise.allSettled([
+    fetchRetry(`https://api.github.com/repos/${REPO}/commits/main`).then((r) => r.json()),
+    fetchRetry(`https://api.github.com/repos/${REPO}/releases/latest`).then((r) => r.json()),
+  ]);
+  if (commitR.status === "rejected" && releaseR.status === "rejected")
+    throw commitR.reason;
+  const remoteHead = commitR.status === "fulfilled" ? String((commitR.value as any)?.sha ?? "") : "";
+  const rel: any = releaseR.status === "fulfilled" ? releaseR.value : {};
+  const latest = String(rel?.tag_name ?? "").replace(/^v/, "");
+  const vt = (v: string) => v.split(".").slice(0, 3).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+  const [a, b] = [vt(latest), vt(current)];
+  const newerVer = !!latest && a.some((x, i) => x > b[i] && a.slice(0, i).every((y, k) => y === b[k]));
+  const newerCommit = !!head && !!remoteHead && head !== remoteHead;
+  return {
+    ok: true, current, latest: latest || current,
+    has_update: newerVer || newerCommit,
+    head: head.slice(0, 7), remote_head: remoteHead.slice(0, 7),
+    url: rel?.html_url || REPO_URL,
+    notes: String(rel?.body ?? (newerCommit ? "GitHub main 有新提交，可一键热更新" : "")),
+    published_at: rel?.published_at ?? null,
+    mode: existsSync(join(root, ".git")) ? "git" : "release",
+  };
+}
+
+export async function applyUpdate(root: string): Promise<{ ok: true; message: string }> {
+  if (existsSync(join(root, ".git"))) {
+    const prev = await localHead(root);
+    let pulled = false;
+    let lastErr: unknown;
+    for (let i = 0; i < 3 && !pulled; i++) {
+      try {
+        await run("git", ["-c", "http.version=HTTP/1.1", "pull", "--ff-only"], root, 180000);
+        pulled = true;
+      } catch (e) { lastErr = e; await new Promise((r) => setTimeout(r, 2000 * (i + 1))); }
+    }
+    if (!pulled) throw new Error(`拉取失败（重试 3 次，代码未动）：${(lastErr as Error).message}`);
+    try {
+      const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+      await run(npm, ["--prefix", "backend-node", "ci", "--silent"], root);
+      await run(npm, ["--prefix", "backend-node", "run", "build"], root);
+    } catch (e) {
+      if (prev) {
+        await run("git", ["reset", "--hard", prev], root, 60000).catch(() => "");
+        const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+        await run(npm, ["--prefix", "backend-node", "run", "build"], root).catch(() => "");
+      }
+      throw new Error(`构建失败已回滚到更新前版本：${(e as Error).message}`);
+    }
+    scheduleRestart(root);
+    return { ok: true, message: "更新完成，服务重启中，约 10 秒后刷新页面" };
+  }
+  // exe/绿色包：下载 Release 里的 exe 资产为 .exe.new，重启时 launcher 换上
+  const rel: any = await (await fetchRetry(`https://api.github.com/repos/${REPO}/releases/latest`)).json();
+  const asset = (rel?.assets ?? []).find((x: any) => /\.exe$/i.test(x?.name ?? ""));
+  if (!asset?.browser_download_url) throw new Error("最新 Release 里没有 exe 资产，无法自动更新");
+  const dst = join(root, `${asset.name}.new`);
+  const r = await fetchRetry(asset.browser_download_url);
+  if (!r.body) throw new Error("下载更新包失败：响应为空");
+  await pipeline(Readable.fromWeb(r.body as any), createWriteStream(dst));
+  scheduleRestart(root);
+  return { ok: true, message: `新版 ${asset.name} 已下载，重启后自动换上` };
+}
+
+function scheduleRestart(root: string) {
+  // 宝塔面板形态：用面板脚本重启；否则退出码 75 由 launcher 拉起新版
+  const panelScript = "/www/server/nodejs/vhost/scripts/muse2api.sh";
+  setTimeout(() => {
+    if (existsSync(panelScript)) {
+      const child = spawn("bash", ["-c",
+        `sleep 2; P=$(cat /www/server/nodejs/vhost/pids/muse2api.pid 2>/dev/null); ` +
+        `[ -n "$P" ] && kill $P 2>/dev/null; sleep 4; ` +
+        `su -s /bin/bash www -c "bash ${panelScript}"`],
+        { detached: true, stdio: "ignore" });
+      child.unref();
+    } else {
+      process.exit(75);
+    }
+  }, 800);
+  void root;
+}

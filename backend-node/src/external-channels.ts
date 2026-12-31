@@ -33,9 +33,55 @@ export function cleanParams(v: unknown): Record<string, unknown> {
     if (k && k !== "model") out[k] = val;
   return out;
 }
+/** Key 池一行（搬晚星 llm-config 逻辑）：多 key 轮询、启停、排序、QPM、并发。 */
+export interface ChannelKey {
+  id: string; name: string; apiKey: string;
+  enabled: boolean; sort: number; qpm: number; concurrency: number;
+}
 export interface ExternalChannel {
   id: string; name: string; baseUrl: string; apiKey: string;
+  keys?: ChannelKey[];
   models: ExternalModel[]; enabled: boolean;
+}
+/** 旧单 key 数据迁移为 key 池首行，兼容现有 external-channels.json。 */
+export function channelKeys(c: ExternalChannel): ChannelKey[] {
+  if (c.keys?.length) return [...c.keys].sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0));
+  return c.apiKey ? [{ id: "k_legacy", name: "默认", apiKey: c.apiKey,
+    enabled: true, sort: 0, qpm: 0, concurrency: 0 }] : [];
+}
+const KEY_RR = new Map<string, number>();
+const KEY_COOL = new Map<string, number>();
+const KEY_QPM = new Map<string, number[]>();
+const KEY_INFLIGHT = new Map<string, number>();
+/** Key 池轮询取钥：轮换、跳过停用/冷却/QPM 满/并发满。 */
+export function pickChannelKey(c: ExternalChannel, exclude = new Set<string>()): ChannelKey | null {
+  const all = channelKeys(c).filter((k) => k.enabled !== false && k.apiKey && !exclude.has(k.id));
+  if (!all.length) return null;
+  const now = Date.now();
+  const start = (KEY_RR.get(c.id) ?? 0) % all.length;
+  for (let i = 0; i < all.length; i++) {
+    const k = all[(start + i) % all.length];
+    const id = `${c.id}:${k.id}`;
+    if ((KEY_COOL.get(id) ?? 0) > now) continue;
+    if (k.qpm > 0) {
+      const hits = (KEY_QPM.get(id) ?? []).filter((t) => now - t < 60000);
+      KEY_QPM.set(id, hits);
+      if (hits.length >= k.qpm) continue;
+    }
+    if (k.concurrency > 0 && (KEY_INFLIGHT.get(id) ?? 0) >= k.concurrency) continue;
+    KEY_RR.set(c.id, start + i + 1);
+    KEY_QPM.set(id, [...(KEY_QPM.get(id) ?? []), now]);
+    KEY_INFLIGHT.set(id, (KEY_INFLIGHT.get(id) ?? 0) + 1);
+    return k;
+  }
+  return null;
+}
+export function releaseChannelKey(c: ExternalChannel, k: ChannelKey, status?: number): void {
+  const id = `${c.id}:${k.id}`;
+  KEY_INFLIGHT.set(id, Math.max(0, (KEY_INFLIGHT.get(id) ?? 1) - 1));
+  if (status === 429 || (status !== undefined && status >= 500))
+    KEY_COOL.set(id, Date.now() + cooldownMs(status));
+  else if (status !== undefined && status < 400) KEY_COOL.delete(id);
 }
 
 export const extModelId = (ch: string, model: string) => `ext:${ch}:${model}`;
@@ -85,7 +131,11 @@ export class ExternalChannels {
   publicList() {
     return this.list().map((c) => ({
       id: c.id, name: c.name, baseUrl: c.baseUrl, enabled: c.enabled !== false,
-      has_key: Boolean(c.apiKey), models: c.models,
+      has_key: channelKeys(c).some((k) => k.apiKey), models: c.models,
+      keys: channelKeys(c).map((k) => ({ id: k.id, name: k.name, has_key: Boolean(k.apiKey),
+        enabled: k.enabled !== false, sort: k.sort ?? 0, qpm: k.qpm ?? 0,
+        concurrency: k.concurrency ?? 0,
+        cooldown_s: Math.max(0, Math.ceil(((KEY_COOL.get(`${c.id}:${k.id}`) ?? 0) - Date.now()) / 1000)) })),
     }));
   }
   /** 同能力全部可用候选（启用渠道），顺序即配置顺序。 */
@@ -179,9 +229,25 @@ export class ExternalChannels {
     }
     if (!models.length) throw Object.assign(new Error("至少配置一个模型（id + 能力 chat/image/video）"), { status: 400 });
     const keyIn = String(input.apiKey ?? input.api_key ?? "").trim();
+    const prevKeys = prev ? channelKeys(prev) : [];
+    let keys: ChannelKey[] | undefined;
+    if (Array.isArray(input.keys)) {
+      keys = [];
+      for (const [i, raw] of (input.keys as Record<string, unknown>[]).entries()) {
+        const old = prevKeys.find((k) => k.id === String(raw?.id ?? ""));
+        const kv = String(raw?.apiKey ?? raw?.api_key ?? "").trim() || old?.apiKey || "";
+        if (!kv && !old) continue;
+        keys.push({ id: old?.id ?? ("k_" + randomBytes(5).toString("hex")),
+          name: String(raw?.name ?? old?.name ?? `Key ${i + 1}`).trim() || `Key ${i + 1}`,
+          apiKey: kv, enabled: raw?.enabled === undefined ? true : Boolean(raw.enabled),
+          sort: Number.isFinite(Number(raw?.sort)) ? Number(raw.sort) : i,
+          qpm: Math.max(0, Number(raw?.qpm) || 0),
+          concurrency: Math.max(0, Number(raw?.concurrency) || 0) });
+      }
+    }
     const channel: ExternalChannel = {
       id: prev?.id ?? ("ch_" + randomBytes(6).toString("hex")),
-      name, baseUrl, models,
+      name, baseUrl, models, keys,
       apiKey: keyIn || prev?.apiKey || "",
       enabled: input.enabled === undefined ? prev?.enabled !== false : Boolean(input.enabled),
     };
@@ -209,24 +275,46 @@ export class ExternalChannels {
   }
 }
 
-/** 转发到上游 OpenAI 格式接口；返回原始 Response，调用方透传/归一。 */
+/** 转发到上游 OpenAI 格式接口；Key 池轮询，429/5xx/连接失败自动换钥重试。 */
 export async function forwardExternal(
   channel: ExternalChannel, path: string,
-  init: { method?: string; body?: string | Buffer; contentType?: string; timeoutMs?: number } = {},
+  init: { method?: string; body?: string | Buffer; contentType?: string; timeoutMs?: number; apiKey?: string } = {},
 ): Promise<Response> {
   const url = channel.baseUrl.replace(/\/+$/, "") + path;
-  const headers: Record<string, string> = { accept: "application/json, text/event-stream" };
-  if (channel.apiKey) headers.authorization = `Bearer ${channel.apiKey}`;
-  if (init.contentType) headers["content-type"] = init.contentType;
-  try {
-    return await fetch(url, {
-      method: init.method ?? "POST", headers, body: init.body,
-      signal: AbortSignal.timeout(init.timeoutMs ?? 600_000),
-    });
-  } catch (e) {
-    throw Object.assign(
-      new Error(`外部渠道「${channel.name}」连接失败：${e instanceof Error ? e.message : String(e)}`),
-      { status: 502, code: "external_channel_error" });
+  const tried = new Set<string>();
+  let lastResp: Response | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const key = init.apiKey !== undefined
+      ? { id: "k_explicit", name: "指定", apiKey: init.apiKey, enabled: true, sort: 0, qpm: 0, concurrency: 0 }
+      : pickChannelKey(channel, tried);
+    if (!key && attempt > 0) break;
+    if (key) tried.add(key.id);
+    const headers: Record<string, string> = { accept: "application/json, text/event-stream" };
+    if (key?.apiKey) headers.authorization = `Bearer ${key.apiKey}`;
+    if (init.contentType) headers["content-type"] = init.contentType;
+    try {
+      const resp = await fetch(url, {
+        method: init.method ?? "POST", headers, body: init.body,
+        signal: AbortSignal.timeout(init.timeoutMs ?? 600_000),
+      });
+      if (key) releaseChannelKey(channel, key, resp.status);
+      lastResp = resp;
+      if ((resp.status === 429 || resp.status >= 500) && init.apiKey === undefined
+          && channelKeys(channel).some((k) => k.enabled !== false && !tried.has(k.id))) {
+        await resp.text().catch(() => "");
+        continue;
+      }
+      return resp;
+    } catch (e) {
+      if (key) releaseChannelKey(channel, key, 502);
+      if (init.apiKey !== undefined || !channelKeys(channel).some((k) => k.enabled !== false && !tried.has(k.id)))
+        throw Object.assign(
+          new Error(`外部渠道「${channel.name}」连接失败：${e instanceof Error ? e.message : String(e)}`),
+          { status: 502, code: "external_channel_error" });
+    }
   }
+  if (lastResp) return lastResp;
+  throw Object.assign(new Error(`外部渠道「${channel.name}」Key 池全部冷却或限流`),
+    { status: 503, code: "key_pool_exhausted" });
 }
 export const externalFileExists = (dataDir: string) => existsSync(join(dataDir, "external-channels.json"));

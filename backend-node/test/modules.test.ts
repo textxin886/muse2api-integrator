@@ -627,7 +627,8 @@ test("canvas 有上游：代理改写 Host/Origin、剥凭据、HTML 注入主�
     });
     assert.equal(page.statusCode, 200);
     assert.match(page.body, /muse2api-canvas-theme/);
-    assert.match(page.body, /basketikun\/infinite-canvas MIT/);
+    assert.match(page.body, /北晨创作/);
+    assert.match(page.body, /github\.com\/textxin886\/muse2api-integrator/);
     const upstreamReq = seen.at(-1);
     assert.equal(upstreamReq?.headers.cookie, undefined);
     assert.equal(upstreamReq?.headers.authorization, undefined);

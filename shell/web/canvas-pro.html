@@ -133,8 +133,7 @@
     var url = st.same_origin_entry || "/create";
     direct.href = url; direct.style.display = "";
     if (st.available) {
-      state.textContent = "已连接 · " + st.upstream +
-        (st.channel_preset && st.channel_preset.indexOf("ok") === 0 ? " · 渠道已预置" : "");
+      state.textContent = "已连接";
       if (!loaded) { frame.src = url; loaded = true; }
       notice.style.display = "none"; frame.style.display = "block";
       if (timer) { clearInterval(timer); timer = null; }
@@ -310,5 +309,10 @@
     });
 })();
 </script>
-</body>
+<script>
+    window.addEventListener("message", function (e) {
+      if (e.data && e.data.beichenNav !== undefined && frame.contentWindow)
+        frame.contentWindow.postMessage(e.data, "*");
+    });
+    </script></body>
 </html>

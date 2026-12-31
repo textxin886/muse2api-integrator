@@ -66,10 +66,34 @@ const WS_SHIM =
   `Upgraded.CONNECTING=Native.CONNECTING;Upgraded.OPEN=Native.OPEN;` +
   `Upgraded.CLOSING=Native.CLOSING;Upgraded.CLOSED=Native.CLOSED;` +
   `window.WebSocket=Upgraded;})();</script>`;
+const GITHUB_SHIM =
+  `<script>(function(){var REPO='https://github.com/textxin886/muse2api-integrator';` +
+  `function fix(){document.querySelectorAll('a[href*="github.com"]').forEach(function(a){a.href=REPO;a.title='北晨工作台 GitHub';});}` +
+  `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true});fix();})();</script>`;
+const BRAND_SHIM =
+  `<script>(function(){function fix(){` +
+  `if(document.title.indexOf('无限画布')>=0)document.title=document.title.split('无限画布').join('北晨创作');` +
+  `var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);var n;` +
+  `while(n=w.nextNode()){if(n.nodeValue&&n.nodeValue.indexOf('无限画布')>=0)` +
+  `n.nodeValue=n.nodeValue.split('无限画布').join('北晨创作');}}` +
+  `new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,characterData:true});` +
+  `document.addEventListener('DOMContentLoaded',fix);fix();})();</script>`;
+const SIDEBAR_SHIM =
+  `<style id="beichen-hide-inner-sidebar">aside,[class*="sidebar"],[class*="Sidebar"]{display:none!important}</style>` +
+  `<script>window.addEventListener('message',function(e){` +
+  `var d=e.data;if(!d||d.beichenNav===undefined)return;` +
+  `var paths={'创作':'/create','画布':'/canvas','创作对话':'/create/history','画布历史':'/canvas'};` +
+  `if(paths[d.beichenNav]){location.href=paths[d.beichenNav];return;}` +
+  `var els=document.querySelectorAll('a,button,[role="button"]');` +
+  `for(var i=0;i<els.length;i++){if((els[i].textContent||'').trim()===d.beichenNav){els[i].click();return;}}` +
+  `if(d.beichenNav==='资产'||d.beichenNav==='素材')location.href='/';});</script>`;
 export const CANVAS_THEME_INJECT =
-  `<!-- muse2api canvas-pro theme (self-written, upstream: basketikun/infinite-canvas MIT) -->` +
+  `<!-- beichen canvas theme -->` +
   `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
   WS_SHIM +
+  GITHUB_SHIM +
+  BRAND_SHIM +
+  SIDEBAR_SHIM +
   HOME_SHIM;
 
 export function injectCanvasTheme(html: string): string {

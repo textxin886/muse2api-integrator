@@ -43,7 +43,8 @@ const App = {
     TasksPage, ApiDocs, SettingsPage, LoginPage, ProxyPage, ScheduleBoard },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
-    authChecked: false, needSetup: false, authed: false, updating: false, summary: null }),
+    authChecked: false, needSetup: false, authed: false, updating: false, summary: null,
+    canvasNav: ["创作", "画布", "资产", "素材", "创作对话", "画布历史"], canvasPage: "创作" }),
   async mounted() {
     addEventListener("hashchange", () => { this.page = pageFromHash(); });
     const setVvh = () => document.documentElement.style.setProperty(
@@ -60,6 +61,13 @@ const App = {
   },
   methods: {
     fmtDateTime,
+    goCanvas(n) {
+      this.canvasPage = n; this.go("home");
+      setTimeout(() => {
+        document.querySelector(".canvas-frame")?.contentWindow
+          ?.postMessage({ beichenNav: n }, "*");
+      }, 350);
+    },
     reloadPage() { location.reload(); },
     openUpdate() { if (this.update?.url) window.open(this.update.url, "_blank"); },
     async enter() {
@@ -117,7 +125,8 @@ const App = {
   <div v-else class="wb-layout">
     <aside class="wb-side">
       <div class="wb-side-brand"><img src="assets/icons/logo.png" alt="">北晨工作台</div>
-      <button class="wb-side-item" :class="{on: page==='home'}" @click="go('home')">创作</button>
+      <button v-for="n in canvasNav" :key="n" class="wb-side-item"
+              :class="{on: page==='home' && canvasPage===n}" @click="goCanvas(n)">{{ n }}</button>
       <div class="wb-side-group">管理</div>
       <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
       <button class="wb-side-item" :class="{on: page==='quota'}" @click="go('quota')">额度</button>

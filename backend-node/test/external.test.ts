@@ -220,3 +220,22 @@ test("能力不匹配与删渠道", async () => {
   const list = await app.inject({ url: "/api/external-channels", headers: { cookie } });
   assert.equal(list.json().channels.length, 0);
 });
+
+test("key pool: rotation, qpm cap, legacy migration", async () => {
+  const { pickChannelKey, releaseChannelKey, channelKeys } =
+    await import("../src/external-channels.js");
+  const ch: any = { id: "ch_pool", name: "池", baseUrl: "https://x/v1", apiKey: "",
+    enabled: true, models: [],
+    keys: [
+      { id: "k1", name: "一", apiKey: "a", enabled: true, sort: 0, qpm: 1, concurrency: 0 },
+      { id: "k2", name: "二", apiKey: "b", enabled: true, sort: 1, qpm: 0, concurrency: 0 },
+      { id: "k3", name: "停", apiKey: "c", enabled: false, sort: 2, qpm: 0, concurrency: 0 },
+    ] };
+  const first = pickChannelKey(ch)!; releaseChannelKey(ch, first, 200);
+  const second = pickChannelKey(ch)!; releaseChannelKey(ch, second, 200);
+  assert.notEqual(first.id, second.id);
+  const third = pickChannelKey(ch)!; // k1 QPM 已满，应继续 k2
+  assert.equal(third.id, "k2");
+  releaseChannelKey(ch, third, 429);
+  assert.equal(channelKeys({ ...ch, keys: undefined, apiKey: "old" })[0].apiKey, "old");
+});

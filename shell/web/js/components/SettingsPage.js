@@ -7,9 +7,18 @@ export default {
                 resetDlg: false, resetInput: "", newKey: "", resetting: false,
                 chgDlg: false, chgOld: "", chgNew: "", chgNew2: "", changing: false,
                 caps: CAPS, channels: [], pool: [], poolSaving: "", form: null, chSaving: false,
-                testing: "", testResult: {} }),
+                testing: "", testResult: {}, upd: null, updChecking: false, updApplying: false, capTab: "all" }),
   mounted() { this.load(); },
   methods: {
+    async checkUpd() { this.updChecking = true;
+      try { this.upd = await api.updateCheck(true); }
+      catch (e) { ElementPlus.ElMessage.error(e.message); }
+      finally { this.updChecking = false; } },
+    async applyUpd() { this.updApplying = true;
+      try { const r = await api.updateApply();
+        ElementPlus.ElMessage.success(r.message || "更新中");
+        setTimeout(() => location.reload(), 15000);
+      } catch (e) { ElementPlus.ElMessage.error(e.message); this.updApplying = false; } },
     async load() {
       this.loading = true;
       try {
@@ -35,12 +44,24 @@ export default {
       finally { this.saving = false; }
     },
     chNew() {
-      this.form = { id: "", name: "", baseUrl: "", apiKey: "", enabled: true,
+      this.form = { id: "", name: "", baseUrl: "", enabled: true,
+        keys: [{ id: "", name: "Key 1", apiKey: "", enabled: true, sort: 0, qpm: 0, concurrency: 0 }],
         models: [{ id: "", capability: "chat", enabled: true, order: 0, paramsText: "{}" }] };
     },
+    addKey() { this.form.keys.push({ id: "", name: "Key " + (this.form.keys.length + 1),
+      apiKey: "", enabled: true, sort: this.form.keys.length, qpm: 0, concurrency: 0 }); },
+    delKey(i) { this.form.keys.splice(i, 1); },
+    visibleChannels() {
+      if (this.capTab === "all") return this.channels;
+      return this.channels.filter(c => (c.models || []).some(m => m.capability === this.capTab));
+    },
     chEdit(c) {
-      this.form = { id: c.id, name: c.name, baseUrl: c.baseUrl, apiKey: "",
+      this.form = { id: c.id, name: c.name, baseUrl: c.baseUrl,
         enabled: c.enabled !== false,
+        keys: (c.keys?.length ? c.keys : [{ name: "Key 1", has_key: c.has_key }])
+          .map(k => ({ id: k.id || "", name: k.name || "Key", apiKey: "",
+            has_key: k.has_key, enabled: k.enabled !== false, sort: k.sort || 0,
+            qpm: k.qpm || 0, concurrency: k.concurrency || 0 })),
         models: (c.models || []).map(m => ({ id: m.id, capability: m.capability,
           enabled: m.enabled !== false, order: m.order || 0,
           paramsText: JSON.stringify(m.params || {}) })) };
@@ -92,7 +113,7 @@ export default {
         const body = target.id && !target.baseUrl
           ? { id: target.id }
           : { id: target.id || undefined, name: target.name,
-              baseUrl: target.baseUrl, apiKey: target.apiKey || "" };
+              baseUrl: target.baseUrl, apiKey: target.keys?.find(k => k.apiKey)?.apiKey || "" };
         const r = await api.externalChannelTest(body);
         this.testResult = { ...this.testResult, [key]: r };
         if (r.ok) ElementPlus.ElMessage.success(`连接成功 ${r.latency_ms}ms`);
@@ -155,6 +176,17 @@ export default {
     },
   },
   template: `
+  <div class="card">
+    <div class="card-title">版本更新</div>
+    <div class="row" style="gap:10px;align-items:center">
+      <el-button :loading="updChecking" @click="checkUpd">检查更新</el-button>
+      <span v-if="upd" class="muted">当前 v{{ upd.current }}<span v-if="upd.head">（{{ upd.head }}）</span>
+        <span v-if="upd.has_update">→ 有新版 v{{ upd.latest }}<span v-if="upd.remote_head">（{{ upd.remote_head }}）</span></span>
+        <span v-else>已是最新</span></span>
+      <el-button v-if="upd?.has_update" type="primary" :loading="updApplying" @click="applyUpd">一键热更新</el-button>
+      <a href="https://github.com/textxin886/muse2api-integrator" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
   <div class="wb-card" v-loading="loading">
     <h3><img class="wb-icon" src="assets/icons/settings.png" alt=""> 设置</h3>
     <el-form label-width="200px">
@@ -191,19 +223,39 @@ export default {
     <h3>API 渠道
       <el-button type="primary" size="small" style="margin-left:12px" @click="chNew">添加渠道</el-button>
     </h3>
-    <div v-for="c in channels" :key="c.id"
-         style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-      <el-switch :model-value="c.enabled" @change="chToggle(c)" />
-      <b>{{ c.name }}</b>
-      <span class="muted">{{ c.baseUrl }}</span>
-      <el-tag v-for="m in c.models" :key="m.id+m.capability" size="small">
-        {{ m.id }} · {{ capLabel(m.capability) }}</el-tag>
-      <el-tag v-if="testResult[c.id]" size="small"
-              :type="testResult[c.id].ok ? 'success' : 'danger'">
-        {{ testResult[c.id].ok ? testResult[c.id].latency_ms + 'ms' : '失败' }}</el-tag>
-      <el-button size="small" :loading="testing===c.id" @click="chTest(c)">测试连接</el-button>
-      <el-button size="small" @click="chEdit(c)">编辑</el-button>
-      <el-button size="small" type="danger" plain @click="chDelete(c)">删除</el-button>
+    <el-radio-group v-model="capTab" size="small" style="margin-bottom:12px">
+      <el-radio-button value="all">全部</el-radio-button>
+      <el-radio-button v-for="[v,label] in caps" :key="v" :value="v">{{ label }}</el-radio-button>
+    </el-radio-group>
+    <div v-for="c in visibleChannels()" :key="c.id" class="wb-card" style="margin-bottom:12px">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <el-switch :model-value="c.enabled" @change="chToggle(c)" />
+        <b>{{ c.name }}</b>
+        <span class="muted">{{ c.baseUrl }}</span>
+        <el-tag v-if="testResult[c.id]" size="small"
+                :type="testResult[c.id].ok ? 'success' : 'danger'">
+          {{ testResult[c.id].ok ? testResult[c.id].latency_ms + 'ms' : '测活失败' }}</el-tag>
+        <span style="flex:1"></span>
+        <el-button size="small" :loading="testing===c.id" @click="chTest(c)">测活</el-button>
+        <el-button size="small" @click="chEdit(c)">编辑</el-button>
+        <el-button size="small" type="danger" plain @click="chDelete(c)">删除</el-button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+        <el-tag v-for="m in c.models" :key="m.id+m.capability" size="small"
+                :type="m.enabled===false ? 'info' : ''">
+          {{ m.id }} · {{ capLabel(m.capability) }}</el-tag>
+      </div>
+      <div style="margin-top:8px">
+        <span class="muted">Key 池（轮询）</span>
+        <div v-for="k in (c.keys || [])" :key="k.id"
+             style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px">
+          <el-tag size="small" :type="k.enabled===false ? 'info' : k.cooldown_s ? 'warning' : 'success'">
+            {{ k.name }}{{ k.enabled===false ? ' · 停用' : k.cooldown_s ? ' · 冷却' + k.cooldown_s + 's' : ' · 可用' }}</el-tag>
+          <span class="muted" v-if="k.qpm">QPM {{ k.qpm }}</span>
+          <span class="muted" v-if="k.concurrency">并发 {{ k.concurrency }}</span>
+          <span class="muted">顺序 {{ k.sort }}</span>
+        </div>
+      </div>
     </div>
 
     <template v-if="form">
@@ -213,9 +265,22 @@ export default {
           <el-input v-model="form.name" style="max-width:320px" /></el-form-item>
         <el-form-item label="Base URL">
           <el-input v-model="form.baseUrl" placeholder="https://…/v1" style="max-width:520px" /></el-form-item>
-        <el-form-item label="API Key">
-          <el-input v-model="form.apiKey" type="password" show-password
-            :placeholder="form.id ? '留空不改' : ''" style="max-width:420px" /></el-form-item>
+        <el-form-item label="Key 池">
+          <div>
+            <div v-for="(k,i) in form.keys" :key="i"
+                 style="display:flex;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+              <el-input v-model="k.name" placeholder="名称" style="width:110px" />
+              <el-input v-model="k.apiKey" type="password" show-password
+                :placeholder="k.has_key ? '已保存，留空不改' : 'API Key'" style="width:300px" />
+              <el-switch v-model="k.enabled" />
+              <el-input-number v-model="k.sort" :controls="false" style="width:70px" placeholder="顺序" />
+              <el-input-number v-model="k.qpm" :controls="false" style="width:90px" placeholder="QPM" />
+              <el-input-number v-model="k.concurrency" :controls="false" style="width:90px" placeholder="并发" />
+              <el-button plain @click="delKey(i)">删</el-button>
+            </div>
+            <el-button size="small" plain @click="addKey">添加 Key</el-button>
+          </div>
+        </el-form-item>
         <el-form-item label="模型">
           <div>
             <div v-for="(m,i) in form.models" :key="i"

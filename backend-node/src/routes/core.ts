@@ -33,6 +33,7 @@ import type { AppConfig } from "../config.js";
 import { ExternalChannels, forwardExternal, isAutoModel, extModelId, mergeParams, type Capability } from "../external-channels.js";
 import { ModelPool } from "../model-pool.js";
 import { getDb } from "../db.js";
+import { checkUpdate, applyUpdate } from "../updater.js";
 import { canvasVendorState } from "../canvas-supervisor.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
 import {
@@ -500,11 +501,8 @@ export function registerCoreRoutes(
   app.post("/api/cleanup/run", async () => ({
     ok: true, cleaned: 0, note: "Node 版未启用旁聊自动清理，未删除任何内容",
   }));
-  app.get("/api/update/check", async () => {
-    let version = "";
-    try { version = readFileSync(join(config.rootDir, "VERSION"), "utf-8").trim(); } catch { /* 无 */ }
-    return { ok: true, current: version, latest: version, has_update: false, note: "未检查远程更新" };
-  });
+  app.get("/api/update/check", async () => checkUpdate(config.rootDir));
+  app.post("/api/update/apply", async () => applyUpdate(config.rootDir));
 
   // ---- 本地媒体直出（公开口径同 Python，Range 拖进度） ----
   app.get("/media/:name", async (req, reply) => {
@@ -605,7 +603,6 @@ const NOT_IMPLEMENTED: Array<[string, RegExp]> = [
   ["POST", /^\/api\/console\/groups\/[^/]+\/(clear|task)$/],
   ["GET", /^\/api\/console\/tasks(\/[^/]+)?$/],
   // 任务 / 媒体 / 台账 / 清理 / 设置 / 更新 / 下载 / 协议透传
-  ["POST", /^\/api\/update\/(apply|restart)$/],
   ["GET", /^\/api\/downloads\/account-login$/],
   ["GET", /^\/api\/protocol\/[^/]+\/(sessions|fs|approvals|spaces)$/],
   ["POST", /^\/api\/canvas-pro\/restart$/],

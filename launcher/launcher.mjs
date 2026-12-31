@@ -349,7 +349,15 @@ async function main() {
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  const code = await new Promise((res) => backend.once("exit", (c) => res(c ?? 0)));
+  let code = await new Promise((res) => backend.once("exit", (c) => res(c ?? 0)));
+  while (code === 75 && !state.stopping) {
+    // 热更新重启：换上 .exe.new 后拉起新版后端
+    applyPendingExe();
+    console.log("[launcher] 热更新重启后端…");
+    const again = spawn(process.execPath, [serverEntry], { cwd: ROOT, env, stdio: "inherit" });
+    state.backend = again;
+    code = await new Promise((res) => again.once("exit", (c) => res(c ?? 0)));
+  }
   stop();
   process.exit(code);
 }
