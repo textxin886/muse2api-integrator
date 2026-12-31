@@ -1,7 +1,9 @@
 /** 账号登录器 exe 下载：本地包内优先，服务器形态从 GitHub Release 取。
  * Release 有独立资产 muse-account-login.exe 直接下；旧 Release 只有绿色包
- * zip 时下载后抽出包根 Muse账号登录器.exe 缓存到 data/downloads/。 */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+ * zip 时下载后抽出包根 Muse账号登录器.exe 缓存到 data/downloads/。
+ * 缓存带版本标记（.login-exe-tag = v<VERSION>）：代码更新后旧缓存自动
+ * 失效重取，不会新版发了服务器还一直发旧 exe；取不到新版时回退旧缓存。 */
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { REPO } from "./updater.js";
@@ -13,7 +15,6 @@ const GREEN_ZIP = "muse2api-green-windows.zip";
 export function localLoginExe(rootDir: string, dataDir: string): string {
   const candidates = [
     join(rootDir, LOGIN_EXE_NAME),
-    join(dataDir, "downloads", LOGIN_EXE_NAME),
     join(rootDir, "launcher", "account-login", LOGIN_EXE_NAME),
   ];
   for (const p of candidates) {
@@ -68,44 +69,66 @@ async function fetchBytes(url: string): Promise<Buffer> {
   return Buffer.from(await r.arrayBuffer());
 }
 
-/** 取登录器 exe 字节：本地 → Release 独立资产 → 绿色包抽取（缓存落盘）。 */
+/** 取登录器 exe 字节：包内 → 版本对齐的缓存 → Release 最新（回写缓存）。 */
 export async function loginExeBytes(
   rootDir: string,
   dataDir: string,
 ): Promise<Buffer> {
   const local = localLoginExe(rootDir, dataDir);
   if (local) return readFileSync(local);
-  const api = await fetch(
-    `https://api.github.com/repos/${REPO}/releases/latest`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "beichen-workbench",
-      },
-      signal: AbortSignal.timeout(30000),
-    },
-  );
-  if (!api.ok) throw new Error(`查 GitHub Release 失败 HTTP ${api.status}`);
-  const rel = (await api.json()) as {
-    assets?: Array<{ name: string; browser_download_url: string }>;
-  };
-  const assets = rel.assets ?? [];
-  const direct = assets.find((a) => a.name === RELEASE_ASSET);
-  let exe: Buffer;
-  if (direct) {
-    exe = await fetchBytes(direct.browser_download_url);
-  } else {
-    const green = assets.find((a) => a.name === GREEN_ZIP);
-    if (!green) throw new Error("最新 Release 里没有登录器 exe 也没有绿色包");
-    const zip = await fetchBytes(green.browser_download_url);
-    const got = extractZipEntry(zip, LOGIN_EXE_NAME);
-    if (!got?.length) throw new Error("绿色包里没找到登录器 exe");
-    exe = got;
+  const cachePath = join(dataDir, "downloads", LOGIN_EXE_NAME);
+  const tagPath = join(dataDir, "downloads", ".login-exe-tag");
+  let wantTag = "";
+  try {
+    wantTag = "v" + readFileSync(join(rootDir, "VERSION"), "utf-8").trim();
+  } catch { /* 无 VERSION 时不认缓存版本，照常取最新 */ }
+  const hasCache = existsSync(cachePath) && statSync(cachePath).size > 0;
+  if (hasCache && wantTag) {
+    try {
+      if (readFileSync(tagPath, "utf-8").trim() === wantTag)
+        return readFileSync(cachePath);
+    } catch { /* 无标记的旧缓存视为过期，下面重取 */ }
   }
   try {
-    const dir = join(dataDir, "downloads");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, LOGIN_EXE_NAME), exe);
-  } catch { /* 缓存失败不挡下载 */ }
-  return exe;
+    const api = await fetch(
+      `https://api.github.com/repos/${REPO}/releases/latest`,
+      {
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "beichen-workbench",
+        },
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (!api.ok) throw new Error(`查 GitHub Release 失败 HTTP ${api.status}`);
+    const rel = (await api.json()) as {
+      tag_name?: string;
+      assets?: Array<{ name: string; browser_download_url: string }>;
+    };
+    const assets = rel.assets ?? [];
+    const direct = assets.find((a) => a.name === RELEASE_ASSET);
+    let exe: Buffer;
+    if (direct) {
+      exe = await fetchBytes(direct.browser_download_url);
+    } else {
+      const green = assets.find((a) => a.name === GREEN_ZIP);
+      if (!green) throw new Error("最新 Release 里没有登录器 exe 也没有绿色包");
+      const zip = await fetchBytes(green.browser_download_url);
+      const got = extractZipEntry(zip, LOGIN_EXE_NAME);
+      if (!got?.length) throw new Error("绿色包里没找到登录器 exe");
+      exe = got;
+    }
+    try {
+      mkdirSync(join(dataDir, "downloads"), { recursive: true });
+      writeFileSync(cachePath, exe);
+      // 只有 Release 版本与当前代码对齐才标记缓存有效；Release 还没
+      // 跟上时不标记，下次下载继续尝试取新版
+      if (wantTag && rel.tag_name === wantTag) writeFileSync(tagPath, wantTag);
+      else rmSync(tagPath, { force: true });
+    } catch { /* 缓存失败不挡下载 */ }
+    return exe;
+  } catch (e) {
+    if (hasCache) return readFileSync(cachePath); // 取新版失败回退旧缓存
+    throw e;
+  }
 }

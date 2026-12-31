@@ -14,7 +14,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse账号登录器.exe main.cpp app.res -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 -lole32 -lcomdlg32 -Wl,--subsystem,windows -static
+zig c++ -target x86_64-windows-gnu -O2 -std=c++17 -o Muse账号登录器.exe main.cpp app.res -lws2_32 -lwinhttp -lshell32 -lgdi32 -luser32 -lkernel32 -lole32 -lcomdlg32 -ladvapi32 -Wl,--subsystem,windows -static
 if errorlevel 1 (
   echo 构建失败，看上方报错。
   pause

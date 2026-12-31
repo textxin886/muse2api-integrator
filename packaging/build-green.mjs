@@ -147,11 +147,22 @@ function buildAccountLogin(out, platform) {
   const dst = join(out, "Muse账号登录器.exe");
   const zig = which("zig");
   if (zig) {
+    // WebView2Loader 必须嵌入 exe：头文件不在 git 里，构建时现取。
+    // 以前漏了这步，CI 出的登录器没带 loader，用户电脑有 Edge 也
+    // 永远误报「没有内置浏览器」回退外部窗口。取不到就让构建失败，
+    // 绝不静默出一个缺组件的 exe。
+    const loaderHdr = join(here, "webview2_loader_bytes.h");
+    if (!existsSync(loaderHdr)) {
+      run("powershell", ["-ExecutionPolicy", "Bypass", "-File",
+                         join(here, "fetch_webview2_loader.ps1")]);
+    }
+    if (!existsSync(loaderHdr) || statSync(loaderHdr).size < 10000)
+      throw new Error("webview2_loader_bytes.h 缺失/过小，登录器会缺 WebView2Loader 组件，停止构建");
     run(zig, ["rc", "/c", "65001", "/I", ".", "app.rc", "app.res"], { cwd: here });
     run(zig, ["c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++17",
               "-o", dst, join(here, "main.cpp"), join(here, "app.res"),
               "-lws2_32", "-lwinhttp", "-lshell32", "-lgdi32", "-luser32",
-              "-lkernel32", "-lole32", "-lcomdlg32",
+              "-lkernel32", "-lole32", "-lcomdlg32", "-ladvapi32",
               "-Wl,--subsystem,windows", "-static"]);
   } else {
     console.log("[build] 无 zig，跳过上号器 exe（CI 上构建）");

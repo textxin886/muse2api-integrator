@@ -92,6 +92,11 @@ jobs:
           node packaging/canvas-check.mjs --root "$pkg" --smoke
           if [ "${{ matrix.platform }}" = "windows" ]; then
             test -f "$pkg/Muse账号登录器.exe"
+            # 内嵌 WebView2Loader 后 exe 应明显大于无 loader 版（约 700KB）；
+            # 过小说明 loader 没嵌进去，内置浏览器会永远误报不可用
+            login_size=$(stat -c%s "$pkg/Muse账号登录器.exe")
+            echo "login exe size: $login_size"
+            test "$login_size" -gt 800000
             test -f "$pkg/北晨工作台.exe"
             test -f "$pkg/config.example.json"
             node -e "const c=require('./$pkg/config.example.json'); if(c.api_key||c.proxy) throw new Error('config must not contain credentials')"
@@ -175,6 +180,7 @@ jobs:
 
             | 文件 | 说明 |
             |---|---|
+            | `muse-account-login.exe` | Muse 账号登录器单独版（下载后双击，右侧内置浏览器登录同步账号池） |
             | `beichen-workbench.exe` | 北晨工作台桌面版 exe（单独下载，改名北晨工作台.exe 后与绿色包同目录运行） |
             | `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `北晨工作台.exe` 开工作台（无黑窗）；上号器 `Muse账号登录器.exe` 也在包根目录 |
             | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
@@ -186,5 +192,6 @@ jobs:
             ⭐ 觉得有用欢迎点个 Star 支持一下！
           files: |
             release-assets/beichen-workbench.exe
+            release-assets/muse-account-login.exe
             release-assets/muse2api-green-windows.zip
             release-assets/muse2api-green-linux.tar.gz

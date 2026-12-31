@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <functional>
+#include <initializer_list>
 #include <winhttp.h>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -40,9 +41,10 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.2.0";
+static const char* kAppVersion = "0.3.1";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -165,20 +167,55 @@ static int freePort() {
     closesocket(s);
     return port;
 }
-static std::string findBrowser() {
-    const char* cands[] = {
-        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    };
-    for (auto c : cands)
-        if (GetFileAttributesW(u8w(c).c_str()) != INVALID_FILE_ATTRIBUTES) return c;
-    char local[MAX_PATH];
-    if (GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH)) {
-        std::string p = std::string(local) + "\\Google\\Chrome\\Application\\chrome.exe";
-        if (GetFileAttributesW(u8w(p).c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+static std::string regString(HKEY root, const std::wstring& sub,
+                             const wchar_t* name, DWORD flags = 0) {
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD bytes = sizeof(buf);
+    if (RegGetValueW(root, sub.c_str(), name,
+                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | flags,
+                     nullptr, buf, &bytes) != ERROR_SUCCESS)
+        return "";
+    std::wstring w(buf);
+    if (!w.empty() && w.front() == L'"') { // 带引号路径取引号内
+        size_t e = w.find(L'"', 1);
+        if (e != std::wstring::npos) w = w.substr(1, e - 1);
     }
+    return wu8(w);
+}
+static bool fileExists(const std::string& p) {
+    return !p.empty() &&
+           GetFileAttributesW(u8w(p).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+static std::string findBrowser() {
+    // 1) 注册表 App Paths（装到任意位置都能找到）
+    for (const wchar_t* exe : {L"msedge.exe", L"chrome.exe"}) {
+        std::wstring sub = std::wstring(
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\") + exe;
+        for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+            std::string p = regString(root, sub, nullptr);
+            if (fileExists(p)) return p;
+        }
+    }
+    // 2) 常见安装路径（环境变量拼，不写死盘符）
+    std::vector<std::string> cands;
+    for (const char* env : {"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"}) {
+        char base[MAX_PATH];
+        if (!GetEnvironmentVariableA(env, base, MAX_PATH)) continue;
+        cands.push_back(std::string(base) + "\\Microsoft\\Edge\\Application\\msedge.exe");
+        cands.push_back(std::string(base) + "\\Google\\Chrome\\Application\\chrome.exe");
+    }
+    for (auto& c : cands) if (fileExists(c)) return c;
+    return "";
+}
+// WebView2 运行时注册表版本（EdgeUpdate Clients，pv 值）；空=注册表没查到
+static std::string webView2RuntimeVersion() {
+    const wchar_t* guid = L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER})
+        for (const wchar_t* view : {L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\",
+                                    L"SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\"}) {
+            std::string pv = regString(root, std::wstring(view) + guid, L"pv");
+            if (!pv.empty() && pv != "0.0.0.0") return pv;
+        }
     return "";
 }
 
@@ -1742,39 +1779,84 @@ struct WvEnvOptions {
 using CreateEnvFn = HRESULT(STDMETHODCALLTYPE*)(PCWSTR, PCWSTR, void*, void*);
 using GetVersionFn = HRESULT(STDMETHODCALLTYPE*)(PCWSTR, LPWSTR*);
 
+static std::string g_wv2FailReason; // 内置浏览器不可用的确切原因（日志/提示用）
 static CreateEnvFn loadWebView2Loader() {
     static CreateEnvFn fn = nullptr;
     static bool tried = false;
     if (tried) return fn;
     tried = true;
+    std::string rtVer = webView2RuntimeVersion();
+    logLine(std::string("内置浏览器检测：WebView2 运行时注册表版本 ") +
+            (rtVer.empty() ? "未查到" : rtVer) +
+#ifdef HAVE_EMBEDDED_WV2_LOADER
+            "；登录器已内嵌 WebView2Loader 组件");
+#else
+            "；登录器未内嵌 WebView2Loader 组件（打包缺失）");
+#endif
     std::vector<std::string> paths = {
         exeDir() + "\\WebView2Loader.dll",
         appDataDir() + "\\WebView2Loader.dll"};
 #ifdef HAVE_EMBEDDED_WV2_LOADER
-    {   // 嵌入的 loader 释放到 %LOCALAPPDATA%（单文件分发）
+    {   // 嵌入的 loader 释放到 %LOCALAPPDATA%（单文件分发）；
+        // 大小不一致（旧版残留/写坏）就覆盖，避免坏 dll 永久挡路
         ensureDir(appDataDir());
         std::string dst = paths[1];
-        if (GetFileAttributesW(u8w(dst).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        bool same = GetFileAttributesExW(u8w(dst).c_str(),
+                        GetFileExInfoStandard, &fad) &&
+                    fad.nFileSizeLow == sizeof(kWebView2LoaderDll) &&
+                    fad.nFileSizeHigh == 0;
+        if (!same) {
             FILE* f = _wfopen(u8w(dst).c_str(), L"wb");
             if (f) {
                 fwrite(kWebView2LoaderDll, 1, sizeof(kWebView2LoaderDll), f);
                 fclose(f);
+            } else {
+                logLine("内置浏览器检测：WebView2Loader.dll 释放失败 " + dst);
             }
         }
     }
 #endif
     for (auto& p : paths) {
+        if (!fileExists(p)) {
+            logLine("内置浏览器检测：无 loader 文件 " + p);
+            continue;
+        }
         HMODULE m = LoadLibraryW(u8w(p).c_str());
-        if (!m) continue;
+        if (!m) {
+            logLine("内置浏览器检测：loader 加载失败（错误码 " +
+                    std::to_string(GetLastError()) + "）" + p);
+            continue;
+        }
         auto ver = (GetVersionFn)GetProcAddress(
             m, "GetAvailableCoreWebView2BrowserVersionString");
         LPWSTR v = nullptr;
-        if (!ver || FAILED(ver(nullptr, &v)) || !v) continue; // 无运行时
+        HRESULT hr = ver ? ver(nullptr, &v) : E_NOINTERFACE;
+        if (FAILED(hr) || !v) {
+            char hex[16]; snprintf(hex, sizeof(hex), "0x%08lX", (unsigned long)hr);
+            logLine(std::string("内置浏览器检测：loader 在但查不到 WebView2 运行时"
+                                "（HRESULT ") + hex + "）" + p);
+            continue;
+        }
+        std::string verStr = wu8(v);
         CoTaskMemFree(v);
         fn = (CreateEnvFn)GetProcAddress(
             m, "CreateCoreWebView2EnvironmentWithOptions");
-        if (fn) return fn;
+        if (fn) {
+            logLine("内置浏览器检测：可用，WebView2 运行时版本 " + verStr);
+            return fn;
+        }
+        logLine("内置浏览器检测：loader 缺 CreateCoreWebView2EnvironmentWithOptions " + p);
     }
+#ifndef HAVE_EMBEDDED_WV2_LOADER
+    g_wv2FailReason = "登录器缺少内嵌的 WebView2Loader 组件（打包问题，"
+                      "与这台电脑有没有浏览器无关），请下载新版登录器";
+#else
+    g_wv2FailReason = rtVer.empty()
+        ? "系统未检测到 WebView2 运行时（注册表无版本记录）"
+        : "WebView2 运行时在（" + rtVer + "）但 loader 加载失败，详见日志";
+#endif
+    logLine("内置浏览器不可用：" + g_wv2FailReason + "；改用系统 Edge/Chrome 隔离窗口");
     return nullptr;
 }
 
@@ -1968,7 +2050,7 @@ static void paintPlaceholder(HWND hwnd) {
     SelectObject(dc, of); DeleteObject(tf);
     HFONT bf = makeFont(14, FW_NORMAL);
     of = SelectObject(dc, bf);
-    SetTextColor(dc, RGB(0x9A, 0xA0, 0xA6));
+    SetTextColor(dc, RGB(0xC3, 0xC9, 0xD1));
     RECT br = {rc.left + S(60), cy + S(12), rc.right - S(60), cy + S(120)};
     DrawTextW(dc, u8w(g_placeholderBody).c_str(), -1, &br,
               DT_CENTER | DT_WORDBREAK);
@@ -2032,11 +2114,10 @@ static void onWebViewCreateFailed() {
     if (g_state != 1) return;
     std::string err;
     if (openContainerLogin(g_curLabel, g_loginProxy, err)) {
-        setPlaceholder("已回退隔离容器（外部浏览器）",
-            "这台电脑的内置浏览器（WebView2）打不开，\n"
-            "已改用隔离 Edge/Chrome 窗口登录 muse.ai，\n"
-            "登录后回到本窗口点「登录完成，同步」。\n"
-            "装好 Microsoft Edge WebView2 运行时后即可在窗口内登录。");
+        setPlaceholder("已改用系统浏览器隔离窗口",
+            "内置浏览器（WebView2）没能打开，原因见左侧日志。\n"
+            "已自动改用系统 Edge/Chrome 的隔离窗口登录 muse.ai，\n"
+            "登录后回到本窗口点「登录完成，同步」即可，效果一样。");
         setStatus("… 内置浏览器打不开，已回退隔离容器窗口登录，登录后回来点「登录完成，同步」。");
         logLine("… 内置浏览器（WebView2）创建失败，已回退隔离容器（外部 Edge/Chrome 窗口）");
     } else {
@@ -2377,15 +2458,14 @@ static void openLoginWithProxy(const std::string& label,
     lockInputs(true);
     EnableWindow(g_btn, TRUE);
     SetWindowTextW(g_btn, u8w("登录完成，同步").c_str());
-    setPlaceholder("已回退隔离容器（外部浏览器）",
-        "这台电脑没有可用的内置浏览器（WebView2），\n"
-        "已改用隔离 Edge/Chrome 窗口登录 muse.ai，\n"
-        "登录后回到本窗口点「登录完成，同步」。\n"
-        "装好 Microsoft Edge WebView2 运行时后即可在窗口内登录。");
-    setBrowserTitle("内置浏览器不可用 · 已回退隔离容器");
+    setPlaceholder("已改用系统浏览器隔离窗口",
+        "内置浏览器（WebView2）没能打开，原因见左侧日志。\n"
+        "已自动改用系统 Edge/Chrome 的隔离窗口登录 muse.ai，\n"
+        "登录后回到本窗口点「登录完成，同步」即可，效果一样。");
+    setBrowserTitle("内置浏览器不可用 · 已改用系统浏览器隔离窗口");
     SetWindowTextW(g_status, u8w("已回退隔离容器窗口登录 muse.ai，"
         "看到聊天界面后回来点「登录完成，同步」（不要退出登录）。").c_str());
-    logLine("… 无内置浏览器（WebView2），已回退隔离容器（外部 Edge/Chrome 窗口）登录 " + label);
+    logLine("… 内置浏览器不可用（" + g_wv2FailReason + "），已改用系统浏览器隔离窗口登录 " + label);
 }
 
 static void onButton(HWND hwnd) {
@@ -3468,14 +3548,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CTLCOLORSTATIC: {
             HDC dc = (HDC)wp;
-            SetBkMode(dc, TRANSPARENT);
             HWND h = (HWND)lp;
+            // 只读/禁用 EDIT 也走这里（日志框就是只读）：给输入框配色，
+            // 否则透明底+空刷子在 WS_CLIPCHILDREN 下底色没人刷，白底白字、
+            // 滚动重绘重叠。标签一律实心面板色底，不用透明。
+            bool isLog = h == g_logEdit;
+            bool isEdit = isLog || h == g_server || h == g_key ||
+                          h == g_label || h == g_proxy;
+            static HBRUSH panelBr = CreateSolidBrush(RGB(0x20, 0x21, 0x24));
+            static HBRUSH winBr = CreateSolidBrush(RGB(0x1A, 0x1B, 0x1E));
+            static HBRUSH editBr = CreateSolidBrush(RGB(0x2A, 0x2B, 0x2F));
+            static HBRUSH logBr = CreateSolidBrush(RGB(0x17, 0x18, 0x1A));
+            if (isEdit) {
+                SetBkColor(dc, isLog ? RGB(0x17, 0x18, 0x1A)
+                                     : RGB(0x2A, 0x2B, 0x2F));
+                SetTextColor(dc, isLog ? RGB(0xD6, 0xDA, 0xE0)
+                                       : RGB(0xF2, 0xF3, 0xF5));
+                return (LRESULT)(isLog ? logBr : editBr);
+            }
+            bool onWin = h == g_browserTitle;
+            SetBkColor(dc, onWin ? RGB(0x1A, 0x1B, 0x1E)
+                                 : RGB(0x20, 0x21, 0x24));
             COLORREF c = h == g_status ? g_statusColor
                        : h == g_title ? RGB(0xF2, 0xF3, 0xF5)
                        : h == g_browserTitle ? RGB(0xE8, 0xE9, 0xEB)
-                                             : RGB(0x9A, 0xA0, 0xA6);
+                                             : RGB(0xC3, 0xC9, 0xD1);
             SetTextColor(dc, c);
-            return (LRESULT)GetStockObject(NULL_BRUSH);
+            return (LRESULT)(onWin ? winBr : panelBr);
         }
         case WM_CTLCOLOREDIT: {
             HDC dc = (HDC)wp;

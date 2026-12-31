@@ -4,7 +4,7 @@
  * 全部用临时 dataDir/webDir 注入，不碰真实 data。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -341,6 +341,9 @@ test("登录器 exe 下载：未登录 401，带密钥下本地 exe 不再 501",
   assert.equal(no.statusCode, 401);
   mkdirSync(join(dataDir, "downloads"), { recursive: true });
   writeFileSync(join(dataDir, "downloads", "Muse账号登录器.exe"), "MZ-fake");
+  // 缓存版本标记与当前 VERSION 对齐才算有效缓存（过期会去 Release 重取）
+  const ver = readFileSync(join(process.cwd(), "..", "VERSION"), "utf-8").trim();
+  writeFileSync(join(dataDir, "downloads", ".login-exe-tag"), "v" + ver);
   const r = await app.inject({
     method: "GET", url: "/api/downloads/account-login",
     headers: { cookie: sessionCookie },
