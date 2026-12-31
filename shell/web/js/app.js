@@ -13,7 +13,6 @@ import LoginPage from "./components/LoginPage.js";
 import HomeStudio from "./components/HomeStudio.js";
 import ProxyPage from "./components/ProxyPage.js";
 import AssistantPage from "./components/AssistantPage.js";
-import ExternalPoolsPage from "./components/ExternalPoolsPage.js";
 import ScheduleBoard from "./components/ScheduleBoard.js";
 
 const { createApp } = Vue;
@@ -30,7 +29,6 @@ const NAV = [
   ["media", "media", "媒体库"],
   ["cleanup", "cleanup", "清理任务"],
   ["assistant", "rocket", "小助理"],
-  ["external", "media", "豆包/Dola"],
   ["settings", "settings", "设置"],
 ];
 const ALIAS = {
@@ -54,7 +52,7 @@ const pageFromHash = () => {
 
 const App = {
   components: { AccountPool, AccountConsole, QuotaBoard, GroupChat, CleanupPanel, QuickLinks,
-    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage, AssistantPage, ExternalPoolsPage, ScheduleBoard },
+    TasksPage, MediaLibrary, ApiDocs, SettingsPage, LoginPage, HomeStudio, ProxyPage, AssistantPage, ScheduleBoard },
   data: () => ({ page: pageFromHash(), nav: NAV, health: null, accounts: [],
     loading: true, err: "", update: null, updateDlg: false, authErr: "",
     authChecked: false, needSetup: false, authed: false, updating: false, summary: null, chatTab: chatTabFromHash() }),
@@ -144,7 +142,6 @@ const App = {
       <button class="wb-side-item" :class="{on: page==='chat'}" @click="go('chat')">聊天<span class="wb-side-badge">单聊/群聊</span></button>
       <button class="wb-side-item" :class="{on: page==='media'}" @click="go('media')">素材 / 媒体库</button>
       <button class="wb-side-item" :class="{on: page==='assistant'}" @click="go('assistant')">小助理</button>
-      <button class="wb-side-item" :class="{on: page==='external'}" @click="go('external')">豆包 / Dola</button>
       <div class="wb-side-group">管理</div>
       <button class="wb-side-item" :class="{on: page==='accounts'}" @click="go('accounts')">账号池<span class="wb-side-badge" v-if="accounts.length">{{ accounts.filter(a=>a.ok&&a.enabled!==false).length }}/{{ accounts.length }}</span></button>
       <button class="wb-side-item" :class="{on: page==='quota'}" @click="go('quota')">额度</button>
@@ -201,7 +198,6 @@ const App = {
       <api-docs v-else-if="page==='docs'" />
       <cleanup-panel v-else-if="page==='cleanup'" />
       <assistant-page v-else-if="page==='assistant'" />
-      <external-pools-page v-else-if="page==='external'" />
       <settings-page v-else-if="page==='settings'" />
     </main>
     <el-dialog v-model="updateDlg" title="本体有新版本" width="min(560px,94vw)">
