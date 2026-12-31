@@ -342,11 +342,9 @@ test("v1 videos JSON+multipart、content、落盘恢复", async () => {
     assert.equal(missing.statusCode, 404);
     assert.equal(missing.json().error.code, "video_not_found");
 
-    // 落盘文件形状
-    const persisted = JSON.parse(
-      await readFile(path.join(h.dataDir, "video_tasks.json"), "utf-8"),
-    ) as { tasks: { id: string }[] };
-    assert.ok(persisted.tasks.some((t) => t.id === videoId));
+    // 落盘形状：SQLite tasks 表（video_tasks 类）
+    const { getDb } = await import("../src/db.js");
+    assert.ok(getDb(h.dataDir).listTasks("video_tasks").some((t) => t.id === videoId));
   } finally {
     await h.app.close();
   }

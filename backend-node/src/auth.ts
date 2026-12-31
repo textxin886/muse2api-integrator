@@ -3,7 +3,7 @@
  *
  * - 密码存 data/auth.json {salt, hash, created_at}，PBKDF2-HMAC-SHA256
  *   200,000 轮、salt 16 字节 hex —— 旧密码可直接验，不要求重设。
- * - 会话存 data/auth-sessions.json {<令牌SHA256>: {exp, remember}}，
+ * - 会话存 SQLite auth_sessions 表（只存令牌 SHA256，旧 auth-sessions.json 首次导入保留备份），
  *   只存哈希；Cookie 名 wb_session，HttpOnly、SameSite=Lax、https 时
  *   Secure（看 x-forwarded-proto）；记住 30 天，不记住服务端 12 小时
  *   且 Cookie 不带 Max-Age。
@@ -20,6 +20,7 @@ import {
 } from "node:crypto";
 import type { AppConfig } from "./config.js";
 import { HttpError, Store, type JsonObject } from "./store.js";
+import { getDb } from "./db.js";
 
 export const SESSION_COOKIE = "wb_session";
 export const REMEMBER_TTL = 30 * 86400;
@@ -117,8 +118,8 @@ export class AuthService {
     return this.store.path("auth.json");
   }
 
-  private sessionFile(): string {
-    return this.store.path("auth-sessions.json");
+  private db() {
+    return getDb(this.config.dataDir);
   }
 
   hasPassword(): boolean {
@@ -145,42 +146,30 @@ export class AuthService {
     });
   }
 
-  private loadSessions(): Record<string, SessionRecord> {
-    return this.store.readJson<Record<string, SessionRecord>>(
-      this.sessionFile(),
-      {},
-    );
-  }
 
   createSession(remember: boolean): { token: string; ttl: number } {
     const token = randomBytes(32).toString("base64url");
     const ttl = remember ? REMEMBER_TTL : SESSION_TTL;
     const now = Math.floor(Date.now() / 1000);
-    const sessions: Record<string, SessionRecord> = {};
-    for (const [k, v] of Object.entries(this.loadSessions())) {
-      if (v && typeof v === "object" && Number(v.exp) > now) sessions[k] = v;
-    }
-    sessions[tokenHash(token)] = { exp: now + ttl, remember: Boolean(remember) };
-    this.store.writeJson(this.sessionFile(), sessions);
+    this.db().pruneSessions(now);
+    this.db().putSession(tokenHash(token), now + ttl, Boolean(remember));
     return { token, ttl };
   }
 
   clearAllSessions(): void {
-    this.store.writeJson(this.sessionFile(), {});
+    this.db().clearSessions();
   }
 
   destroySession(input: HeadersLike): void {
     const tok = parseCookies(normalizeHeaders(input))[SESSION_COOKIE] ?? "";
     if (!tok) return;
-    const sessions = this.loadSessions();
-    delete sessions[tokenHash(tok)];
-    this.store.writeJson(this.sessionFile(), sessions);
+    this.db().deleteSession(tokenHash(tok));
   }
 
   isAuthed(input: HeadersLike): boolean {
     const tok = parseCookies(normalizeHeaders(input))[SESSION_COOKIE] ?? "";
     if (!tok) return false;
-    const s = this.loadSessions()[tokenHash(tok)];
+    const s = this.db().getSession(tokenHash(tok));
     return Boolean(s && Number(s.exp) > Date.now() / 1000);
   }
 

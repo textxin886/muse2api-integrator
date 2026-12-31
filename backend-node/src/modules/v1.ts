@@ -3,7 +3,7 @@
  * 纯逻辑复用 src/protocol/openai.ts；生成执行走 ctx.executor
  * （未注入时 mock，响应头 x-muse-executor: mock + 内容 [mock] 标注）。
  * 错误形状对齐 Python _err：{error:{message,type,param,code}}；
- * /v1/messages 用 Anthropic 形。视频任务落盘 data/video_tasks.json，
+ * /v1/messages 用 Anthropic 形。视频任务落盘 SQLite tasks 表（旧 video_tasks.json 首次导入保留备份），
  * 重启后可查（超大 data URL 只留内存，口径同 Python）。
  */
 import type {
@@ -62,6 +62,7 @@ import {
   type JsonObject,
   type ModuleContext,
 } from "./context.js";
+import { getDb } from "../db.js";
 import { ExternalChannels, forwardExternal, parseExtModel, type Capability } from "../external-channels.js";
 
 function sendErr(
@@ -319,30 +320,20 @@ export async function registerV1(
   app: FastifyInstance,
   mc: ModuleContext,
 ): Promise<void> {
-  const videoFile = dataFile(mc, "video_tasks.json");
-  // 启动加载登记（重启恢复）；内存表 + 落盘序列化同 Python 口径
+  const db = getDb(mc.dataDir);
   const videoTasks = new Map<string, VideoTask>();
-  {
+  for (const row of db.listTasks("video_tasks")) {
+    for (const [id, task] of parseVideoTasks(JSON.stringify({ tasks: [row] })))
+      videoTasks.set(id, task);
+  }
+  async function persistVideoTasks(): Promise<void> {
     try {
-      const { readFile } = await import("node:fs/promises");
-      const rawText = await readFile(videoFile, "utf-8");
-      for (const [id, task] of parseVideoTasks(rawText)) videoTasks.set(id, task);
+      const rows = JSON.parse(serializeVideoTasks(videoTasks.values())) as { tasks?: JsonObject[] };
+      db.replaceTasks("video_tasks", rows.tasks ?? []);
     } catch {
-      /* 文件缺失/损坏回空，不拖垮服务 */
+      /* 写盘失败静默，同 Python */
     }
   }
-
-  async function persistVideoTasks(): Promise<void> {
-    await withFileLock(videoFile, async () => {
-      try {
-        const rows = JSON.parse(serializeVideoTasks(videoTasks.values())) as unknown;
-        await writeJsonFile(videoFile, rows);
-      } catch {
-        /* 写盘失败静默，同 Python */
-      }
-    });
-  }
-
   async function registerVideoTask(task: VideoTask): Promise<VideoTask> {
     videoTasks.set(task.id, task);
     await persistVideoTasks();

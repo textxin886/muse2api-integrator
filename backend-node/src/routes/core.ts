@@ -31,6 +31,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:z
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
 import { ExternalChannels, forwardExternal } from "../external-channels.js";
+import { getDb } from "../db.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
 import {
   HttpError,
@@ -141,19 +142,9 @@ export function registerCoreRoutes(
     const safe = <T,>(fn: () => T, fallback: T): T => {
       try { return fn(); } catch { return fallback; }
     };
-    const media = safe(() => {
-      const dir = join(config.dataDir, "media");
-      if (!existsSync(dir)) return [] as JsonObject[];
-      return readdirSync(dir)
-        .map((name) => {
-          const st = statSync(join(dir, name));
-          return st.isFile()
-            ? { name, size: st.size, mtime: Math.floor(st.mtimeMs / 1000), url: `/media/${name}` }
-            : null;
-        })
-        .filter((x) => x !== null)
-        .sort((a, b) => Number(b.mtime) - Number(a.mtime));
-    }, [] as JsonObject[]);
+    const media = safe(() => getDb(config.dataDir).listMedia().map((m) => ({
+      name: m.name, size: m.size, mtime: m.mtime, url: `/media/${m.name}`,
+    })), [] as JsonObject[]);
     const g = store.proxyState().global;
     return {
       health: { shell: "ok", kernel: "protocol", accounts: accts.length },
@@ -165,11 +156,7 @@ export function registerCoreRoutes(
         return Array.isArray(v) ? v.length : Object.keys(v ?? {}).length;
       }, 0),
       proxy: { has_global: Boolean(g), global_masked: maskProxy(g) },
-      tasks: safe(() => {
-        const f = join(config.dataDir, "tasks.json");
-        const v = existsSync(f) ? JSON.parse(readFileSync(f, "utf-8")) : [];
-        return (Array.isArray(v) ? v : []).slice(0, 100);
-      }, [] as unknown[]),
+      tasks: safe(() => getDb(config.dataDir).listTasks("tasks").slice(0, 100), [] as unknown[]),
       media,
       cleanup: null,
     };
@@ -233,28 +220,12 @@ export function registerCoreRoutes(
   });
 
   // ---- 素材媒体库（列表/删除，口径同旧 main.py /api/media） ----
-  app.get("/api/media", async () => {
-    const dir = join(config.dataDir, "media");
-    const media: JsonObject[] = [];
-    if (existsSync(dir)) {
-      for (const name of readdirSync(dir)) {
-        const file = join(dir, name);
-        let st;
-        try { st = statSync(file); } catch { continue; }
-        if (!st.isFile()) continue;
-        media.push({
-          name,
-          size: st.size,
-          bytes: st.size,
-          mtime: Math.floor(st.mtimeMs / 1000),
-          url: `/media/${encodeURIComponent(name)}`,
-          kind: /\.(mp4|webm|mov|m4v)$/i.test(name) ? "video" : "image",
-        });
-      }
-      media.sort((a, b) => Number(b.mtime) - Number(a.mtime));
-    }
-    return { media };
-  });
+  app.get("/api/media", async () => ({
+    media: getDb(config.dataDir).listMedia().map((m) => ({
+      name: m.name, size: m.size, bytes: m.size, mtime: m.mtime,
+      url: `/media/${encodeURIComponent(m.name)}`, kind: m.kind,
+    })),
+  }));
   app.post("/api/media/delete", async (req) => {
     const dir = join(config.dataDir, "media");
     const names = Array.isArray(bodyOf(req).names) ? (bodyOf(req).names as unknown[]) : [];
@@ -443,35 +414,24 @@ export function registerCoreRoutes(
   });
 
   // ---- 任务 / 台账 / 清理 / 更新（侧边栏入口不再 501） ----
-  const tasksFile = () => join(config.dataDir, "tasks.json");
-  const readTasks = (): JsonObject[] => {
-    const v = store.readJson<unknown>(tasksFile(), []);
-    return Array.isArray(v) ? (v as JsonObject[]) : [];
-  };
+  const db = getDb(config.dataDir);
   app.get("/api/tasks", async (req) => {
     const limit = Math.max(1, Math.min(500, Number((req.query as JsonObject)?.limit) || 50));
-    return { tasks: readTasks().slice(0, limit) };
+    return { tasks: db.listTasks("tasks").slice(0, limit) };
   });
   app.delete("/api/tasks/:id", async (req) => {
-    const id = String((req.params as JsonObject).id ?? "");
-    const tasks = readTasks();
-    const next = tasks.filter((t) => String(t.id ?? "") !== id);
-    if (next.length === tasks.length) throw new HttpError(404, "任务不存在");
-    store.writeJson(tasksFile(), next);
+    if (!db.deleteTask("tasks", String((req.params as JsonObject).id ?? "")))
+      throw new HttpError(404, "任务不存在");
     return { ok: true };
   });
   app.post("/api/tasks/clear", async (req) => {
     const keep = Math.max(0, Number(bodyOf(req).keep) || 0);
-    const tasks = readTasks();
-    store.writeJson(tasksFile(), tasks.slice(0, keep));
-    return { ok: true, cleared: Math.max(0, tasks.length - keep) };
+    return { ok: true, cleared: db.clearTasks("tasks", keep) };
   });
-  app.get("/api/ledger", async () =>
-    store.readJson<JsonObject>(join(config.dataDir, "ledger.json"), { notes: [] }),
-  );
+  app.get("/api/ledger", async () => db.getLedger());
   app.put("/api/ledger", async (req) => {
     const notes = Array.isArray(bodyOf(req).notes) ? bodyOf(req).notes : [];
-    store.writeJson(join(config.dataDir, "ledger.json"), { notes });
+    db.setLedger({ ...db.getLedger(), notes });
     return { ok: true };
   });
   app.get("/api/cleanup/status", async () => ({

@@ -1,8 +1,7 @@
 /**
  * 单聊/群聊会话 CRUD 与发送骨架（对照 console.py + main.py 聊天路由）。
  * 落盘格式兼容：data/chats.json {accounts:{aid:{messages,updated_at}}}、
- * data/groups.json {groups:[...]}、data/group_tasks.json {tasks:[...]}、
- * data/gen_jobs.json {tasks:[...]}、data/sessions.json {"<aid>:<scope>": sid}
+ * data/groups.json {groups:[...]}、群任务/生成任务存 SQLite tasks 表（旧 group_tasks/gen_jobs.json 首次导入保留备份）、data/sessions.json {"<aid>:<scope>": sid}
  * （清私聊时删 "<aid>:private" 键）。
  * 发送走 ctx.executor（未注入时 mock 标注）；后台 job 形状对齐
  * _start_gen_job / 群任务四模式 parallel/review/relay/commander + conclude。
@@ -29,6 +28,7 @@ import {
   type JsonObject,
   type ModuleContext,
 } from "./context.js";
+import { getDb } from "../db.js";
 
 const GROUP_MODES = ["parallel", "review", "relay", "commander"] as const;
 type GroupMode = (typeof GROUP_MODES)[number];
@@ -114,15 +114,13 @@ export async function registerChat(
 ): Promise<void> {
   const chatsFile = dataFile(mc, "chats.json");
   const groupsFile = dataFile(mc, "groups.json");
-  const groupTasksFile = dataFile(mc, "group_tasks.json");
-  const genJobsFile = dataFile(mc, "gen_jobs.json");
+  const db = getDb(mc.dataDir);
   const sessionsFile = dataFile(mc, "sessions.json");
 
   // ---- gen jobs（内存表 + 落盘，重启 running 标记 failed，同 Python）----
   const genJobs = new Map<string, GenJob>();
   {
-    const d = await readJsonFile<{ tasks?: GenJob[] }>(genJobsFile, {});
-    for (const t of d.tasks ?? []) {
+    for (const t of db.listTasks("gen_jobs") as unknown as GenJob[]) {
       if (!t?.id) continue;
       if (t.status === "running") {
         t.status = "failed";
@@ -137,7 +135,7 @@ export async function registerChat(
       .sort((a, b) => a.created_at - b.created_at)
       .slice(-100);
     try {
-      await writeJsonFile(genJobsFile, { tasks });
+      db.replaceTasks("gen_jobs", tasks as unknown as JsonObject[]);
     } catch {
       /* 写盘失败静默，同 Python */
     }
@@ -253,10 +251,7 @@ export async function registerChat(
   // ---- 群任务（内存表 + 落盘，重启 running 标记 failed）----
   const groupTasks = new Map<string, JsonObject>();
   {
-    const d = await readJsonFile<{ tasks?: JsonObject[] }>(groupTasksFile, {
-      tasks: [],
-    });
-    for (const t of d.tasks ?? []) {
+    for (const t of db.listTasks("group_tasks")) {
       if (!t?.id) continue;
       if (t.status === "running") {
         t.status = "failed";
@@ -273,7 +268,7 @@ export async function registerChat(
       )
       .slice(-200);
     try {
-      await writeJsonFile(groupTasksFile, { tasks });
+      db.replaceTasks("group_tasks", tasks);
     } catch {
       /* 静默 */
     }

@@ -13,7 +13,7 @@
     "typescript": "^5.0.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.5"
   },
   "name": "muse2api-backend-node",
   "private": true,
@@ -21,7 +21,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/server.ts",
     "start": "node dist/src/server.js",
-    "test": "tsx --test test/app.test.ts test/protocol.test.ts test/noise.test.ts test/modules.test.ts test/executor.test.ts test/external.test.ts",
+    "test": "tsx --test test/app.test.ts test/protocol.test.ts test/noise.test.ts test/modules.test.ts test/executor.test.ts test/external.test.ts test/db.test.ts",
     "test:app": "tsx --test test/app.test.ts",
     "test:protocol": "tsx --test test/protocol.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
