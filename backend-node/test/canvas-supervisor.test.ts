@@ -55,7 +55,7 @@ test("画布内层侧边栏移出渲染树且不删 React 节点", () => {
   assert.doesNotMatch(html, /MutationObserver\(kill\)/);
 });
 
-import { decideHasUpdate } from "../src/updater.js";
+import { decideHasUpdate, deployStampHead, localHead, sameCommit } from "../src/updater.js";
 
 test("版本判断：commit 对齐不误报，落后才报", () => {
   const base = { current: "0.1.0", latest: "0.2.0", head: "abc", remoteHead: "abc" };
@@ -64,4 +64,26 @@ test("版本判断：commit 对齐不误报，落后才报", () => {
   assert.equal(decideHasUpdate({ ...base, remoteHead: "def", behindBy: 3 }), true);
   assert.equal(decideHasUpdate({ ...base, head: "", remoteHead: "" }), true);
   assert.equal(decideHasUpdate({ current: "0.2.0", latest: "0.2.0", head: "", remoteHead: "" }), false);
+});
+
+test("部署戳优先于 git：archive 同步后同 commit 不报更新", async () => {
+  const root = mkdtempSync(join(tmpdir(), "beichen-stamp-"));
+  // 服务器形态：.git 残留旧 HEAD（c9f1219），实际部署已是新 commit，戳为准
+  mkdirSync(join(root, ".git"), { recursive: true });
+  writeFileSync(join(root, ".beichen-commit"), "42c9c95\n");
+  assert.equal(deployStampHead(root), "42c9c95");
+  assert.equal(await localHead(root), "42c9c95");
+  // 短戳与远程全 hash 前缀对齐即最新，不误报
+  const remoteFull = "42c9c95" + "0".repeat(33);
+  assert.equal(sameCommit("42c9c95", remoteFull), true);
+  assert.equal(decideHasUpdate({
+    current: "0.1.0", latest: "0.2.0", head: "42c9c95", remoteHead: remoteFull,
+  }), false);
+  assert.equal(decideHasUpdate({
+    current: "0.1.0", latest: "0.2.0", head: "c9f1219", remoteHead: remoteFull, behindBy: 2,
+  }), true);
+  // 非法戳忽略，回退 git（此处 .git 为空目录，git 失败回空）
+  writeFileSync(join(root, ".beichen-commit"), "not-a-hash\n");
+  assert.equal(deployStampHead(root), "");
+  assert.equal(await localHead(root), "");
 });

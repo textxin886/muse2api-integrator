@@ -187,6 +187,11 @@ location / {
 # 1. 旧 Python 残留确认与停旧（见 §8），确认 18610 空闲
 ss -ltnp | grep -E '18610|17372|18611' || true
 # 2. 上传/更新代码（不覆盖 data/、.env、vendor/ 已装产物）
+#    archive 同步必须用打包脚本：注入部署戳 .beichen-commit（短 hash），
+#    updater 优先读戳判断当前版本（archive 不更新服务器 .git，读旧 HEAD 会误报新版）
+bash packaging/make-deploy-archive.sh /tmp/muse2api-head.tgz
+scp /tmp/muse2api-head.tgz <server>:/tmp/
+ssh <server> 'cd /www/wwwroot/muse2api && tar xzf /tmp/muse2api-head.tgz && cat .beichen-commit'
 # 3. 构建与自检
 bash packaging/deploy-node.sh check   # 只读检查：Node 版本/入口/vendor/env 名
 bash packaging/deploy-node.sh build   # npm ci + build + typecheck（可选 test）

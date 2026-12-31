@@ -1,7 +1,7 @@
 /** GitHub 热更新：查 main/Release、服务器 git 拉取构建重启、exe 下载替换。
  * 保留 .env/data/vendor（git 不跟踪）；失败回滚到更新前 commit 并如实报错。 */
 import { execFile, spawn } from "node:child_process";
-import { createWriteStream, existsSync, readFileSync } from "node:fs";
+import { createWriteStream, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
@@ -35,9 +35,27 @@ function run(cmd: string, args: string[], cwd: string, timeout = 300000): Promis
   });
 }
 
+export const DEPLOY_STAMP = ".beichen-commit";
+
+/** archive 同步不更新服务器 .git，部署戳（短 hash）才是实际部署版本，优先于 git。 */
+export function deployStampHead(root: string): string {
+  try {
+    const stamp = readFileSync(join(root, DEPLOY_STAMP), "utf-8").trim().toLowerCase();
+    return /^[0-9a-f]{7,40}$/.test(stamp) ? stamp : "";
+  } catch { return ""; }
+}
+
 export async function localHead(root: string): Promise<string> {
+  const stamp = deployStampHead(root);
+  if (stamp) return stamp;
   if (!existsSync(join(root, ".git"))) return "";
   try { return (await run("git", ["rev-parse", "HEAD"], root, 15000)).trim(); } catch { return ""; }
+}
+
+/** 短 hash 部署戳与远程全 hash 前缀对齐即同一 commit。 */
+export function sameCommit(a: string, b: string): boolean {
+  const [x, y] = [a.trim().toLowerCase(), b.trim().toLowerCase()];
+  return !!x && !!y && (x.startsWith(y) || y.startsWith(x));
 }
 
 /** 版本判断口径：本地 commit 与 GitHub main 对齐（相同或本地领先）即最新，
@@ -47,7 +65,7 @@ export function decideHasUpdate(o: {
   behindBy?: number | null;
 }): boolean {
   if (o.head && o.remoteHead) {
-    if (o.head === o.remoteHead) return false;
+    if (sameCommit(o.head, o.remoteHead)) return false;
     if (o.behindBy !== null && o.behindBy !== undefined) return o.behindBy > 0;
     return true;
   }
@@ -73,7 +91,7 @@ export async function checkUpdate(root: string) {
   const rel: any = releaseR.status === "fulfilled" ? releaseR.value : {};
   const latest = String(rel?.tag_name ?? "").replace(/^v/, "");
   let behindBy: number | null = null;
-  if (head && remoteHead && head !== remoteHead) {
+  if (head && remoteHead && !sameCommit(head, remoteHead)) {
     try {
       const cmp: any = await (await fetchRetry(
         `https://api.github.com/repos/${REPO}/compare/${remoteHead}...${head}`,
@@ -83,7 +101,7 @@ export async function checkUpdate(root: string) {
     } catch { /* 查不到按有更新处理 */ }
   }
   const hasUpdate = decideHasUpdate({ current, latest, head, remoteHead, behindBy });
-  const newerCommit = hasUpdate && !!head && !!remoteHead && head !== remoteHead;
+  const newerCommit = hasUpdate && !!head && !!remoteHead && !sameCommit(head, remoteHead);
   return {
     ok: true, current, latest: hasUpdate ? (latest || current) : current,
     has_update: hasUpdate,
@@ -98,6 +116,7 @@ export async function checkUpdate(root: string) {
 export async function applyUpdate(root: string): Promise<{ ok: true; message: string }> {
   if (existsSync(join(root, ".git"))) {
     const prev = await localHead(root);
+    const prevStamp = deployStampHead(root);
     let pulled = false;
     let lastErr: unknown;
     for (let i = 0; i < 3 && !pulled; i++) {
@@ -114,11 +133,21 @@ export async function applyUpdate(root: string): Promise<{ ok: true; message: st
     } catch (e) {
       if (prev) {
         await run("git", ["reset", "--hard", prev], root, 60000).catch(() => "");
+        // 回滚后部署戳恢复更新前口径（无戳则删，避免指向已回滚的新版）
+        try {
+          if (prevStamp) writeFileSync(join(root, DEPLOY_STAMP), `${prevStamp}\n`);
+          else rmSync(join(root, DEPLOY_STAMP), { force: true });
+        } catch { /* 戳恢复失败不掩盖构建错误 */ }
         const npm = process.platform === "win32" ? "npm.cmd" : "npm";
         await run(npm, ["--prefix", "backend-node", "run", "build"], root).catch(() => "");
       }
       throw new Error(`构建失败已回滚到更新前版本：${(e as Error).message}`);
     }
+    // 热更新成功后写部署戳，后续检查以戳为准，不受 .git 状态影响
+    try {
+      const head = (await run("git", ["rev-parse", "--short", "HEAD"], root, 15000)).trim();
+      if (/^[0-9a-f]{7,40}$/i.test(head)) writeFileSync(join(root, DEPLOY_STAMP), `${head}\n`);
+    } catch { /* 写戳失败仍可回退 git HEAD 判断 */ }
     scheduleRestart(root);
     return { ok: true, message: "更新完成，服务重启中，约 10 秒后刷新页面" };
   }

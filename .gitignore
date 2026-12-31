@@ -36,3 +36,6 @@ vendor/
 # Node 依赖与构建/验收产物不入库
 node_modules/
 backend-node/accept/
+
+# 部署戳（archive 同步注入，updater 优先读，不进仓库）
+.beichen-commit

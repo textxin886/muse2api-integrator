@@ -59,6 +59,13 @@ check() {
   fi
   [ -n "${MUSE2API_KEY:-}" ] && note "进程环境已注入 MUSE2API_KEY（值不打印）"
 
+  # 部署戳：archive 同步注入，updater 优先读它判断当前 commit
+  if [ -f "$ROOT/.beichen-commit" ]; then
+    note "部署戳 .beichen-commit: $(tr -d '[:space:]' < "$ROOT/.beichen-commit")"
+  else
+    note "无部署戳 .beichen-commit（版本判断回退 git HEAD；archive 同步请用 packaging/make-deploy-archive.sh）"
+  fi
+
   # 端口占用只读提示（部署前确认旧 Python 残留，见 DEPLOY-NODE §8）
   if command -v ss >/dev/null 2>&1; then
     local lines
