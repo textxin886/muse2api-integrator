@@ -2,12 +2,12 @@ name: build
 # 统一构建流水线（只维护一套代码，编译全在 GitHub Actions，不本地编译）：
 # - push main / 手动触发：后端测试 + 编译全部产物做验证，产物在 Artifacts 下载，不发 Release
 # - 打 v* tag：同上 + 自动创建 GitHub Release 上传资产
-# 产物：Windows 绿色包（含工作台 exe + 上号器 exe）、Linux 绿色包、安卓上号器 APK
+# 产物：Windows 绿色包（含工作台 exe + 上号器 exe）、Linux 绿色包
 # 后端为 Node/Fastify（Python 已删除）：绿色包只带 runtime/node 一份运行时
 # （官方 Node v22.24.0 二进制，SHA-256 写死校验）+ vendor/infinite-canvas
 # （@basketikun/infinite-canvas@1.0.0 锁定，MIT 保留 LICENSE/出处）。
-# 工作台 APK 暂时不考虑（主人定版）：android-workbench job 停用，
-# 其 build_apk.py 已随 Python 删除，重启 APK 线时改 Node/shell 构建再启用。
+# 安卓 APK 不再维护（主人定版）：android-workbench 与 android-login job 均停用，
+# Release 不再提供 APK 资产；源码目录保留不删。
 # 仓库不带 data/.env/密钥/代理/账号，运行时数据在用户自己设备上生成。
 on:
   workflow_dispatch:
@@ -117,17 +117,18 @@ jobs:
           path: dist/beichen-workbench.exe
           if-no-files-found: error
 
-  # 停用：工作台 APK 暂时不考虑（主人定版），build_apk.py 已随 Python 删除。
-  # 重启 APK 线时改 Node/shell 构建脚本并去掉 if: false。
+  # 停用：安卓 APK 不再维护（主人定版）。
   android-workbench:
     name: Workbench APK (disabled)
     if: false
     runs-on: ubuntu-22.04
     steps:
-      - run: echo "APK 暂不考虑，job 停用"
+      - run: echo "安卓 APK 不再维护，job 停用"
 
+  # 停用：安卓上号器 APK 不再维护（主人定版），Release 不再带 APK。
   android-login:
-    name: Account login APK
+    name: Account login APK (disabled)
+    if: false
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -151,7 +152,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [green, android-login]
+    needs: [green]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -177,15 +178,15 @@ jobs:
             | `beichen-workbench.exe` | 北晨工作台桌面版 exe（单独下载，改名北晨工作台.exe 后与绿色包同目录运行） |
             | `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `北晨工作台.exe` 开工作台（无黑窗）；上号器 `Muse账号登录器.exe` 也在包根目录 |
             | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
-            | `muse2api-account-login.apk` | 安卓上号器：WebView 登录抓 cookie 同步账号池 |
 
             首次运行自动生成管理密钥并打开工作台窗口（协议内核直连，无需无头浏览器）。
             专业画布（infinite-canvas，MIT，© basketikun）已内嵌绿色包，开箱可用。
             所有环境依赖都在包目录内，不占 C 盘、不写系统环境变量，删文件夹即卸载干净。
+
+            注：安卓 APK 不再维护，后续版本不再提供 APK 下载。
 
             ⭐ 觉得有用欢迎点个 Star 支持一下！
           files: |
             release-assets/beichen-workbench.exe
             release-assets/muse2api-green-windows.zip
             release-assets/muse2api-green-linux.tar.gz
-            release-assets/muse2api-account-login.apk

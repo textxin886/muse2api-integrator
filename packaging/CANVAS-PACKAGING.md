@@ -72,11 +72,6 @@ packaging/canvas-check.mjs          可用性检测 + --smoke 真起探活
 - 本地快速验证可 `--skip-canvas`，但正式出包禁止跳过（CI 不传该参数，
   且有产物校验 + canvas-check.mjs --smoke 把关）。
 
-### 3. 安卓 APK（暂时不考虑，构建停用）
-
-- APK 不带 Node/vendor（手机本地跑不了 Node 服务，体积也不允许）。
-- APK 本轮移出，不为它保留旧画布或 Python；源码保留，构建停用。
-- 重启 APK 线时再定本地模式画布方案（连服务器模式跟随服务器）。
 
 
 ## 体积账（2026-12-31 本机实测，压缩为绿色包口径估算）
@@ -90,7 +85,6 @@ packaging/canvas-check.mjs          可用性检测 + --smoke 真起探活
 | **Linux 绿色包新增** | **~172MB** | **~57MB** | 现 Linux 包约 18MB（tar.gz），新增后约 75MB 量级 |
 | 服务器（宝塔内嵌形态） | ~172MB 磁盘 | — | 用宝塔 Node 则只多 vendor 53MB |
 | Docker 镜像新增 | ~172MB | 层压缩约 57MB | |
-| APK 新增 | 0 | 0 | 不带 Node/vendor |
 
 优化已做：只带 node 二进制（不带 npm/corepack/headers，省约 15MB 解压）、
 只装生产依赖、裁 .map 与异平台 prebuilds。可选再裁（未做，怕功能受损）：
