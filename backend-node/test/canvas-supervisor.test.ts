@@ -28,3 +28,17 @@ test("canvas vendor 完整性：入口与 ui 都非空才 ok", () => {
   assert.equal(noEntry.ok, false);
   assert.match(noEntry.reason, /入口缺失或为空/);
 });
+
+import { injectCanvasTheme } from "../src/modules/canvas.js";
+
+test("画布 HTML 注入 https WebSocket 升级垫片（ws:// 同源改 wss://）", () => {
+  const html = injectCanvasTheme(
+    "<html><head><title>x</title></head><body></body></html>",
+  );
+  assert.match(html, /location\.protocol!=='https:'/);
+  assert.match(html, /'ws:\/\/'\+location\.host/);
+  assert.match(html, /'wss:\/\/'\+url\.slice\(5\)/);
+  // 垫片须在 head 内、本体模块脚本之前注入，且不重复注入
+  assert.ok(html.indexOf("wss://") < html.indexOf("</head>"));
+  assert.equal(injectCanvasTheme(html), html);
+});

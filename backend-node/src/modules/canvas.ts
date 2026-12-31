@@ -51,9 +51,25 @@ const HOME_SHIM =
   `<script>document.addEventListener('click',function(e){` +
   `var a=e.target.closest&&e.target.closest('a[href="/"]');` +
   `if(a){e.preventDefault();location.href='/create';}},true);</script>`;
+// 画布本体写死 ws://${location.host} 连 /api/storage/events 与 /events；
+// https 页面上 new WebSocket('ws://域名') 同步抛 SecurityError（混合内容），
+// 启动链在读 workspace-config 前就断，整页「暂时无法打开工作台」。
+// 垫片在本体模块加载前把同源 ws:// 升级为 wss://，http 页面保持原样。
+const WS_SHIM =
+  `<script>(function(){if(location.protocol!=='https:')return;` +
+  `var Native=window.WebSocket;` +
+  `function Upgraded(url,protocols){` +
+  `if(typeof url==='string'&&url.indexOf('ws://'+location.host)===0)` +
+  `url='wss://'+url.slice(5);` +
+  `return protocols===undefined?new Native(url):new Native(url,protocols);}` +
+  `Upgraded.prototype=Native.prototype;` +
+  `Upgraded.CONNECTING=Native.CONNECTING;Upgraded.OPEN=Native.OPEN;` +
+  `Upgraded.CLOSING=Native.CLOSING;Upgraded.CLOSED=Native.CLOSED;` +
+  `window.WebSocket=Upgraded;})();</script>`;
 export const CANVAS_THEME_INJECT =
   `<!-- muse2api canvas-pro theme (self-written, upstream: basketikun/infinite-canvas MIT) -->` +
   `<style id="muse2api-canvas-theme">${THEME_CSS}</style>` +
+  WS_SHIM +
   HOME_SHIM;
 
 export function injectCanvasTheme(html: string): string {
