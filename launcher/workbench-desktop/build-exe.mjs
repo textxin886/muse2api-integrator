@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 构建 Muse2API工作台.exe（Windows 桌面壳，单文件、无黑窗）。
+ * 构建 北晨工作台.exe（Windows 桌面壳，单文件、无黑窗）。
  * （原 build_exe.py 的 Node 等价实现。）
  *
  * 工具链二选一，自动探测：zig（推荐，交叉编译）或 MSVC cl + rc。
@@ -37,7 +37,7 @@ function version() {
 
 const argv = process.argv.slice(2);
 const outIdx = argv.indexOf("--out");
-const out = resolve(outIdx >= 0 ? argv[outIdx + 1] : join(HERE, "Muse2API工作台.exe"));
+const out = resolve(outIdx >= 0 ? argv[outIdx + 1] : join(HERE, "北晨工作台.exe"));
 const noLoader = argv.includes("--no-loader");
 mkdirSync(dirname(out), { recursive: true });
 

@@ -129,7 +129,7 @@ static void ensureDir(const std::string& path) {
 static std::string localAppDir() {
     wchar_t buf[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) return wu8(std::wstring(buf)) + "\\Muse2API工作台";
+    if (n > 0 && n < MAX_PATH) return wu8(std::wstring(buf)) + "\\北晨工作台";
     return exeDir();
 }
 // 包目录可写才把 WebView2 数据/loader 放包内（绿色便携）；只读安装目录回退 LOCALAPPDATA

@@ -168,7 +168,7 @@ function buildWorkbenchDesktop(out, platform) {
   }
   run(process.execPath, [
     join(ROOT, "launcher", "workbench-desktop", "build-exe.mjs"),
-    "--out", join(out, "Muse2API工作台.exe"),
+    "--out", join(out, "北晨工作台.exe"),
   ]);
 }
 

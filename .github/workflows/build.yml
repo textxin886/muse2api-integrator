@@ -94,7 +94,7 @@ jobs:
           node packaging/canvas-check.mjs --root "$pkg" --smoke
           if [ "${{ matrix.platform }}" = "windows" ]; then
             test -f "$pkg/Muse账号登录器.exe"
-            test -f "$pkg/Muse2API工作台.exe"
+            test -f "$pkg/北晨工作台.exe"
             test -f "$pkg/config.example.json"
             node -e "const c=require('./$pkg/config.example.json'); if(c.api_key||c.proxy) throw new Error('config must not contain credentials')"
           fi
@@ -105,6 +105,12 @@ jobs:
           path: |
             dist/muse2api-green-${{ matrix.platform }}.zip
             dist/muse2api-green-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'windows'
+        with:
+          name: beichen-workbench-exe
+          path: dist/muse2api-green-windows/北晨工作台.exe
           if-no-files-found: error
 
   # 停用：工作台 APK 暂时不考虑（主人定版），build_apk.py 已随 Python 删除。
@@ -164,7 +170,8 @@ jobs:
 
             | 文件 | 说明 |
             |---|---|
-            | `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `Muse2API工作台.exe` 开工作台（无黑窗）；上号器 `Muse账号登录器.exe` 也在包根目录 |
+            | `北晨工作台.exe` | 北晨工作台桌面版 exe（单独下载，需与绿色包同目录运行） |
+            | `muse2api-green-windows.zip` | Windows 绿色包，解压双击 `北晨工作台.exe` 开工作台（无黑窗）；上号器 `Muse账号登录器.exe` 也在包根目录 |
             | `muse2api-green-linux.tar.gz` | Linux 绿色包，解压运行启动器 |
             | `muse2api-account-login.apk` | 安卓上号器：WebView 登录抓 cookie 同步账号池 |
 
@@ -174,6 +181,7 @@ jobs:
 
             ⭐ 觉得有用欢迎点个 Star 支持一下！
           files: |
+            release-assets/北晨工作台.exe
             release-assets/muse2api-green-windows.zip
             release-assets/muse2api-green-linux.tar.gz
             release-assets/muse2api-account-login.apk

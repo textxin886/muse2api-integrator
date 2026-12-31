@@ -25,7 +25,7 @@ BEGIN
             VALUE "FileVersion", WB_VER_STR
             VALUE "InternalName", "Muse2APIWorkbench"
             VALUE "LegalCopyright", "非官方社区工具，与 Meta / Muse 官方无关"
-            VALUE "OriginalFilename", "Muse2API工作台.exe"
+            VALUE "OriginalFilename", "北晨工作台.exe"
             VALUE "ProductName", "Muse2API 工作台"
             VALUE "ProductVersion", WB_VER_STR
         END
