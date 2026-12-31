@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { install as installCanvas } from "./install-canvas.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -141,7 +141,58 @@ function buildNative(out, platform) {
   }
 }
 
-function buildAccountLogin(out, platform) {
+/** 从微软官方 NuGet 取 x64 WebView2Loader.dll 生成嵌入头文件。
+ * 用 Node fetch + 内置 zip 解析，不依赖 PowerShell（CI 上 PS 取包失败过）。 */
+async function fetchWebView2LoaderHdr(here) {
+  const version = "1.0.2903.40";
+  const url = `https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/${version}`;
+  console.log(`[build] 取 WebView2Loader ${version}（NuGet）…`);
+  const r = await fetch(url, { redirect: "follow" });
+  if (!r.ok) throw new Error(`NuGet 取 WebView2 包失败 HTTP ${r.status}`);
+  const zip = Buffer.from(await r.arrayBuffer());
+  const entry = "build/native/x64/WebView2Loader.dll";
+  let eocd = -1;
+  for (let i = zip.length - 22; i >= Math.max(0, zip.length - 22 - 65536); i--) {
+    if (zip.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("NuGet 包不是有效 zip");
+  const count = zip.readUInt16LE(eocd + 10);
+  let off = zip.readUInt32LE(eocd + 16);
+  let dll = null;
+  for (let n = 0; n < count && off + 46 <= zip.length; n++) {
+    if (zip.readUInt32LE(off) !== 0x02014b50) break;
+    const method = zip.readUInt16LE(off + 10);
+    const compSize = zip.readUInt32LE(off + 20);
+    const nameLen = zip.readUInt16LE(off + 28);
+    const extraLen = zip.readUInt16LE(off + 30);
+    const commentLen = zip.readUInt16LE(off + 32);
+    const localOff = zip.readUInt32LE(off + 42);
+    const name = zip.subarray(off + 46, off + 46 + nameLen).toString("utf-8");
+    if (name === entry) {
+      const lNameLen = zip.readUInt16LE(localOff + 26);
+      const lExtraLen = zip.readUInt16LE(localOff + 28);
+      const start = localOff + 30 + lNameLen + lExtraLen;
+      const comp = zip.subarray(start, start + compSize);
+      dll = method === 0 ? Buffer.from(comp)
+          : method === 8 ? inflateRawSync(comp) : null;
+      break;
+    }
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  if (!dll || dll.length < 50000 || dll[0] !== 0x4d || dll[1] !== 0x5a)
+    throw new Error("NuGet 包里没抽到有效的 x64 WebView2Loader.dll");
+  const lines = ["// 由 packaging/build-green.mjs 生成，勿手改、勿进 git。",
+                 "static const unsigned char kWebView2LoaderDll[] = {"];
+  for (let i = 0; i < dll.length; i += 16) {
+    lines.push("  " + [...dll.subarray(i, i + 16)]
+      .map((b) => "0x" + b.toString(16).toUpperCase().padStart(2, "0")).join(",") + ",");
+  }
+  lines.push("};");
+  writeFileSync(join(here, "webview2_loader_bytes.h"), lines.join("\n") + "\n");
+  console.log(`[build] WebView2Loader 已嵌入头文件（${dll.length} 字节）`);
+}
+
+async function buildAccountLogin(out, platform) {
   if (platform !== "windows") return;
   const here = join(ROOT, "launcher", "account-login");
   const dst = join(out, "Muse账号登录器.exe");
@@ -152,10 +203,7 @@ function buildAccountLogin(out, platform) {
     // 永远误报「没有内置浏览器」回退外部窗口。取不到就让构建失败，
     // 绝不静默出一个缺组件的 exe。
     const loaderHdr = join(here, "webview2_loader_bytes.h");
-    if (!existsSync(loaderHdr)) {
-      run("powershell", ["-ExecutionPolicy", "Bypass", "-File",
-                         join(here, "fetch_webview2_loader.ps1")]);
-    }
+    if (!existsSync(loaderHdr)) await fetchWebView2LoaderHdr(here);
     if (!existsSync(loaderHdr) || statSync(loaderHdr).size < 10000)
       throw new Error("webview2_loader_bytes.h 缺失/过小，登录器会缺 WebView2Loader 组件，停止构建");
     run(zig, ["rc", "/c", "65001", "/I", ".", "app.rc", "app.res"], { cwd: here });
@@ -280,7 +328,7 @@ async function main(argv) {
   console.log("[build] 编译原生启动器…");
   buildNative(out, args.platform);
   console.log("[build] 编译上号器 exe（windows）…");
-  buildAccountLogin(out, args.platform);
+  await buildAccountLogin(out, args.platform);
   console.log("[build] 编译工作台桌面版 exe（windows）…");
   buildWorkbenchDesktop(out, args.platform);
   rmSync(join(out, "tmp"), { recursive: true, force: true });

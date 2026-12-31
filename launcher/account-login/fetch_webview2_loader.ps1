@@ -2,12 +2,13 @@
 # 生成 webview2_loader_bytes.h 嵌入 exe，保持单文件分发。
 # 用法: powershell -ExecutionPolicy Bypass -File fetch_webview2_loader.ps1
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $version = "1.0.2903.40"
 $dir = $PSScriptRoot
 $tmp = Join-Path $env:TEMP "webview2-sdk-$version"
 $nupkg = Join-Path $tmp "pkg.zip"
 New-Item -ItemType Directory -Force $tmp | Out-Null
-Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$version" -OutFile $nupkg
+Invoke-WebRequest -UseBasicParsing "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$version" -OutFile $nupkg
 Expand-Archive -Force $nupkg (Join-Path $tmp "pkg")
 $dll = Join-Path $tmp "pkg\build\native\x64\WebView2Loader.dll"
 if (-not (Test-Path $dll)) { throw "包里没找到 x64 WebView2Loader.dll" }
