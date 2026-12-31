@@ -58,7 +58,7 @@ export default {
   emits: ["go"],
   data: () => ({ tab: "create", mode: "agent", model: "muse-spark",
     text: "", refs: [], busy: false, result: null, error: "",
-    media: [], modes: MODES, prompts: PROMPTS }),
+    media: [], modes: MODES, prompts: PROMPTS, extModels: [] }),
   computed: {
     greeting() {
       const h = new Date().getHours();
@@ -68,7 +68,12 @@ export default {
       if (h < 18) return "下午好";
       return "晚上好";
     },
-    models() { return MODELS[this.mode] || MODELS.agent; },
+    models() {
+      const cap = { agent: "chat", image: "image", video: "video", audio: "chat" }[this.mode];
+      const ext = this.extModels.filter(m => m.capability === cap)
+        .map(m => [m.id, m.label + " · 外部"]);
+      return [...(MODELS[this.mode] || MODELS.agent), ...ext];
+    },
     placeholder() {
       return { agent: "描述你想完成的任务，助理会先拆解再动手…",
         image: "描述想要的画面，可加参考图…",
@@ -83,6 +88,7 @@ export default {
     summary(s) { if (s) this.media = (s.media || []).slice(0, 8); },
   },
   async mounted() {
+    try { this.extModels = (await api.externalModels()).models || []; } catch { /* 无外部渠道 */ }
     if (this.summary) { this.media = (this.summary.media || []).slice(0, 8); return; }
     try { this.media = ((await api.media()).media || []).slice(0, 8); }
     catch { /* 素材区拉不到不报错 */ }
@@ -117,7 +123,11 @@ export default {
       const refs = this.refs.map(r => r.url);
       try {
         let r;
-        if (this.mode === "image") r = await api.createImage(prompt, refs);
+        if (String(this.model).startsWith("ext:"))
+          r = await api.externalGenerate({ kind: this.mode === "audio" ? "chat" : this.mode,
+            model: this.model, prompt, refs,
+            role: this.mode === "agent" ? "你是创作助理，先拆解任务再给出可执行的结果。" : undefined });
+        else if (this.mode === "image") r = await api.createImage(prompt, refs);
         else if (this.mode === "video")
           r = await api.createVideo(prompt, refs,
             this.model === "muse-video" ? null : this.model);

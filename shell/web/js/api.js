@@ -134,6 +134,13 @@ export const api = {
   createVideo: (prompt, refs = [], model = null) =>
     postTask("/api/canvas/video", { prompt, first_frame: refs[0] || null,
       refs: refs.slice(1), model }),
+  externalChannels: () => req("/api/external-channels"),
+  externalChannelCreate: (body) => post("/api/external-channels", body),
+  externalChannelUpdate: (id, body) => req(`/api/external-channels/${seg(id)}`,
+    { method: "PUT", body: JSON.stringify(body) }),
+  externalChannelDelete: (id) => req(`/api/external-channels/${seg(id)}`, { method: "DELETE" }),
+  externalModels: () => req("/api/external-models"),
+  externalGenerate: (body) => post("/api/external/generate", body),
   createChat: (message, role) =>
     postTask("/api/chat/single", { member: { name: "创作助理", role },
       message, history: [] }),

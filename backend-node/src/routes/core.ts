@@ -30,6 +30,7 @@ import { basename, extname, join, resolve, sep } from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
+import { ExternalChannels, forwardExternal } from "../external-channels.js";
 import { CANVAS_API_PREFIXES, type AuthService } from "../auth.js";
 import {
   HttpError,
@@ -363,6 +364,82 @@ export function registerCoreRoutes(
       exists: existsSync(dataDir),
       note: "Node 版协议直连，不使用无头浏览器，无浏览器数据目录",
     };
+  });
+
+  // ---- 自定义 OpenAI 兼容渠道（千问等）：配置 CRUD + 工作台转发 ----
+  const extChannels = new ExternalChannels(config.dataDir);
+  app.get("/api/external-channels", async () => ({ channels: extChannels.publicList() }));
+  app.post("/api/external-channels", async (req) => ({ ok: true, channel: extChannels.upsert(bodyOf(req)) }));
+  app.put("/api/external-channels/:id", async (req) => ({
+    ok: true, channel: extChannels.upsert(bodyOf(req), String((req.params as JsonObject).id)),
+  }));
+  app.delete("/api/external-channels/:id", async (req) => {
+    if (!extChannels.remove(String((req.params as JsonObject).id)))
+      throw new HttpError(404, "渠道不存在");
+    return { ok: true };
+  });
+  app.get("/api/external-models", async () => ({ models: extChannels.models() }));
+  // 工作台聊天/生图/生视频选外部模型时走这里，后端带钥转发并归一结果
+  app.post("/api/external/generate", async (req) => {
+    const b = bodyOf(req);
+    const kind = String(b.kind ?? "chat");
+    const cap = kind === "image" ? "image" : kind === "video" ? "video" : "chat";
+    const hit = extChannels.resolve(b.model, cap as never);
+    if (!hit) throw new HttpError(400, "model 须为外部模型 id（ext:渠道:模型）");
+    const { channel, model } = hit;
+    const prompt = String(b.prompt ?? b.message ?? "").trim();
+    if (!prompt) throw new HttpError(400, "prompt 不能为空");
+    const refs = Array.isArray(b.refs) ? (b.refs as string[]).filter(Boolean) : [];
+    let path = "/chat/completions"; let payload: JsonObject;
+    if (cap === "chat") {
+      payload = { model: model.id, messages: [
+        ...(b.role ? [{ role: "system", content: String(b.role) }] : []),
+        { role: "user", content: prompt }], stream: false };
+    } else if (cap === "image") {
+      path = "/images/generations";
+      payload = { model: model.id, prompt, n: 1, ...(b.size ? { size: b.size } : {}) };
+      if (refs.length) payload.image = refs.length === 1 ? refs[0] : refs;
+    } else {
+      path = "/videos";
+      payload = { model: model.id, prompt, ...(b.seconds ? { seconds: b.seconds } : {}),
+        ...(refs[0] ? { first_frame: refs[0], input_reference: refs[0] } : {}) };
+    }
+    const resp = await forwardExternal(channel, path, {
+      body: JSON.stringify(payload), contentType: "application/json" });
+    const data = (await resp.json().catch(() => ({}))) as JsonObject;
+    if (!resp.ok) {
+      const msg = (data.error as JsonObject)?.message ?? data.message ?? `上游 HTTP ${resp.status}`;
+      throw new HttpError(resp.status >= 400 && resp.status < 600 ? resp.status : 502,
+        `外部渠道「${channel.name}」：${String(msg)}`);
+    }
+    if (cap === "chat") {
+      const text = String(((data.choices as JsonObject[])?.[0]?.message as JsonObject)?.content ?? "");
+      return { ok: true, text, reply: text, model: b.model, raw: data };
+    }
+    if (cap === "image") {
+      const item = (data.data as JsonObject[])?.[0] ?? {};
+      const url = String(item.url ?? (item.b64_json ? `data:image/png;base64,${item.b64_json}` : ""));
+      return { ok: true, url, model: b.model, raw: data };
+    }
+    // 视频：任务型上游轮询到完成（最多约 10 分钟），直出 url 则直接回
+    let task = data;
+    const tid = String(task.id ?? task.task_id ?? "");
+    const directUrl = String(task.url ?? task.video_url ?? "");
+    if (tid && !directUrl) {
+      for (let i = 0; i < 120; i++) {
+        const st = String(task.status ?? "").toLowerCase();
+        if (["completed", "succeeded", "success", "done"].includes(st)) break;
+        if (["failed", "error", "cancelled"].includes(st))
+          throw new HttpError(502, `外部视频任务失败：${String((task.error as JsonObject)?.message ?? task.error ?? st)}`);
+        await new Promise((r) => setTimeout(r, 5000));
+        const pr = await forwardExternal(channel, `/videos/${encodeURIComponent(tid)}`, { method: "GET" });
+        task = (await pr.json().catch(() => ({}))) as JsonObject;
+        if (!pr.ok) throw new HttpError(502, `外部视频轮询失败 HTTP ${pr.status}（该家视频接口可能非 OpenAI /videos 格式）`);
+      }
+    }
+    const url = String(task.url ?? task.video_url ?? (task.data as JsonObject)?.url ?? "");
+    return { ok: true, url, task_id: tid, status: task.status ?? (url ? "completed" : "in_progress"),
+      model: b.model, raw: task };
   });
 
   // ---- 任务 / 台账 / 清理 / 更新（侧边栏入口不再 501） ----

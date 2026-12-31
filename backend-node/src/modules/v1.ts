@@ -62,6 +62,7 @@ import {
   type JsonObject,
   type ModuleContext,
 } from "./context.js";
+import { ExternalChannels, forwardExternal, parseExtModel, type Capability } from "../external-channels.js";
 
 function sendErr(
   reply: FastifyReply,
@@ -414,9 +415,67 @@ export async function registerV1(
     return next ?? task;
   }
 
+
+  // ---- 自定义 OpenAI 兼容渠道转发（ext:渠道:模型）----
+  const extChannels = new ExternalChannels(mc.dataDir);
+  async function sendUpstream(reply: FastifyReply, resp: Response, rewriteVideoId?: string): Promise<FastifyReply> {
+    const ctype = resp.headers.get("content-type") ?? "";
+    if (ctype.includes("text/event-stream") && resp.body) {
+      reply.hijack();
+      reply.raw.writeHead(resp.status, { "content-type": ctype, "cache-control": "no-cache", "x-accel-buffering": "no" });
+      const reader = resp.body.getReader();
+      for (;;) { const { done, value } = await reader.read(); if (done) break; reply.raw.write(Buffer.from(value)); }
+      reply.raw.end(); return reply;
+    }
+    if (ctype.includes("application/json") || ctype.includes("+json")) {
+      const data = (await resp.json().catch(() => ({}))) as JsonObject;
+      if (rewriteVideoId && data && typeof data === "object" && "id" in data) data.id = rewriteVideoId;
+      return reply.code(resp.status).send(data);
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    return reply.code(resp.status).type(ctype || "application/octet-stream").send(buf);
+  }
+  /** JSON 体外部模型转发；返回 true 表示已处理。 */
+  async function tryExternalJson(req: FastifyRequest, reply: FastifyReply, cap: Capability, path: string): Promise<boolean> {
+    const body = jsonBody(req);
+    if (!body || !parseExtModel(body.model)) return false;
+    try {
+      const hit = extChannels.resolve(body.model, cap)!;
+      const payload = { ...body, model: hit.model.id };
+      const resp = await forwardExternal(hit.channel, path, { body: JSON.stringify(payload), contentType: "application/json" });
+      const wrap = cap === "video" ? undefined : undefined;
+      void wrap;
+      if (cap === "video" && resp.ok) {
+        const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
+        if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; data.model = body.model; return reply.code(resp.status).send(data), true; }
+      }
+      await sendUpstream(reply, resp); return true;
+    } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
+  }
+  /** multipart 外部模型转发（edits/videos）：原始字节透传，model 字段值替换为上游 id。 */
+  async function tryExternalMultipart(req: FastifyRequest, reply: FastifyReply, cap: Capability, path: string): Promise<boolean> {
+    const raw = await readBodyBuffer(req);
+    const text = raw.toString("latin1");
+    const m = /ext:[A-Za-z0-9_-]+:[^\s"'\r\n]+/.exec(text);
+    if (!m) { (req as unknown as JsonObject).__rawBody = raw; return false; }
+    try {
+      const hit = extChannels.resolve(m[0], cap)!;
+      const body = Buffer.from(text.split(m[0]).join(hit.model.id), "latin1");
+      const resp = await forwardExternal(hit.channel, path, { body, contentType: String(req.headers["content-type"] ?? "multipart/form-data") });
+      if (cap === "video" && resp.ok) {
+        const data = (await resp.clone().json().catch(() => null)) as JsonObject | null;
+        if (data?.id) { data.id = `ext:${hit.channel.id}:${String(data.id)}`; return reply.code(resp.status).send(data), true; }
+      }
+      await sendUpstream(reply, resp); return true;
+    } catch (e) { const i = errorInfo(e); sendErr(reply, i.status, i.message, i.type, i.code); return true; }
+  }
+
   app.get("/v1/models", { errorHandler: v1ErrorHandler() }, async (req, reply) => {
     if (!(await guardV1(mc, req, reply))) return reply;
-    return modelsListBody();
+    const base = modelsListBody();
+    (base.data as JsonObject[]).push(...extChannels.models().map((m) => ({
+      id: m.id, object: "model", created: 0, owned_by: m.channel_name, capability: m.capability })));
+    return base;
   });
 
   app.get(
@@ -425,6 +484,8 @@ export async function registerV1(
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
       const modelId = (req.params as { model_id: string }).model_id;
+      const extHit = extChannels.models().find((m) => m.id === modelId);
+      if (extHit) return { id: extHit.id, object: "model", created: 0, owned_by: extHit.channel_name, capability: extHit.capability };
       const resolved = resolveModel(modelId, "");
       const found = MODELS.find((m) => m.id === resolved);
       if (!found) {
@@ -439,6 +500,7 @@ export async function registerV1(
     { errorHandler: v1ErrorHandler(), bodyLimit: 32 * 1024 * 1024 },
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
+      if (await tryExternalJson(req, reply, "chat", "/chat/completions")) return reply;
       const body = jsonBody(req);
       if (!body) return sendErr(reply, 400, "请求体必须是 JSON 对象");
       const parsed = chatTurns(body.messages);
@@ -478,6 +540,7 @@ export async function registerV1(
       if (!(await guardV1(mc, req, reply))) return reply;
       const body = jsonBody(req);
       if (!body) return sendErr(reply, 400, "请求体必须是 JSON 对象");
+      if (parseExtModel(body.model)) return sendErr(reply, 400, "外部渠道模型请用 /v1/chat/completions（OpenAI 格式），responses 暂不转发", "invalid_request_error", "external_responses_unsupported", "model");
       const parsed = responsesTurns(body);
       if (!parsed) {
         return sendErr(reply, 400, "input 必须是非空字符串或消息数组", "invalid_request_error", null, "input");
@@ -511,6 +574,7 @@ export async function registerV1(
       if (!body) {
         return reply.code(400).send(anthropicErrorBody(400, "请求体必须是 JSON 对象"));
       }
+      if (parseExtModel(body.model)) return reply.code(400).send(anthropicErrorBody(400, "外部渠道模型请用 /v1/chat/completions（OpenAI 格式）"));
       const parsed = anthropicTurns(body);
       if (!parsed) {
         return reply.code(400).send(anthropicErrorBody(400, "messages 必须是非空数组"));
@@ -542,6 +606,7 @@ export async function registerV1(
       if (!(await guardV1(mc, req, reply))) return reply;
       const body = jsonBody(req);
       if (!body) return sendErr(reply, 400, "请求体必须是 JSON 对象");
+      if (await tryExternalJson(req, reply, "image", "/images/generations")) return reply;
       const prompt = String(body.prompt ?? "").trim();
       if (!prompt) return sendErr(reply, 400, "prompt 不能为空", "invalid_request_error", null, "prompt");
       const n = clampN(body.n);
@@ -564,6 +629,7 @@ export async function registerV1(
     { errorHandler: v1ErrorHandler(), bodyLimit: MAX_MULTIPART_BYTES },
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
+      if (await tryExternalMultipart(req, reply, "image", "/images/edits")) return reply;
       const form = await formBody(req, reply);
       if (!form) return reply;
       const prompt = String(form.fields.prompt ?? "").trim();
@@ -593,6 +659,9 @@ export async function registerV1(
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
       const ctype = String(req.headers["content-type"] ?? "").toLowerCase();
+      if (ctype.includes("multipart") || ctype.includes("urlencoded")) {
+        if (await tryExternalMultipart(req, reply, "video", "/videos")) return reply;
+      } else if (await tryExternalJson(req, reply, "video", "/videos")) return reply;
       let prompt = "";
       let model = "muse-video";
       let seconds: unknown = null;
@@ -672,6 +741,14 @@ export async function registerV1(
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
       const videoId = (req.params as { video_id: string }).video_id;
+      const extVid = /^ext:([A-Za-z0-9_-]+):(.+)$/.exec(videoId);
+      if (extVid) {
+        const ch = extChannels.list().find((c) => c.id === extVid[1]);
+        if (!ch) return sendErr(reply, 404, "外部渠道不存在", "invalid_request_error", "channel_not_found");
+        try { const resp = await forwardExternal(ch, `/videos/${encodeURIComponent(extVid[2])}`, { method: "GET" });
+          return await sendUpstream(reply, resp, videoId);
+        } catch (e) { const i = errorInfo(e); return sendErr(reply, i.status, i.message, i.type, i.code); }
+      }
       try {
         const task = await refreshVideoTask(videoId, videoTasks.get(videoId));
         if (!task) {
@@ -691,6 +768,14 @@ export async function registerV1(
     async (req, reply) => {
       if (!(await guardV1(mc, req, reply))) return reply;
       const videoId = (req.params as { video_id: string }).video_id;
+      const extVidC = /^ext:([A-Za-z0-9_-]+):(.+)$/.exec(videoId);
+      if (extVidC) {
+        const ch = extChannels.list().find((c) => c.id === extVidC[1]);
+        if (!ch) return sendErr(reply, 404, "外部渠道不存在", "invalid_request_error", "channel_not_found");
+        try { const resp = await forwardExternal(ch, `/videos/${encodeURIComponent(extVidC[2])}/content`, { method: "GET" });
+          return await sendUpstream(reply, resp);
+        } catch (e) { const i = errorInfo(e); return sendErr(reply, i.status, i.message, i.type, i.code); }
+      }
       let task: VideoTask | undefined;
       try {
         task = await refreshVideoTask(videoId, videoTasks.get(videoId));

@@ -7,8 +7,12 @@ export default {
     msgs: [], input: "", sending: false,
     memory: localStorage.getItem("wb_assistant_memory") || "",
     skills: JSON.parse(localStorage.getItem("wb_assistant_skills") || "[]"),
-    newSkill: "",
+    newSkill: "", model: "muse-spark", extModels: [],
   }),
+  async mounted() {
+    try { this.extModels = ((await api.externalModels()).models || [])
+      .filter(m => m.capability === "chat"); } catch { /* 无 */ }
+  },
   methods: {
     async send() {
       const text = this.input.trim();
@@ -20,7 +24,9 @@ export default {
         const role = "你是工作台小助理，帮主人创作与管理。" +
           (this.memory ? `\n长期记忆：${this.memory}` : "") +
           (this.skills.length ? `\n已启用技能：${this.skills.join("、")}` : "");
-        const r = await api.createChat(text, role);
+        const r = String(this.model).startsWith("ext:")
+          ? await api.externalGenerate({ kind: "chat", model: this.model, prompt: text, role })
+          : await api.createChat(text, role);
         const reply = r?.reply || r?.text || r?.content || JSON.stringify(r);
         this.msgs.push({ role: "assistant", text: String(reply) });
       } catch (e) {
@@ -45,7 +51,11 @@ export default {
   template: `
   <div>
     <div class="wb-card">
-      <h3>小助理 <span class="muted">Agent Hub · 模型 muse-spark（自家 /v1）· 工具经 MCP 暴露</span></h3>
+      <h3>小助理 <span class="muted">Agent Hub · 工具经 MCP 暴露</span>
+        <el-select v-model="model" size="small" style="width:260px;margin-left:10px">
+          <el-option label="muse-spark · 自家账号池" value="muse-spark" />
+          <el-option v-for="m in extModels" :key="m.id" :label="m.label + ' · 外部'" :value="m.id" />
+        </el-select></h3>
       <div style="max-height:420px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px 0">
         <div v-if="!msgs.length" class="muted">问我创作、画布、账号池的事，或让我帮你写提示词。</div>
         <div v-for="(m,i) in msgs" :key="i" :style="{alignSelf:m.role==='user'?'flex-end':'flex-start',maxWidth:'80%',background:m.role==='user'?'#2b4acb':'#26272e',color:'#eee',padding:'10px 14px',borderRadius:'12px',whiteSpace:'pre-wrap'}">{{ m.text }}</div>

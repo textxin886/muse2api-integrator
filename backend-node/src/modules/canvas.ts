@@ -74,6 +74,7 @@ export function mergeCanvasChannels(
   baseUrl: string,
   apiKey: string,
   keyNeedsWrite = true,
+  externalModels: { id: string; capability: string }[] = [],
 ): { channels: JsonObject[]; changed: boolean } {
   const channels: JsonObject[] = Array.isArray(existing)
     ? (structuredClone(existing) as JsonObject[])
@@ -132,6 +133,16 @@ export function mergeCanvasChannels(
   for (const want of CANVAS_CHANNEL_MODELS) {
     if (!have.has(`${want.name}\u0000${want.capability}`)) {
       models.push({ ...want });
+      changed = true;
+    }
+  }
+  // 自定义 OpenAI 兼容渠道模型同步进画布渠道（经自家 /v1 转发，钥不出服务端）
+  const scriptFor: Record<string, string> = { chat: "openai-chat-text", text: "openai-chat-text", image: "openai-image", video: "openai-video" };
+  const capFor: Record<string, string> = { chat: "text", text: "text", image: "image", video: "video" };
+  for (const m of externalModels) {
+    const cap = capFor[m.capability] ?? "text";
+    if (!have.has(`${m.id}\u0000${cap}`)) {
+      models.push({ name: m.id, capability: cap, scriptId: scriptFor[m.capability] ?? "openai-chat-text" });
       changed = true;
     }
   }
@@ -195,11 +206,18 @@ export async function ensureCanvasChannel(
       : data && Array.isArray(data.channels)
         ? data.channels
         : [];
+    let externalModels: { id: string; capability: string }[] = [];
+    try {
+      const { ExternalChannels } = await import("../external-channels.js");
+      externalModels = new ExternalChannels(mc.dataDir).models()
+        .map((m) => ({ id: m.id, capability: m.capability }));
+    } catch { /* 无外部渠道不阻塞预置 */ }
     const { channels, changed } = mergeCanvasChannels(
       existing,
       baseUrl,
       mc.adminKey,
       opts.keyNeedsWrite ?? true,
+      externalModels,
     );
     if (changed) {
       const putResp = await doFetch(`${origin}/api/channels`, {
