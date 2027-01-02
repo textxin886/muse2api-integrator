@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.13";
+static const char* kAppVersion = "0.3.14";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -2252,8 +2252,10 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
              normalizeProxy(proxy, sp.scheme) ==
                  normalizeProxy(readSystemProxy(), sp.scheme));
         if (proxyIsSystem) {
-            logLine("… 走电脑系统代理（WebView2 默认跟随，不传 --proxy-server 参数）");
-            proxyArg.clear();
+            // 真机验证：WebView2 不会自动跟随系统代理（v0.3.13 不传参数
+            // 导航超时），必须显式传 --proxy-server；此前 0x80070057 是
+            // options 的 Language/TargetVersion 为空所致，与代理参数无关。
+            logLine("… 走电脑系统代理（显式传 --proxy-server 参数）");
         }
     }
     CreateEnvFn createEnv = loadWebView2Loader();
@@ -2371,7 +2373,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
         });
     if (!origProxyArg.empty())
         logLine("… 内置浏览器代理参数 --proxy-server=" + origProxyArg +
-                (proxyIsSystem ? "（系统代理，参数不传、靠默认跟随）" : ""));
+                (proxyIsSystem ? "（系统代理）" : ""));
     HRESULT hr = createEnv(nullptr, u8w(userData).c_str(),
                            (void*)options, envHandler);
     if (FAILED(hr)) {
