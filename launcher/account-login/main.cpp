@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.9";
+static const char* kAppVersion = "0.3.10";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -3371,10 +3371,6 @@ static void layoutMain() {
     moveCtl(g_open, x + bw + S(8), y, bw, S(36));
     moveCtl(g_cancel, x + (bw + S(8)) * 2, y, bw, S(36));
     y += S(44);
-    int hw = (cw - S(8)) / 2;
-    moveCtl(g_batchFile, x, y, hw, S(36));
-    moveCtl(g_batchPaste, x + hw + S(8), y, hw, S(36));
-    y += S(44);
     moveCtl(g_status, x, y, cw, S(36)); y += S(42);
     // 剩余高度分给账号列表与日志区
     int remain = H - margin - y - S(44); // 两个小标题
@@ -3852,8 +3848,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (id == 101) onTestConnection(hwnd);
             else if (id == 102) onOpenWorkbench();
             else if (id == 103) onCancel();
-            else if (id == 105) onBatchFile();
-            else if (id == 106) onBatchPaste();
             else if (id >= 107 && id <= 109) {
                 if (!g_guiBatchRunning && g_state == 0)
                     applyProxyMode(id - 107, true);
@@ -4203,8 +4197,6 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     g_open = button("打开工作台", 102);
     g_cancel = button("取消", 103);
     EnableWindow(g_cancel, FALSE);
-    g_batchFile = button("批量文件上号", 105);
-    g_batchPaste = button("粘贴批量上号", 106);
     g_status = label("填好点「登录并同步」；配置保存在 exe 同目录 config.json。");
     g_lblList = label("账号列表");
     g_list = CreateWindowExW(0, L"LISTBOX", L"",
