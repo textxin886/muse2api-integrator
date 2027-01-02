@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.12";
+static const char* kAppVersion = "0.3.13";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1825,8 +1825,13 @@ struct WvEnvOptions {
     static HRESULT STDMETHODCALLTYPE putArgs(WvEnvOptions* s, LPCWSTR v) {
         s->args = v ? v : L""; return S_OK;
     }
-    static HRESULT STDMETHODCALLTYPE getEmpty(WvEnvOptions*, LPWSTR* v) {
-        return dupStr(L"", v);
+    static HRESULT STDMETHODCALLTYPE getLang(WvEnvOptions*, LPWSTR* v) {
+        return dupStr(L"zh-CN", v);
+    }
+    static HRESULT STDMETHODCALLTYPE getTargetVer(WvEnvOptions*, LPWSTR* v) {
+        // 空/NULL 的 TargetCompatibleBrowserVersion 会让环境创建报
+        // E_INVALIDARG(0x80070057)，给官方最低兼容版本。
+        return dupStr(L"86.0.622.0", v);
     }
     static HRESULT STDMETHODCALLTYPE putIgnore(WvEnvOptions*, LPCWSTR) { return S_OK; }
     static HRESULT STDMETHODCALLTYPE getBool(WvEnvOptions*, BOOL* v) {
@@ -1837,8 +1842,8 @@ struct WvEnvOptions {
         static const void* v[] = {
             (const void*)&QI, (const void*)&AddRef, (const void*)&Release,
             (const void*)&getArgs, (const void*)&putArgs,      // AdditionalBrowserArguments
-            (const void*)&getEmpty, (const void*)&putIgnore,   // Language
-            (const void*)&getEmpty, (const void*)&putIgnore,   // TargetCompatibleBrowserVersion
+            (const void*)&getLang, (const void*)&putIgnore,    // Language
+            (const void*)&getTargetVer, (const void*)&putIgnore, // TargetCompatibleBrowserVersion
             (const void*)&getBool, (const void*)&putBool};     // AllowSingleSignOn...
         return v;
     }
@@ -2239,6 +2244,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
     // host:port 都试过）环境创建同步报 E_INVALIDARG(0x80070057)。
     // 非系统手动代理才传参数。
     bool proxyIsSystem = false;
+    std::string origProxyArg = proxyArg;
     if (!proxyArg.empty()) {
         ProxySpec sp; std::string pe;
         proxyIsSystem = parseProxy(proxy, sp, pe) &&
@@ -2363,38 +2369,30 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
             if (FAILED(hr3)) onWebViewCreateFailed(hr3);
             return S_OK;
         });
-    if (!proxyArg.empty())
-        logLine("… 内置浏览器代理参数 --proxy-server=" + proxyArg);
+    if (!origProxyArg.empty())
+        logLine("… 内置浏览器代理参数 --proxy-server=" + origProxyArg +
+                (proxyIsSystem ? "（系统代理，参数不传、靠默认跟随）" : ""));
     HRESULT hr = createEnv(nullptr, u8w(userData).c_str(),
                            (void*)options, envHandler);
-    if (FAILED(hr) && !proxyArg.empty()) {
-        // 带代理参数环境创建失败（如 0x80070057）：去掉代理参数重试。
-        // 仅当代理就是电脑系统代理/回环代理时才这样重试——WebView2 默认
-        // 跟随系统代理，去掉参数仍走系统代理、不会静默直连；非系统手动
-        // 代理去掉参数会直连暴露真实 IP，绝不重试、直接报错回退。
-        ProxySpec sp; std::string pe;
-        bool isSystem = parseProxy(proxy, sp, pe) &&
-            (sp.host == "127.0.0.1" || sp.host == "localhost" ||
-             normalizeProxy(proxy, sp.scheme) ==
-                 normalizeProxy(readSystemProxy(), sp.scheme));
-        if (isSystem) {
-            logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
-                    "，去掉代理参数重试（WebView2 默认跟随电脑系统代理）");
-            auto* options2 = new WvEnvOptions();
-            options2->args = u8w("--disable-gpu --no-first-run");
-            // 同一 userDataFolder 换浏览器参数重试会被 WebView2 拒绝
-            // (E_INVALIDARG)，重试必须换新数据目录。
-            std::string retryData = userData + "-retry";
-            ensureDir(retryData);
-            hr = createEnv(nullptr, u8w(retryData).c_str(),
-                           (void*)options2, envHandler);
-        } else {
-            logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
-                    "（非系统代理，不去掉代理参数重试，防静默直连）");
-        }
+    if (FAILED(hr)) {
+        // 带 options 创建失败（如 0x80070057）：改走官方环境变量传参 +
+        // 空 options + 新数据目录重试（同目录换参数会被拒绝）。
+        // 代理参数经 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 传入，
+        // 系统代理也显式传，确保不静默直连。
+        std::string envArgs = "--disable-gpu";
+        if (!origProxyArg.empty())
+            envArgs += " --proxy-server=" + origProxyArg;
+        logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
+                "，改环境变量传参重试：" + envArgs);
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                                u8w(envArgs).c_str());
+        std::string retryData = userData + "-retry";
+        ensureDir(retryData);
+        hr = createEnv(nullptr, u8w(retryData).c_str(), nullptr, envHandler);
     }
-    if (FAILED(hr) && proxyArg.empty()) {
+    if (FAILED(hr) && origProxyArg.empty()) {
         logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) + "，换默认数据目录重试");
+        SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr);
         hr = createEnv(nullptr, nullptr, nullptr, envHandler);
     }
     // handler/options 不提前 Release：异步回调前由 loader 持有引用不保证，
