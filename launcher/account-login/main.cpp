@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.5";
+static const char* kAppVersion = "0.3.6";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1655,6 +1655,7 @@ static void* g_wvEnv = nullptr;        // ICoreWebView2Environment
 static void* g_wvController = nullptr; // ICoreWebView2Controller
 static void* g_wvView = nullptr;       // ICoreWebView2
 static bool g_useWebView = false;
+static bool g_navDone=false; static int g_navRetries=0;
 static bool g_cookieBusy = false;
 static bool g_sessSnapshotDone = false;
 static std::string g_initialSess;
@@ -1865,7 +1866,7 @@ static CreateEnvFn loadWebView2Loader() {
 
 // 主线程调用：关 WebView；GUI 时右侧区域回到占位提示，命令行时关独立窗口
 static void closeWebView() {
-    if (g_wvHost) KillTimer(g_wvHost, 1);
+    if (g_wvHost) { KillTimer(g_wvHost, 1); KillTimer(g_wvHost, 2); }
     if (g_wvController) {
         vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(g_wvController, 24)(g_wvController);
     }
@@ -2085,6 +2086,19 @@ static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 if (g_batchActive) webViewAutofill();
                 requestWebViewCookies(false);
             }
+            if (wp == 2 && !g_navDone && g_wvView) {
+                if (g_navRetries < 1) {
+                    g_navRetries++;
+                    logLine("内置浏览器导航超时（25秒无完成事件，多为直连 muse.ai 不通），自动重试一次；仍不行请填代理再登录");
+                    vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(g_wvView, 5)(g_wvView, L"https://muse.ai");
+                    SetTimer(hwnd, 2, 25000, nullptr);
+                } else {
+                    KillTimer(hwnd, 2);
+                    logLine("内置浏览器导航两次超时：直连 muse.ai 不通，请在左侧填代理（单个代理）后重新登录，或检查网络");
+                    setStatus("✗ 打开 muse.ai 超时：直连不通，请填代理后重新点登录。");
+                    onCancel();
+                }
+            }
             return 0;
         case WM_CLOSE: // 只有命令行独立窗口会收到
             if (g_batchActive) {
@@ -2183,8 +2197,8 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
         : appDataDir() + "\\profiles-webview2\\" + label;
     ensureDir(userData);
     auto* options = new WvEnvOptions();
-    if (!proxyArg.empty())
-        options->args = u8w("--proxy-server=" + proxyArg);
+    options->args = u8w(std::string("--disable-gpu --no-first-run") +
+                        (proxyArg.empty() ? "" : " --proxy-server=" + proxyArg));
     g_sessSnapshotDone = false;
     g_initialSess.clear();
     auto* envHandler = new WvHandler(IID_EnvDone,
@@ -2233,6 +2247,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, BOOL*)>(args, 3)(args, &ok);
                                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, int*)>(args, 4)(args, &err);
                                 }
+                                if (ok) { g_navDone = true; if (g_wvHost) KillTimer(g_wvHost, 2); }
                                 logLine(ok ? "内置浏览器导航完成：页面已加载"
                                            : "内置浏览器导航失败：WebErrorStatus=" +
                                                  std::to_string(err) +
@@ -2249,6 +2264,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                         logLine("内置浏览器取 CoreWebView2 失败，无画面");
                     }
                     SetTimer(g_wvHost, 1, 3000, nullptr);
+                    g_navDone=false; g_navRetries=0; SetTimer(g_wvHost, 2, 25000, nullptr);
                     return S_OK;
                 });
             HRESULT hr3 = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, HWND, void*)>(
@@ -2258,7 +2274,7 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
             return S_OK;
         });
     HRESULT hr = createEnv(nullptr, u8w(userData).c_str(),
-                           proxyArg.empty() ? nullptr : (void*)options, envHandler);
+                           (void*)options, envHandler);
     // 带代理时绝不无选项重试（会静默直连）；无代理才走重试梯队
     if (FAILED(hr) && proxyArg.empty()) {
         logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) + "，换默认数据目录重试");
