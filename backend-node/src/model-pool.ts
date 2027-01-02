@@ -17,6 +17,7 @@ export interface PoolModel {
   channel_id?: string; channel_name?: string; model?: string; auto?: boolean;
 }
 
+export const IMAGE_DEFAULT_PARAMS = { ratio: "9:16", n: 1, watermark: false };
 export const MUSE_MODELS: { id: string; capability: Capability; label: string }[] = [
   { id: "muse-spark", capability: "chat", label: "muse-spark · 对话" },
   { id: "muse-image", capability: "image", label: "muse-image · 生图" },
@@ -51,7 +52,7 @@ export class ModelPool {
       id: m.id, label: m.label, source: "muse" as const, capability: m.capability,
       enabled: ov[m.id]?.enabled !== false,
       order: ov[m.id]?.order ?? i,
-      params: cleanParams(ov[m.id]?.params),
+      params: m.capability==="image" ? {...IMAGE_DEFAULT_PARAMS, ...cleanParams(ov[m.id]?.params)} : cleanParams(ov[m.id]?.params),
       channel_name: "Muse 账号池", model: m.id,
     }));
     const ext: PoolModel[] = this.external.list().flatMap((c) =>
@@ -59,7 +60,7 @@ export class ModelPool {
         id: `ext:${c.id}:${m.id}`, label: `${c.name} · ${m.id}`,
         source: "external" as const, capability: m.capability,
         enabled: c.enabled !== false && m.enabled !== false,
-        order: m.order ?? 0, params: cleanParams(m.params),
+        order: m.order ?? 0, params: m.capability==="image" ? {...IMAGE_DEFAULT_PARAMS, ...cleanParams(m.params)} : cleanParams(m.params),
         channel_id: c.id, channel_name: c.name, model: m.id,
       })));
     const autos: PoolModel[] = this.external.models()

@@ -11,6 +11,8 @@ export const PARAM_FIELDS = {
       options: ["1024x1024", "1536x1024", "1024x1536", "2048x2048", "1792x1024", "1024x1792"] },
     { key: "quality", label: "质量", type: "select", placeholder: "留空不设",
       options: ["auto", "low", "medium", "high"] },
+    { key: "ratio", label: "比例", type: "select", placeholder: "默认 9:16", options: ["9:16", "16:9", "1:1", "3:4", "4:3", "21:9"] },
+    { key: "watermark", label: "水印", type: "select", placeholder: "默认不加", options: ["false", "true"] },
     { key: "n", label: "张数", type: "number", min: 1, max: 10, step: 1, placeholder: "留空不设，如 1" },
   ],
   video: [

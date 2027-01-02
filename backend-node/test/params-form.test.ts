@@ -5,7 +5,7 @@ import { paramsToForm, formToParams, fieldsOf } from "../../shell/web/js/params-
 
 test("按能力字段: 聊天/生图/生视频", () => {
   assert.deepEqual(fieldsOf("chat").map((f: any) => f.key), ["temperature", "max_tokens", "top_p"]);
-  assert.deepEqual(fieldsOf("image").map((f: any) => f.key), ["size", "quality", "n"]);
+  assert.deepEqual(fieldsOf("image").map((f: any) => f.key), ["size", "quality", "ratio", "watermark", "n"]);
   assert.deepEqual(fieldsOf("video").map((f: any) => f.key), ["duration", "resolution", "ratio"]);
 });
 

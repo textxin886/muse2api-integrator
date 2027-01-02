@@ -147,6 +147,12 @@ const CONTEXT_CREATE_SHIM =
   `t.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,` +
   `clientX:e.clientX,clientY:e.clientY,button:0,detail:2,view:window}));` +
   `},true);})();</script>`;
+const IMAGE_DEFAULTS_SHIM =
+  `<script>(function(){try{if(localStorage.getItem('beichen-image-defaults-v1'))return;`+
+  `for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);var v=localStorage.getItem(k);`+
+  `if(!v||v.indexOf('canvasImageCount')<0)continue;try{var o=JSON.parse(v);var c=o&&o.state&&o.state.config;`+
+  `if(c){c.size='9:16';c.count='1';c.canvasImageCount='1';c.watermark='false';c.videoWatermark='false';localStorage.setItem(k,JSON.stringify(o));}}catch(e){}}`+
+  `localStorage.setItem('beichen-image-defaults-v1','1');}catch(e){}})();</script>`;
 export function canvasThemeInject(version = beichenVersion()): string {
   return (
     `<!-- beichen canvas theme -->` +
@@ -158,6 +164,7 @@ export function canvasThemeInject(version = beichenVersion()): string {
     SIDEBAR_SHIM +
     CHROME_SHIM +
     CONTEXT_CREATE_SHIM +
+    IMAGE_DEFAULTS_SHIM +
     HOME_SHIM
   );
 }

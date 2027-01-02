@@ -443,7 +443,7 @@ export async function registerV1(
         tried.add(key);
         let resp: Response;
         let payload: Record<string, unknown> =
-          mergeParams(hit.model.params, { ...body, model: hit.model.id });
+          mergeParams(cap==="image" ? {ratio:"9:16",n:1,watermark:false,...hit.model.params} : hit.model.params, { ...body, model: hit.model.id });
         // Agnes 图生图：参考图转 extra_body.image、response_format 挪位、output_format 剔除
         if (cap === "image" && isAgnesLike(hit.channel, hit.model.id))
           payload = adaptAgnesImagePayload(payload);
@@ -683,7 +683,7 @@ export async function registerV1(
       try {
         // quality/output_format/background/response_format 内核无对应参数，
         // 静默忽略仍回 url（Python 现状照抄）
-        const urls = await generateImages(mc, prompt, n, undefined, body.size, model);
+        const urls = await generateImages(mc, prompt, n, undefined, body.size ?? body.ratio ?? "9:16", model);
         return imagesResponseBody(urls);
       } catch (e) {
         const info = errorInfo(e);
@@ -712,7 +712,7 @@ export async function registerV1(
       if (n === null) return sendErr(reply, 400, "n 必须是整数", "invalid_request_error", null, "n");
       const model = resolveModel(form.fields.model, "muse-image");
       try {
-        const urls = await generateImages(mc, prompt, n, refs, form.fields.size, model);
+        const urls = await generateImages(mc, prompt, n, refs, form.fields.size ?? form.fields.ratio ?? "9:16", model);
         return imagesResponseBody(urls);
       } catch (e) {
         const info = errorInfo(e);
