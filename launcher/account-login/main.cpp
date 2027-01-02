@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.7";
+static const char* kAppVersion = "0.3.8";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1870,12 +1870,17 @@ static void closeWebView() {
     // (0xc0000005)：导航/cookie 异步回调仍持有 view/env，同步 Release
     // 后回调悬空。改为只 Close controller，view/controller/env 故意
     // 不 Release（每号一份小泄漏，进程退出回收），换取消不崩。
-    void* ctrl = g_wvController;
     g_wvView = nullptr; g_wvController = nullptr; g_wvEnv = nullptr;
     if (g_wvHost) { KillTimer(g_wvHost, 1); KillTimer(g_wvHost, 2); }
-    if (ctrl) {
-        vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(ctrl, 24)(ctrl);
-    }
+    // 不调用 controller->Close()：真机崩溃偏移反汇编确认死在该虚调用
+    // (call *0xc0(vtbl)，浏览器进程已死时 controller 失效)。改为只隐藏
+    // WebView2 子窗口，COM 对象全部泄漏待进程退出回收，取消不再崩。
+    if (g_browserHost)
+        EnumChildWindows(g_browserHost,
+            [](HWND child, LPARAM) -> BOOL {
+                ShowWindow(child, SW_HIDE);
+                return TRUE;
+            }, 0);
     if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
     g_wvHost = nullptr;
     g_useWebView = false;
