@@ -1,13 +1,13 @@
 // Muse 账号登录器资源：图标 + 版本信息。
-// 版本与仓库 VERSION 对齐（当前 0.3.10），改版本时同步 main.cpp 的
+// 版本与仓库 VERSION 对齐（当前 0.3.11），改版本时同步 main.cpp 的
 // kAppVersion 与下面的 FILEVERSION/PRODUCTVERSION/字符串。
 #include <windows.h>
 
 1 ICON "app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,3,10,0
- PRODUCTVERSION 0,3,10,0
+ FILEVERSION 0,3,11,0
+ PRODUCTVERSION 0,3,11,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Muse"
             VALUE "FileDescription", "Muse 账号登录器"
-            VALUE "FileVersion", "0.3.10.0"
+            VALUE "FileVersion", "0.3.11.0"
             VALUE "InternalName", "MuseLogin"
             VALUE "LegalCopyright", "Copyright (C) 2026 Muse"
             VALUE "OriginalFilename", "Muse账号登录器.exe"
             VALUE "ProductName", "Muse 账号登录器"
-            VALUE "ProductVersion", "0.3.10"
+            VALUE "ProductVersion", "0.3.11"
         END
     END
     BLOCK "VarFileInfo"

@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.10";
+static const char* kAppVersion = "0.3.11";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1106,9 +1106,14 @@ static bool browserProxyArg(const std::string& proxy, std::string& arg,
     ProxySpec sp;
     if (!parseProxy(proxy, sp, err)) return false;
     if (!sp.scheme.empty() && !sp.hasAuth) {
-        arg = sp.scheme + "://" + (sp.host.find(':') != std::string::npos
-                                       ? "[" + sp.host + "]" : sp.host) +
-              ":" + std::to_string(sp.port);
+        std::string hostPort = (sp.host.find(':') != std::string::npos
+                                    ? "[" + sp.host + "]" : sp.host) +
+                               ":" + std::to_string(sp.port);
+        // WebView2 AdditionalBrowserArguments 里 --proxy-server=http://host:port
+        // 会让环境创建同步报 E_INVALIDARG(0x80070057)（真机 v0.3.10 系统代理
+        // 127.0.0.1:7897 复现）；HTTP 代理按 Chromium 规范只传 host:port，
+        // SOCKS5 必须带 scheme 区分协议。
+        arg = sp.scheme == "socks5" ? "socks5://" + hostPort : hostPort;
         return true;
     }
     int port = 0;
@@ -2342,9 +2347,32 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
             if (FAILED(hr3)) onWebViewCreateFailed(hr3);
             return S_OK;
         });
+    if (!proxyArg.empty())
+        logLine("… 内置浏览器代理参数 --proxy-server=" + proxyArg);
     HRESULT hr = createEnv(nullptr, u8w(userData).c_str(),
                            (void*)options, envHandler);
-    // 带代理时绝不无选项重试（会静默直连）；无代理才走重试梯队
+    if (FAILED(hr) && !proxyArg.empty()) {
+        // 带代理参数环境创建失败（如 0x80070057）：去掉代理参数重试。
+        // 仅当代理就是电脑系统代理/回环代理时才这样重试——WebView2 默认
+        // 跟随系统代理，去掉参数仍走系统代理、不会静默直连；非系统手动
+        // 代理去掉参数会直连暴露真实 IP，绝不重试、直接报错回退。
+        ProxySpec sp; std::string pe;
+        bool isSystem = parseProxy(proxy, sp, pe) &&
+            (sp.host == "127.0.0.1" || sp.host == "localhost" ||
+             normalizeProxy(proxy, sp.scheme) ==
+                 normalizeProxy(readSystemProxy(), sp.scheme));
+        if (isSystem) {
+            logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
+                    "，去掉代理参数重试（WebView2 默认跟随电脑系统代理）");
+            auto* options2 = new WvEnvOptions();
+            options2->args = u8w("--disable-gpu --no-first-run");
+            hr = createEnv(nullptr, u8w(userData).c_str(),
+                           (void*)options2, envHandler);
+        } else {
+            logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
+                    "（非系统代理，不去掉代理参数重试，防静默直连）");
+        }
+    }
     if (FAILED(hr) && proxyArg.empty()) {
         logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) + "，换默认数据目录重试");
         hr = createEnv(nullptr, nullptr, nullptr, envHandler);
