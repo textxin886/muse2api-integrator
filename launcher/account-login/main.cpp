@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.8";
+static const char* kAppVersion = "0.3.9";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -419,11 +419,6 @@ static Config loadConfig() {
     bool found; std::string v;
     v = jsonStr(content, "server", found); if (found && !v.empty()) c.server = v;
     v = jsonStr(content, "api_key", found); if (found) c.key = v;
-    v = jsonStr(content, "proxy", found); if (found) c.proxy = v;
-    v = jsonStr(content, "proxy_pool", found); if (found) c.proxyPool = v;
-    v = jsonStr(content, "proxy_extract", found); if (found) c.proxyExtract = v;
-    double m = jsonNum(content, "proxy_mode");
-    if (m >= 0 && m <= 2) c.proxyMode = (int)m;
     return c;
 }
 static void saveConfig(const Config& c) {
@@ -613,7 +608,10 @@ static bool syncToServer(const std::string& server, const std::string& key,
         note = "已新增账号";
     }
     if (code >= 200 && code < 300) {
-        if (!proxy.empty()) {
+        // 本机系统代理（127.0.0.1）只对这台电脑有效，不绑到服务器账号
+        bool localProxy = proxy.find("127.0.0.1") != std::string::npos ||
+                          proxy.find("localhost") != std::string::npos;
+        if (!proxy.empty() && !localProxy) {
             std::string aid = !id.empty() ? id : findAccountId(server, key, label);
             std::string presp;
             int pcode = aid.empty() ? 0 : httpRequest(
@@ -1491,6 +1489,50 @@ static bool poolAllocate(std::string& out, std::string& err) {
 // 为一个账号定代理：账号自带优先（测活，失效且有池则换池里的）；
 // 无自带则按来源分配（池/提取/单个/直连）。工作线程调用。
 // 返回 false 时 err 为友好文案，调用方应让该号失败（绝不静默直连）。
+// 电脑系统代理（注册表 Internet Settings，Clash 等开「系统代理」时写这里）。
+// 手动填的代理优先；没填时自动用它。返回 http://host:port 或 socks5://…，无则空。
+static std::string readSystemProxy() {
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            0, KEY_READ, &hk) != ERROR_SUCCESS) return "";
+    DWORD enable = 0, sz = sizeof(enable);
+    RegQueryValueExW(hk, L"ProxyEnable", nullptr, nullptr,
+                     (LPBYTE)&enable, &sz);
+    wchar_t buf[1024] = {0};
+    sz = sizeof(buf) - sizeof(wchar_t);
+    LONG rc = RegQueryValueExW(hk, L"ProxyServer", nullptr, nullptr,
+                               (LPBYTE)buf, &sz);
+    RegCloseKey(hk);
+    if (!enable || rc != ERROR_SUCCESS) return "";
+    std::string s = trimCopy(wu8(buf));
+    if (s.empty()) return "";
+    if (s.find('=') != std::string::npos) { // http=a:1;https=b:2;socks=c:3
+        std::string https, http, socks;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t semi = s.find(';', pos);
+            std::string seg = trimCopy(s.substr(pos,
+                semi == std::string::npos ? std::string::npos : semi - pos));
+            size_t eq = seg.find('=');
+            if (eq != std::string::npos) {
+                std::string k = seg.substr(0, eq), v = trimCopy(seg.substr(eq + 1));
+                for (auto& c : k) c = (char)tolower((unsigned char)c);
+                if (k == "https") https = v;
+                else if (k == "http") http = v;
+                else if (k == "socks") socks = v;
+            }
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+        if (!https.empty()) return "http://" + https;
+        if (!http.empty()) return "http://" + http;
+        if (!socks.empty()) return "socks5://" + socks;
+        return "";
+    }
+    if (s.find("://") != std::string::npos) return s;
+    return "http://" + s; // Windows 系统代理默认 HTTP（Clash 混合端口兼容）
+}
 static bool resolveProxyForAccount(const std::string& ownProxy,
                                    std::string& out, std::string& err) {
     out.clear();
@@ -1544,7 +1586,25 @@ static bool resolveProxyForAccount(const std::string& ownProxy,
         out = normalizeProxy(single, eff);
         return true;
     }
-    return true; // 未配置代理：直连
+    // 没填手动代理：自动走电脑系统代理（主人定版，不用填）
+    std::string sys = readSystemProxy();
+    if (!sys.empty()) {
+        ProxySpec sp; std::string e;
+        if (parseProxy(sys, sp, e)) {
+            std::string eff; long long ms = 0;
+            if (proxyAlive(sys, eff, ms)) {
+                out = normalizeProxy(sys, eff);
+                blog("… 使用电脑系统代理 " + proxyDisplay(sp) +
+                     "（测活通过，延迟 " + std::to_string(ms) + "ms）");
+                return true;
+            }
+            err = "电脑系统代理 " + proxyDisplay(sp) +
+                  " 连 muse.ai 不通：确认代理软件开着且系统代理已启用，或手动填代理";
+            return false;
+        }
+    }
+    blog("… 未填代理且电脑没开系统代理，直连 muse.ai");
+    return true; // 无任何代理：直连
 }
 // 池中全部测活（测试按钮，文本池模式）：保留活的，剔除死的
 static std::string poolTestAll() {
@@ -2419,30 +2479,36 @@ struct SingleProxyResult {
 static void onTestProxy(HWND hwnd) {
     if (g_proxyTestRunning || g_guiBatchRunning || g_state != 0) return;
     Config cfg = gatherUiConfig();
+    bool usingSystem = false;
+    if (cfg.proxyMode == 0 && trimCopy(cfg.proxy).empty()) {
+        cfg.proxy = readSystemProxy(); // 留空测电脑系统代理
+        usingSystem = !cfg.proxy.empty();
+    }
     if (cfg.proxyMode == 0 && trimCopy(cfg.proxy).empty()) {
         SetWindowTextW(g_status,
-            u8w("先填代理地址再测试（socks5://用户:密码@IP:端口、http://IP:端口 或 IP:端口）。").c_str());
-        SetFocus(g_proxy); return;
+            u8w("没填代理且电脑没开系统代理：开代理软件的系统代理，或手动填代理再测试。").c_str());
+         return;
     }
     if (cfg.proxyMode == 1 && trimCopy(cfg.proxyPool).empty()) {
         SetWindowTextW(g_status,
             u8w("代理池是空的：先粘贴多行代理（一行一个）再测活。").c_str());
-        SetFocus(g_proxy); return;
+         return;
     }
     if (cfg.proxyMode == 2 && trimCopy(cfg.proxyExtract).empty()) {
         SetWindowTextW(g_status,
             u8w("先填提取链接（访问一次返回一个 ip:端口 的 API 地址）再测试。").c_str());
-        SetFocus(g_proxy); return;
+         return;
     }
     if (cfg.proxyMode == 0) {
         ProxySpec sp; std::string err;
         if (!parseProxy(cfg.proxy, sp, err)) {
             SetWindowTextW(g_status, u8w("✗ " + err).c_str());
             logLine("✗ 代理测试：" + err);
-            SetFocus(g_proxy); return;
+             return;
         }
     }
-    saveConfig(cfg);
+    if (usingSystem) { Config keep = cfg; keep.proxy = ""; saveConfig(keep); }
+    else saveConfig(cfg);
     g_proxyTestRunning = true;
     EnableWindow(g_testProxy, FALSE);
     SetWindowTextW(g_testProxy, u8w("测试中…").c_str());
@@ -2564,17 +2630,17 @@ static void onButton(HWND hwnd) {
             if (!parseProxy(cfg.proxy, sp, perr)) {
                 SetWindowTextW(g_status, u8w("✗ " + perr).c_str());
                 logLine("✗ " + perr);
-                SetFocus(g_proxy);
+                
                 return;
             }
         }
         if (cfg.proxyMode == 1 && trimCopy(cfg.proxyPool).empty()) {
             SetWindowTextW(g_status, u8w("代理池是空的：粘贴多行代理，或切到「单个代理」。").c_str());
-            SetFocus(g_proxy); return;
+             return;
         }
         if (cfg.proxyMode == 2 && trimCopy(cfg.proxyExtract).empty()) {
             SetWindowTextW(g_status, u8w("先填提取链接，或切到「单个代理」。").c_str());
-            SetFocus(g_proxy); return;
+             return;
         }
         SetWindowTextW(g_server, u8w(server).c_str());
         if (label.empty()) {
@@ -3201,30 +3267,17 @@ static Config gatherUiConfig() {
     Config c;
     c.server = normalizeServer(getText(g_server));
     c.key = trimCopy(getText(g_key));
-    c.proxy = g_cfgProxy;
-    c.proxyPool = g_cfgProxyPool;
-    c.proxyExtract = g_cfgProxyExtract;
-    c.proxyMode = g_proxyMode;
-    std::string cur = getText(g_proxy);
-    if (g_proxyMode == 0) c.proxy = trimCopy(cur.substr(0, cur.find('\n')));
-    else if (g_proxyMode == 1) {
-        std::string norm;
-        for (size_t i = 0; i < cur.size(); i++) {
-            if (cur[i] == '\r') continue;
-            norm += cur[i];
-        }
-        c.proxyPool = norm;
-    }
-    else c.proxyExtract = trimCopy(cur.substr(0, cur.find('\n')));
-    g_cfgProxy = c.proxy;
-    g_cfgProxyPool = c.proxyPool;
-    g_cfgProxyExtract = c.proxyExtract;
+    // 只走电脑系统代理：无代理输入区，手动/池/提取全部不用
+    c.proxy.clear(); c.proxyPool.clear(); c.proxyExtract.clear();
+    c.proxyMode = 0;
+    g_cfgProxy.clear(); g_cfgProxyPool.clear(); g_cfgProxyExtract.clear();
+    g_proxyMode = 0;
     return c;
 }
 static const char* proxyModeLabel(int mode) {
     return mode == 1 ? "代理池（一行一个，自动去重、测活、逐号分配）"
          : mode == 2 ? "提取链接（访问一次取一个 ip:端口，失效自动再取）"
-                     : "代理地址（可选，登录走代理并绑定到账号）";
+                     : "代理地址（留空走电脑系统代理；手动填优先）";
 }
 static const char* proxyTestLabel(int mode) {
     return mode == 1 ? "池测活" : mode == 2 ? "提取测试" : "测试代理";
@@ -3232,9 +3285,9 @@ static const char* proxyTestLabel(int mode) {
 static void refreshPoolStatus() {
     if (!g_poolStatus) return;
     std::string s;
-    if (g_proxyMode == 0) {
-        s = trimCopy(g_cfgProxy).empty() ? "未配置代理（直连）"
-                                         : "单个代理，所有账号共用";
+    if (true) {
+        std::string sys = readSystemProxy();
+        s = sys.empty() ? "电脑没开系统代理（直连）" : "走电脑系统代理 " + sys;
     } else {
         std::lock_guard<std::mutex> lk(g_pool.mu);
         s = "池中待分配 " + std::to_string(g_pool.items.size()) +
@@ -3243,31 +3296,7 @@ static void refreshPoolStatus() {
     }
     SetWindowTextW(g_poolStatus, u8w(s).c_str());
 }
-static void applyProxyMode(int mode, bool saveCurrent) {
-    if (saveCurrent) gatherUiConfig(); // 先把当前编辑内容存回对应字段
-    g_proxyMode = mode;
-    SetWindowTextW(g_proxyLabel, u8w(proxyModeLabel(mode)).c_str());
-    SetWindowTextW(g_testProxy, u8w(proxyTestLabel(mode)).c_str());
-    std::string text = mode == 1 ? g_cfgProxyPool
-                     : mode == 2 ? g_cfgProxyExtract : g_cfgProxy;
-    if (mode == 1) { // 多行编辑框需要 CRLF 换行
-        std::string disp;
-        for (char ch : text) {
-            if (ch == '\n') disp += "\r\n";
-            else if (ch != '\r') disp += ch;
-        }
-        text = disp;
-    }
-    SetWindowTextW(g_proxy, u8w(text).c_str());
-    SendMessageW(g_proxy, 0x1501 /*EM_SETCUEBANNER*/, TRUE,
-        (LPARAM)u8w(mode == 1 ? "socks5://用户:密码@IP:端口（一行一个）"
-                    : mode == 2 ? "https://代理商提取API链接"
-                                : "socks5://用户:密码@IP:端口").c_str());
-    for (int i = 0; i < 3; i++)
-        if (g_modeBtn[i]) InvalidateRect(g_modeBtn[i], nullptr, TRUE);
-    refreshPoolStatus();
-    layoutMain();
-}
+static void applyProxyMode(int, bool) { refreshPoolStatus(); layoutMain(); }
 // ------------------------------------------------------------ 账号列表
 static std::wstring listRowText(const ListRow& r) {
     std::string s = r.label;
@@ -3333,14 +3362,6 @@ static void layoutMain() {
     moveCtl(g_show, x + cw - S(68), y, S(68), S(36)); y += S(44);
     moveCtl(g_lblLabel, x, y, cw, S(20)); y += S(22);
     moveCtl(g_label, x, y, cw, S(36)); frame(x, y, cw, S(36)); y += S(44);
-    moveCtl(g_proxyLabel, x, y, cw, S(20)); y += S(22);
-    int modeW = (cw - S(16)) / 3;
-    for (int i = 0; i < 3; i++)
-        moveCtl(g_modeBtn[i], x + i * (modeW + S(8)), y, modeW, S(30));
-    y += S(36);
-    int proxyH = g_proxyMode == 1 ? S(78) : S(36);
-    moveCtl(g_proxy, x, y, cw, proxyH); frame(x, y, cw, proxyH);
-    y += proxyH + S(8);
     moveCtl(g_testProxy, x, y, S(104), S(32));
     moveCtl(g_poolStatus, x + S(112), y + S(5), cw - S(112), S(22));
     y += S(40);
@@ -4134,10 +4155,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         nullptr, nullptr, hi, nullptr);
     g_mainWnd = hwnd;
     Config cfg = loadConfig();
-    g_cfgProxy = cfg.proxy;
-    g_cfgProxyPool = cfg.proxyPool;
-    g_cfgProxyExtract = cfg.proxyExtract;
-    g_proxyMode = cfg.proxyMode;
+    g_cfgProxy.clear(); g_cfgProxyPool.clear(); g_cfgProxyExtract.clear();
+    g_proxyMode = 0;
     auto addCtl = [&](HWND h, int kind) {
         g_fontControls.push_back({h, kind});
         return h;
@@ -4177,12 +4196,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     g_show = button("显示", 104);
     g_lblLabel = label("账号标签（留空自动生成，同标签覆盖更新）");
     g_label = edit("", false, "如 muse-01");
-    g_proxyLabel = label(proxyModeLabel(g_proxyMode));
-    g_modeBtn[0] = button("单个代理", 107);
-    g_modeBtn[1] = button("文本代理池", 108);
-    g_modeBtn[2] = button("提取链接", 109);
-    g_proxy = edit("", false, nullptr, true);
-    g_testProxy = button(proxyTestLabel(g_proxyMode), 110);
+    g_testProxy = button("测试代理", 110);
     g_poolStatus = label("");
     g_btn = button("登录并同步", 100);
     g_test = button("测试连接", 101);
