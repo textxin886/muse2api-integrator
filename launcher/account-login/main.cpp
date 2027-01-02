@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.11";
+static const char* kAppVersion = "0.3.12";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -2234,6 +2234,22 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
         g_openErr = perr;
         return -1;
     }
+    // 电脑系统代理（回环/与注册表一致）：WebView2 默认就跟随系统代理，
+    // 不要再传 --proxy-server——真机 v0.3.10/0.3.11 传了（http:// 与裸
+    // host:port 都试过）环境创建同步报 E_INVALIDARG(0x80070057)。
+    // 非系统手动代理才传参数。
+    bool proxyIsSystem = false;
+    if (!proxyArg.empty()) {
+        ProxySpec sp; std::string pe;
+        proxyIsSystem = parseProxy(proxy, sp, pe) &&
+            (sp.host == "127.0.0.1" || sp.host == "localhost" ||
+             normalizeProxy(proxy, sp.scheme) ==
+                 normalizeProxy(readSystemProxy(), sp.scheme));
+        if (proxyIsSystem) {
+            logLine("… 走电脑系统代理（WebView2 默认跟随，不传 --proxy-server 参数）");
+            proxyArg.clear();
+        }
+    }
     CreateEnvFn createEnv = loadWebView2Loader();
     if (!createEnv) { stopLocalProxy(); return 0; }
     static bool classReg = false;
@@ -2366,7 +2382,11 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                     "，去掉代理参数重试（WebView2 默认跟随电脑系统代理）");
             auto* options2 = new WvEnvOptions();
             options2->args = u8w("--disable-gpu --no-first-run");
-            hr = createEnv(nullptr, u8w(userData).c_str(),
+            // 同一 userDataFolder 换浏览器参数重试会被 WebView2 拒绝
+            // (E_INVALIDARG)，重试必须换新数据目录。
+            std::string retryData = userData + "-retry";
+            ensureDir(retryData);
+            hr = createEnv(nullptr, u8w(retryData).c_str(),
                            (void*)options2, envHandler);
         } else {
             logLine("内置浏览器环境创建同步失败 HRESULT " + hrHex(hr) +
