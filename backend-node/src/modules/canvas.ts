@@ -139,13 +139,13 @@ const CHROME_SHIM =
 // 右键空白被屏蔽。垫片把空白处右键转成同坐标双击，复用原生菜单在
 // 鼠标位置创建；节点/控件/输入框上右键不拦截，保留原生节点菜单。
 const CONTEXT_CREATE_SHIM =
-  `<script>(function(){document.addEventListener('contextmenu',function(e){` +
+  `<script>(function(){var synth=false;document.addEventListener('dblclick',function(e){if(!synth){e.preventDefault();e.stopPropagation();}},true);document.addEventListener('contextmenu',function(e){` +
   `var t=e.target;if(!t||!t.closest)return;` +
   `if(t.closest('[data-node-id],button,a,input,textarea,select,[contenteditable="true"],[role="dialog"],[data-canvas-no-zoom],[data-connection-create-menu]'))return;` +
   `if(!t.closest('section,main'))return;` +
   `e.preventDefault();e.stopPropagation();` +
-  `t.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,` +
-  `clientX:e.clientX,clientY:e.clientY,button:0,detail:2,view:window}));` +
+  `synth=true;t.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,` +
+  `clientX:e.clientX,clientY:e.clientY,button:0,detail:2,view:window}));synth=false;` +
   `},true);})();</script>`;
 const IMAGE_DEFAULTS_SHIM =
   `<script>(function(){try{if(localStorage.getItem('beichen-image-defaults-v1'))return;`+
