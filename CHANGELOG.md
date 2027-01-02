@@ -2,6 +2,9 @@
 
 > 发版时在此文件顶部加新版本段落，GitHub Release 说明同步写「更新日志」一节（模板见 `.github/workflows/build.yml` 的 release body）。
 
+## v0.3.15
+- 登录器导航真修：NavigationCompleted 事件 IID 末尾字节写错（3FE1 应为 FE1C）导致完成事件永远收不到、看门狗误判超时取消；改对 IID 并加 ContentLoading/SourceChanged 进度事件，看门狗先查当前 Source、页面已到 muse.ai 不取消，超时也不再自动关窗口
+
 ## v0.3.1
 - 登录器修复：CI 构建嵌入 WebView2Loader（此前漏嵌，电脑有 Edge 也误报「没有内置浏览器」回退外部窗口）；WebView2 检测查注册表运行时版本，日志写清检测结果与回退原因，回退系统 Edge/Chrome 隔离窗口无缝衔接
 - 登录器界面修复：左侧标签/标题/日志白底白字看不清（透明底+只读编辑框配色缺失），改实心暗色底高对比文字

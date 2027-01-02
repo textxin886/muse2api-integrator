@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.14";
+static const char* kAppVersion = "0.3.15";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1754,7 +1754,9 @@ static const GUID IID_EnvDone = {0x4E8A3389,0xC9D8,0x4BD2,{0xB6,0xB5,0x12,0x4F,0
 static const GUID IID_CtrlDone = {0x6C4819F3,0xC9B7,0x4260,{0x81,0x27,0xC9,0xF5,0xBD,0xE7,0xF6,0x8C}};
 static const GUID IID_CookiesDone = {0x5A4F5069,0x5C15,0x47C3,{0x86,0x46,0xF4,0xDE,0x1C,0x11,0x66,0x70}};
 static const GUID IID_NavStarting = {0x9ADBE429,0xF36D,0x432B,{0x9D,0xDC,0xF8,0x88,0x1F,0xBD,0x76,0xE3}};
-static const GUID IID_NavCompleted = {0xD33A35BF,0x1C49,0x4F98,{0x93,0xAB,0x00,0x6E,0x05,0x33,0x3F,0xE1}};
+static const GUID IID_NavCompleted = {0xD33A35BF,0x1C49,0x4F98,{0x93,0xAB,0x00,0x6E,0x05,0x33,0xFE,0x1C}};
+static const GUID IID_ContentLoading = {0x364471E7,0xF2BE,0x4910,{0xBD,0xBA,0xD7,0x20,0x77,0xD5,0x1C,0x4B}};
+static const GUID IID_SourceChanged = {0x3C067F9F,0x5388,0x4772,{0x8B,0x48,0x79,0xF7,0xEF,0x1A,0xB3,0x7C}};
 static const GUID IID_EnvOptions = {0x2FDE08A8,0x1E9A,0x4766,{0x8C,0x05,0x95,0xA9,0xCE,0xB9,0xD1,0xC5}};
 
 // 通用完成回调对象（IUnknown + Invoke）
@@ -2166,16 +2168,35 @@ static LRESULT CALLBACK BrowserWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 requestWebViewCookies(false);
             }
             if (wp == 2 && !g_navDone && g_wvView) {
-                if (g_navRetries < 1) {
+                // 先查当前 Source：页面其实已到 muse.ai（完成事件可能
+                // 因 SPA 长连接迟迟不触发）就判成功，绝不误取消。
+                LPWSTR src = nullptr;
+                std::string cur;
+                if (SUCCEEDED(vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*)>(
+                        g_wvView, 4)(g_wvView, &src)) && src) {
+                    cur = wu8(src); CoTaskMemFree(src);
+                }
+                if (cur.find("muse.ai") != std::string::npos) {
+                    g_navDone = true; KillTimer(hwnd, 2);
+                    logLine("内置浏览器页面已到达 " + cur +
+                            "（完成事件未到，按 Source 判定加载中，不取消）");
+                    setStatus("… muse.ai 页面加载中，请在右侧登录，登录后自动同步。");
+                } else if (g_navRetries < 1) {
                     g_navRetries++;
-                    logLine("内置浏览器导航超时（25秒无完成事件，多为直连 muse.ai 不通），自动重试一次；仍不行请填代理再登录");
+                    logLine("内置浏览器导航超时（25秒无完成事件，当前 Source=" +
+                            (cur.empty() ? std::string("空") : cur) +
+                            "），自动重试一次");
                     vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(g_wvView, 5)(g_wvView, L"https://muse.ai");
                     SetTimer(hwnd, 2, 25000, nullptr);
                 } else {
+                    // 不再自动取消：保持窗口打开让主人看画面/手动取消，
+                    // 避免页面其实在加载却被看门狗掐掉。
                     KillTimer(hwnd, 2);
-                    logLine("内置浏览器导航两次超时：直连 muse.ai 不通，请在左侧填代理（单个代理）后重新登录，或检查网络");
-                    setStatus("✗ 打开 muse.ai 超时：直连不通，请填代理后重新点登录。");
-                    onCancel();
+                    logLine("内置浏览器导航仍无完成事件（当前 Source=" +
+                            (cur.empty() ? std::string("空") : cur) +
+                            "），保持窗口打开不自动取消；请看右侧画面，"
+                            "或检查电脑系统代理后手动取消重试");
+                    setStatus("… muse.ai 打开较慢，窗口保持打开；若右侧无画面，请检查系统代理后取消重试。");
                 }
             }
             return 0;
@@ -2354,6 +2375,30 @@ static int openEmbeddedBrowser(HINSTANCE hi, const std::string& label,
                             });
                         HRESULT hrNc = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void*, long long*)>(view, 15)(view, navDone, &tok);
                         if (FAILED(hrNc)) logLine("导航完成事件注册失败 HRESULT " + hrHex(hrNc));
+                        auto* prog = new WvHandler(IID_ContentLoading,
+                            [](HRESULT, void*) -> HRESULT {
+                                if (!g_navDone) {
+                                    g_navDone = true;
+                                    if (g_wvHost) KillTimer(g_wvHost, 2);
+                                    logLine("内置浏览器内容加载中（ContentLoading），页面已出，停止看门狗");
+                                }
+                                return S_OK;
+                            });
+                        HRESULT hrCl = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void*, long long*)>(view, 9)(view, prog, &tok);
+                        if (FAILED(hrCl)) logLine("内容加载事件注册失败 HRESULT " + hrHex(hrCl));
+                        auto* srcCh = new WvHandler(IID_SourceChanged,
+                            [](HRESULT, void*) -> HRESULT {
+                                LPWSTR u = nullptr; std::string cur;
+                                if (g_wvView && SUCCEEDED(vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPWSTR*)>(g_wvView, 4)(g_wvView, &u)) && u) { cur = wu8(u); CoTaskMemFree(u); }
+                                if (cur.find("muse.ai") != std::string::npos && !g_navDone) {
+                                    g_navDone = true;
+                                    if (g_wvHost) KillTimer(g_wvHost, 2);
+                                    logLine("内置浏览器 Source 已到 " + cur + "，停止看门狗");
+                                }
+                                return S_OK;
+                            });
+                        HRESULT hrSc = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, void*, long long*)>(view, 11)(view, srcCh, &tok);
+                        if (FAILED(hrSc)) logLine("SourceChanged 事件注册失败 HRESULT " + hrHex(hrSc));
                         HRESULT hrNav = vfn<HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR)>(view, 5)(
                             view, L"https://muse.ai");
                         if (FAILED(hrNav))
