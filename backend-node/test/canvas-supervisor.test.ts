@@ -79,6 +79,16 @@ test("画布版本号换北晨 VERSION，不显示本体 v1.0.0", () => {
   assert.doesNotMatch(html, /v1\.0\.0/);
 });
 
+test("画布空白右键转双击开选择节点菜单，节点上不拦截", () => {
+  const html = injectCanvasTheme(
+    "<html><head><title>x</title></head><body></body></html>",
+  );
+  assert.match(html, /addEventListener\('contextmenu'/);
+  assert.match(html, /\[data-node-id\],button,a,input,textarea,select/);
+  assert.match(html, /new MouseEvent\('dblclick'/);
+  assert.match(html, /clientX:e\.clientX,clientY:e\.clientY/);
+});
+
 import { decideHasUpdate, deployStampHead, localHead, sameCommit } from "../src/updater.js";
 
 test("版本判断：commit 对齐不误报，落后才报", () => {
