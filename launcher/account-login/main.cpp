@@ -44,7 +44,7 @@
 #pragma comment(lib, "advapi32.lib")
 
 // 与仓库 VERSION 对齐（改版本时同步 app.rc 的 VERSIONINFO）
-static const char* kAppVersion = "0.3.6";
+static const char* kAppVersion = "0.3.7";
 
 static HWND g_server, g_key, g_label, g_proxy, g_btn, g_status;
 static HWND g_test, g_open, g_show, g_cancel, g_batchFile, g_batchPaste;
@@ -1866,13 +1866,16 @@ static CreateEnvFn loadWebView2Loader() {
 
 // 主线程调用：关 WebView；GUI 时右侧区域回到占位提示，命令行时关独立窗口
 static void closeWebView() {
+    // 先摘全局指针防重入/异步回调再碰旧对象。取消时曾在此崩溃退出
+    // (0xc0000005)：导航/cookie 异步回调仍持有 view/env，同步 Release
+    // 后回调悬空。改为只 Close controller，view/controller/env 故意
+    // 不 Release（每号一份小泄漏，进程退出回收），换取消不崩。
+    void* ctrl = g_wvController;
+    g_wvView = nullptr; g_wvController = nullptr; g_wvEnv = nullptr;
     if (g_wvHost) { KillTimer(g_wvHost, 1); KillTimer(g_wvHost, 2); }
-    if (g_wvController) {
-        vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(g_wvController, 24)(g_wvController);
+    if (ctrl) {
+        vfn<HRESULT(STDMETHODCALLTYPE*)(void*)>(ctrl, 24)(ctrl);
     }
-    comRelease(g_wvView); g_wvView = nullptr;
-    comRelease(g_wvController); g_wvController = nullptr;
-    comRelease(g_wvEnv); g_wvEnv = nullptr;
     if (g_browserWnd) { DestroyWindow(g_browserWnd); g_browserWnd = nullptr; }
     g_wvHost = nullptr;
     g_useWebView = false;
@@ -1947,6 +1950,7 @@ static void requestWebViewCookies(bool manual) {
         [manual, mgr](HRESULT hr2, void* list) -> HRESULT {
             g_cookieBusy = false;
             comRelease(mgr);
+            if (g_state != 1 && !g_batchActive) return S_OK; // 已取消，丢弃
             std::vector<Cookie> cookies;
             if (SUCCEEDED(hr2) && list) {
                 UINT count = 0;
@@ -2313,6 +2317,7 @@ static void onCancel() {
         return;
     }
     if (g_state != 1) return;
+    g_state = 0; // 先置空闲，关浏览器期间的异步回调全部丢弃
     if (g_useWebView || g_browserWnd) closeWebView();
     if (g_proc.hProcess) {
         TerminateProcess(g_proc.hProcess, 0);
